@@ -11,7 +11,7 @@
 # 阶段名集合（乱写会 Fail Fast 抛错）：
 #   plan 族 : design（主计划+切片定义+每片 research）
 #             planReview 已归档（ARCHIVED_STAGES，不启用）
-#   slice 族: brief（主会话产出/批处理投影，不派 agent）, implement（实现）,
+#   slice 族: brief（designer 同轮产出，workflow 只投影，不派 agent）, implement（实现）,
 #             codeReview（代码审查）, fix（修订闭环）
 #             briefReview 已归档（不启用）
 #
@@ -22,7 +22,7 @@
 # 阶段→角色分工（固定，不随 stages 改）：
 #   designer: design                  task: implement / fix
 #   reviewer: codeReview
-#   归档阶段不占角色；brief 由主会话产出。
+#   归档阶段不占角色；brief 由 designer 在 design 同轮产出。
 # ============================================================================
 version: 1
 
@@ -33,7 +33,7 @@ stages:
     # - planReview  # 已归档，不启用；恢复需从 ARCHIVED_STAGES 移除
   # 切片族：brief 投影 → 实现 → 审查回归 → 修订 → 交付
   slice:
-    - brief         # 主会话产出（plan.json 的 slices[i].brief），workflow 只投影
+    - brief         # designer 同轮产出（plan.json 的 slices[i].brief），workflow 只投影
     # - briefReview # 已归档，不启用
     - implement     # 进入实现（task）
     - codeReview    # 切片审查回归（reviewer）

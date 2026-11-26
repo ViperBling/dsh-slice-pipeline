@@ -21,7 +21,7 @@
 // 阶段配置：默认值来自插件设置，由主会话把注入的 args JSON 原样传入 `args.stages`。
 // 三个阶段族，各自是一串**有序、可裁剪**的阶段名：
 //   plan:  design（主计划+切片定义+每片 research）
-//   slice: brief（主会话产出/投影，不派 agent）→ implement（实现）→ codeReview（代码审查）
+//   slice: brief（designer 同轮产出，workflow 只投影）→ implement（实现）→ codeReview（代码审查）
 //          → fix（修订闭环，修复回生成方 + 复审）
 // 归档（2026-11-03）：planReview、briefReview 的代码保留，但默认阶段表不含、
 // 配置/覆盖里出现会被剔除并告警，不可启用（STAGE_DEFS.*.archived）。
@@ -175,7 +175,7 @@ const ROUTES = {
 const STAGE_DEFS = {
   design: { family: 'plan', role: DESIGN, title: '设计（主计划 + 切片定义 + research）' },
   planReview: { family: 'plan', role: REVIEW, title: '计划审查', archived: true },
-  brief: { family: 'slice', role: DESIGN, title: 'brief（主会话产出，workflow 只做投影）', lead: true },
+  brief: { family: 'slice', role: DESIGN, title: 'brief（designer 同轮产出，workflow 只做投影）', lead: true },
   briefReview: { family: 'slice', role: REVIEW, title: '设计审查（只审方案合理性）', archived: true },
   implement: { family: 'slice', role: TASK, title: '实现（patch + 薄文档）' },
   codeReview: { family: 'slice', role: REVIEW, title: '代码审查' },
@@ -540,16 +540,36 @@ const RESEARCH_SCHEMA = {
 const PLAN_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['summary', 'interfaceContract', 'slices'],
+  // 迷雾与出界是 design 的必填产物：批处理 plan-only 也用这份 schema，
+  // 只在 DESIGN_PLAN_SCHEMA 里加会让批处理的设计者被要求输出 schema 明令禁止的字段。
+  required: ['summary', 'interfaceContract', 'slices', 'notYetSpecified', 'outOfScope'],
   properties: {
     summary: { type: 'string', description: '主计划摘要：目标、范围、不做什么' },
     interfaceContract: { type: 'string', description: '接口契约：签名/语义/生命周期/错误路径/版本与缓存失效' },
+    notYetSpecified: {
+      type: 'array',
+      description: '迷雾：在范围内、但还说不清到能切片的疑点；每解决一个就毕业成切片或并入某片',
+      items: { type: 'string' }
+    },
+    outOfScope: {
+      type: 'array',
+      description: '明确不做的事 + 理由（会写进跨任务 out-of-scope 知识库，后续任务不再重复讨论）',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['topic', 'reason'],
+        properties: {
+          topic: { type: 'string' },
+          reason: { type: 'string' }
+        }
+      }
+    },
     slices: {
       type: 'array',
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['id', 'title', 'scope', 'acceptance', 'research'],
+        required: ['id', 'title', 'scope', 'acceptance', 'research', 'brief'],
         properties: {
           id: { type: 'string' },
           title: { type: 'string' },
@@ -557,7 +577,27 @@ const PLAN_SCHEMA = {
           interfaceContract: { type: 'string', description: '本片涉及的契约增量' },
           acceptance: { type: 'string', description: '可运行命令或可断言结果，禁止“应表现良好”' },
           verification: { type: 'string', description: '验证命令与基线 commit' },
-          research: RESEARCH_SCHEMA
+          research: RESEARCH_SCHEMA,
+          brief: {
+            type: 'object',
+            description: '本片可落地 brief：架构层 + 落地层（含 file:line 与验证命令），由设计者在调研同一轮产出',
+            additionalProperties: false,
+            required: ['sliceId', 'architecture', 'details', 'outOfScope'],
+            properties: {
+              sliceId: { type: 'string' },
+              architecture: { type: 'string', description: '本片架构决策与边界，≤400 字；写契约与行为，不写实现步骤' },
+              details: {
+                type: 'string',
+                description: '落地层：受影响 file:line（至少引用 2 个 research 符号）、禁改区、验证命令'
+              },
+              outOfScope: {
+                type: 'array',
+                description: '本片明确不改的东西（相邻功能、顺手重构、相邻接口）；没有就写空数组，不要省略',
+                items: { type: 'string' }
+              },
+              openQuestions: { type: 'array', items: { type: 'string' } }
+            }
+          }
         }
       }
     }
@@ -589,6 +629,7 @@ const DESIGN_PLAN_SCHEMA = {
       description: '仍需用户拍板的问题；为空表示无需追问。不要用默认假设填空',
       items: { type: 'string' }
     }
+    // notYetSpecified / outOfScope 定义在 PLAN_SCHEMA 上：批处理与逐阶段共用同一套必填字段。
   })
 };
 
@@ -839,7 +880,7 @@ const REVIEW_AGENTS_GUIDE = reviewStandardInline
       ].join('\n')
     : FALLBACK_REVIEW_GUIDE);
 
-const planPrompt = (req, digest) => {
+const planPrompt = (req, digest, outOfScopePath) => {
   const lines = [
     '你是架构设计者。基于下面的需求，产出主计划与切片方案。',
     '',
@@ -853,14 +894,33 @@ const planPrompt = (req, digest) => {
     '- 先做代码调研（读实际代码定位受影响符号），再给设计；不要凭猜测写契约。',
     '- interfaceContract 必须完整：签名、语义、生命周期、错误路径、版本/缓存失效。',
     '- 切片边界要求：每片可独立编译/验证/回滚；片间依赖单向；无跨片循环依赖。',
+    '- **宽改走 expand–contract 三段**：机械性改动（重命名、换类型、移文件、批量改签名）横跨全库时，',
+    '  拆成 expand（新旧并存）→ migrate（按包/目录分批，各批依赖 expand）→ contract（删旧，依赖全部 migrate），',
+    '  写进各片 scope；不要把它伪装成一片。',
     '- acceptance 必须是可运行命令或可断言结果。',
     '- **每片必须输出 research**：受影响符号 file:line（必须来自实际代码检索，最多 10 个）、',
-    '  会改动的文件（≤5）、禁改区（≤5）、验证命令（≤3）。brief 直接由主会话从 research 提炼，',
-    '  不再单独调研；research 缺失或编造行号视为设计未完成。',
+    '  会改动的文件（≤5）、禁改区（≤5）、验证命令（≤3）；research 缺失或编造行号视为设计未完成。',
+    '- **必须输出 `notYetSpecified`（迷雾）与 `outOfScope`（出界）**：迷雾 = 范围内但还说不清、暂不能切片的疑点；',
+    '  出界 = 明确不做的事 + 理由（会进跨任务知识库，后续任务不再重复讨论）。两者都不要写已定的决策。',
+    '- **每片必须同时输出 brief**（`{sliceId, architecture, details, outOfScope, openQuestions?}`）：你就是唯一调研者，',
+    '  直接用手上的 research 写，不要再起调研。architecture 是本片架构决策与边界（≤400 字）；',
+    '  details 是落地层，必须含 `file:line`、禁改区与验证命令，并**至少引用 2 个上面 research 里的符号/文件**'
+    + '（宿主会硬校验引用数）；architecture 写契约与行为（可长期有效），details 的行号只是入口提示。',
+    '  outOfScope 显式列本片不该动的东西（可为空数组但必须写），缺字段或引用不足会在 render-implement 被拦住。',
     '- 输出预算：plan.summary ≤800 字；interfaceContract ≤2000 字；每片 scope / acceptance 各 ≤600 字。',
     '- 不复述需求与讨论结论，只写新增信息；不写实现步骤、不写代码。',
     `- 切片数不超过 ${maxSlices}。`
   ];
+  if (typeof outOfScopePath === 'string' && outOfScopePath.trim() !== '') {
+    lines.push(
+      '',
+      '## 已拒绝过的需求（跨任务知识库）',
+      outOfScopePath,
+      '',
+      '- 该文件存在就先 read；里面已明确不做的方案不要重复提出、也不要重新论证其取舍。',
+      '- 本轮的 `outOfScope[]` 会由宿主写回这个文件，按主题记录「不做 + 理由」。'
+    );
+  }
   if (typeof digest === 'string' && digest.trim().length > 0) {
     lines.push(
       '',
@@ -1061,6 +1121,12 @@ const implementPrompt = (slice, brief, briefReview) => withStandards([
   '',
   '## brief 落地层（file:line / 验证命令 / 验收标准）',
   (brief && brief.details) ? brief.details : '(缺失)',
+  '- 上面行号只是入口提示：以实际代码为准，位置变了就按行为与契约描述自行定位。',
+  '',
+  '## 本片出界（不得触碰）',
+  ...((brief && Array.isArray(brief.outOfScope) && brief.outOfScope.length > 0)
+    ? brief.outOfScope.map((item) => '- ' + item)
+    : ['- （本片未声明相邻禁区；仍以「写入范围」硬约束为准）']),
   '',
   '## 设计审查结论（JSON）',
   JSON.stringify(briefReview, null, 2),
@@ -1465,6 +1531,10 @@ function requireStageBrief(value) {
     throw new Error('args.brief is missing required field(s): ' + missing.join(', ')
       + ' (refuse to render placeholder text)');
   }
+  // 出界必须显式声明：空数组可以（本片没有相邻禁区），缺字段不行——否则实现者会自己扩大范围。
+  if (!Array.isArray(briefValue.outOfScope)) {
+    throw new Error('args.brief is missing required field: outOfScope（数组，可为空；显式写本片不该动的东西）');
+  }
   return briefValue;
 }
 
@@ -1563,6 +1633,11 @@ function assertBriefShape(brief, label) {
     throw new Error(label + '.details 必须写明验证命令（如 cmake --build … / ctest / node --test / exit 0）：'
       + 'brief 要能直接交给 Tasker 执行');
   }
+  // 出界必须显式声明：空数组可以（本片没有相邻禁区），缺字段不行——否则实现者会自己扩大范围。
+  if (!Array.isArray(brief.outOfScope)) {
+    throw new Error(label + '.outOfScope 必须是数组（可为空）：显式写本片不该动的东西，'
+      + '避免实现者顺手扩大范围');
+  }
   return brief;
 }
 
@@ -1649,7 +1724,8 @@ function designOutputSuffix() {
     '',
     '## 输出格式（硬要求）',
     '只输出一个 JSON 对象（不要 markdown 围栏、不要解释文字），字段按 DESIGN_PLAN_SCHEMA：',
-    'summary / interfaceContract / slices / decisions / openQuestions；slices 每项含 id/title/scope/acceptance/research。',
+    'summary / interfaceContract / slices / decisions / openQuestions / notYetSpecified / outOfScope；',
+    'slices 每项含 id/title/scope/acceptance/research/brief。',
     '不要写任何文件；宿主会把结果写入设计产物。'
   ].join('\n');
 }
@@ -1677,19 +1753,26 @@ if (isStageMode) {
   log('mode=' + mode + '; runContext=' + JSON.stringify(runContext));
 
   if (mode === 'design') {
-    const requirement = requireStageString(A.requirement, 'requirement');
-    const digest = requireStageString(A.discussionDigest, 'discussionDigest');
     const renderDesignOnly = A.renderDesign === true;
     const ingestDesign = isPlainObject(A.codeDesign) ? A.codeDesign : null;
+    const externalDesigner = A.externalAgents?.designer?.enabled === true;
     if (renderDesignOnly && ingestDesign !== null) {
       throw new Error('args.renderDesign 与 args.codeDesign 不能同时使用');
     }
-    if (A.externalAgents?.designer?.enabled === true && !renderDesignOnly && ingestDesign === null) {
+    if (externalDesigner && !renderDesignOnly && ingestDesign === null) {
       throw new Error('designer 已启用外部 agent：请用 renderDesign/codeDesign');
     }
+    // render 与直接派发都要需求；codeDesign 只回收，不再要求 Lead 重传需求与讨论结论。
+    const requirement = (renderDesignOnly || ingestDesign === null)
+      ? requireStageString(A.requirement, 'requirement')
+      : null;
+    const digest = (renderDesignOnly || ingestDesign === null)
+      ? requireStageString(A.discussionDigest, 'discussionDigest')
+      : null;
     if (renderDesignOnly) {
       return {
-        ok: true, mode: 'design-render', external: true, prompt: planPrompt(requirement, digest) + designOutputSuffix(),
+        ok: true, mode: 'design-render', external: externalDesigner,
+        prompt: planPrompt(requirement, digest, A.outOfScopePath) + designOutputSuffix(),
         schemaName: 'DESIGN_PLAN_SCHEMA', outputSchema: DESIGN_PLAN_SCHEMA,
         routes: ROUTES, runContext,
         reviewStandardPath: EXPECTED_STANDARD,
@@ -1699,7 +1782,7 @@ if (isStageMode) {
     const designed = ingestDesign !== null
       ? validateDesignResult(ingestDesign)
       : await runPhase(STAGE_DEFS.design, '', () => agent(
-        planPrompt(requirement, digest), { label: 'design-plan', ...DESIGN, schema: DESIGN_PLAN_SCHEMA }));
+        planPrompt(requirement, digest, A.outOfScopePath), { label: 'design-plan', ...DESIGN, schema: DESIGN_PLAN_SCHEMA }));
     if (designed === null) {
       return {
         ok: false, mode, stage: 'design', runContext, routes: ROUTES,
@@ -1710,10 +1793,36 @@ if (isStageMode) {
     }
     const decisions = Array.isArray(designed.decisions) ? designed.decisions : [];
     const openQuestions = Array.isArray(designed.openQuestions) ? designed.openQuestions : [];
+    // 迷雾（范围内但还说不清）与出界（明确不做 + 理由）：进 plan.json，出界同时进跨任务知识库。
+    const rawNotYetSpecified = designed.notYetSpecified;
+    const notYetSpecified = Array.isArray(rawNotYetSpecified) ? rawNotYetSpecified : [];
+    const rawOutOfScope = Array.isArray(designed.outOfScope) ? designed.outOfScope : [];
+    const outOfScope = rawOutOfScope.filter((item) => isPlainObject(item)
+      && typeof item.topic === 'string' && item.topic.trim() !== ''
+      && typeof item.reason === 'string' && item.reason.trim() !== '');
+    const droppedOutOfScope = rawOutOfScope.length - outOfScope.length;
+    designed.notYetSpecified = notYetSpecified;
+    designed.outOfScope = outOfScope;
     normalizeResearch(designed);
+    // brief 由设计者同轮产出：缺了就在回收处点名，别等到 render-implement 才炸。
+    const missingBrief = (Array.isArray(designed.slices) ? designed.slices : [])
+      .filter((slice) => !isPlainObject(slice && slice.brief)
+        || typeof slice.brief.architecture !== 'string' || slice.brief.architecture.trim() === ''
+        || typeof slice.brief.details !== 'string' || slice.brief.details.trim() === '')
+      .map((slice) => String(slice && slice.id));
+    const warnings = missingBrief.length > 0
+      ? ['切片 ' + missingBrief.join('、') + ' 缺少 brief：render-implement 会被门禁拦住，请重派 designer 补齐']
+      : [];
+    if (droppedOutOfScope > 0) {
+      warnings.push('有 ' + droppedOutOfScope + ' 条 outOfScope 缺 topic/reason 被丢弃：出界记录不全会让后续任务重复讨论，请重派 designer 补齐');
+    }
+    if (!Array.isArray(rawNotYetSpecified)) {
+      warnings.push('design 未输出 notYetSpecified：迷雾清单缺失，后续可能把说不清的点当成已定');
+    }
     return {
       ok: true, mode, stages: ['design'], runContext, routes: ROUTES,
-      external: ingestDesign !== null, plan: designed, decisions, openQuestions,
+      external: ingestDesign !== null, plan: designed, decisions, openQuestions, warnings,
+      notYetSpecified, outOfScope,
       reviewStandardPath: EXPECTED_STANDARD,
       reviewStandardConfirmed: reviewConfirmation(),
       nextAction: 'ask-user'
@@ -2002,7 +2111,7 @@ if (isStageMode) {
   }
   const stageBrief = resolveBrief(stageSlice, stageSliceId, A.brief);
   return {
-    ok: true, mode, stages: [], sliceId: stageSliceId, title: stageSlice.title,
+    ok: true, mode, stages: [], sliceId: stageSliceId, title: stageSlice.title, round,
     prompt: fixPrompt(stageSlice, stageBrief, implValue, A.findings, round, A.userFeedback),
     runContext, routes: ROUTES,
     reviewStandardPath: EXPECTED_STANDARD,
@@ -2027,7 +2136,7 @@ if (mode === 'plan-only') {
   for (const stage of PLAN_STAGES) {
     if (stage === 'design') {
       round = 1;
-      plan = await runPhase(STAGE_DEFS.design, '', () => agent(planPrompt(requirement, A.discussionDigest), {
+      plan = await runPhase(STAGE_DEFS.design, '', () => agent(planPrompt(requirement, A.discussionDigest, A.outOfScopePath), {
         label: 'design-plan', ...DESIGN, schema: PLAN_SCHEMA
       }));
       if (plan === null) {

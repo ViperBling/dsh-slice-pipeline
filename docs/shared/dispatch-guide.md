@@ -19,6 +19,11 @@
 
 - 用户明确说"Opus 审查 / 派发 Opus"时，忽略分档、全量 Opus；未指定时按[审查派发规范「审查模型分层」](../review/review-dispatch.md)执行，并在派发说明里写一句分档依据。
 - 派发到这两个路由之外、或子代理模型选择已开启（`subagentModelSelectionPolicy` 非空）时，必须**显式传 `reasoning_effort`**（Opus→`max`、GPT→`xhigh`），不依赖默认值。
+- **`reasoning_effort` 不能单独传**：`subagent` 要求 `provider` / `model` / `reasoning_effort` **三者成组**；只给档位会报 `child LLM 'reasoning_effort' requires both 'provider' and 'model'`。Slice Pipeline 的 render 结果里 `dispatchHint` 已把该角色的 provider/model/effort 拼好，照抄即可。
+- **实例闸门**：`subagent` 是 `dsh-tool-subagent` 的实例，`modelSelection` 关闭时这三个参数**根本不在工具参数表里**，传了会报 `child model selection is disabled for this tool instance`。这时整组省略、按 profile 默认（`agent-default-model` 的 provider/model/`reasoningEffort`）跑，并在汇报里写明**实际**档位；不要重试、不要伪造档位。
+- **宿主已替你探测**：Slice Pipeline 的 render 结果里 `dispatchHint.modelSelectionExposed` 就是探测结论——`false` 走整组省略，`true` 走成组传，`null`（注册表不可用）先试成组、报 disabled 再省略。派发前用 `list_agents` / 报错原文核对，不要自己去找工具定义。
+- **第二道闸门**：即使开了 `modelSelection`，显式路由还必须在该 Session 的白名单里（`subagent-model-selection-settings` 的 routes），否则报 `child LLM route "…" is not allowed for this Session`；这时改走默认路由或在 UI 侧放行，不要反复换写法重试。
+- **要 Opus + `max` 又不想动 subagent 配置**：只有 Designer / Reviewer 两个角色可用 `external_agent_run`，且必须同时满足三个前置条件——① 用户在插件设置里启用了 `externalAgents.<role>.enabled`（未启用时该工具直接报错）；② 本机装有 `claude` CLI（进度写进 DSH job）；③ 用户接受这一步走外部只读通道。它用插件自己的 `effortLevel`，不受 `subagent` 实例开关与 Session 白名单限制，但**不是绕过路由闸门的兜底**：外部通道严格只读、失败只报错、不静默退回 DSH 路由；实现 / 修复（tasker）角色不走外部通道。
 
 用户在后续更新该约定时会明确告知；收到更新后必须同步修改本条约定的模型标识。
 

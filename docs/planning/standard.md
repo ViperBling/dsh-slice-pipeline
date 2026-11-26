@@ -31,11 +31,12 @@
 
 ## 4. Slice brief
 
-**brief 由主会话根据设计结果产出（不派 agent）**：`design` 阶段已输出每片 `research`（受影响符号 `file:line`、涉及文件、禁改区、验证命令）；用户确认设计后，主会话把 brief 写进 `plan.json` 的 `slices[i].brief`，字段 `{sliceId, architecture, details, openQuestions?}`：
+**brief 由 designer 在 design 同一轮产出（主会话不代写）**：设计者在调研同一轮已经拿到 `research`（受影响符号 `file:line`、涉及文件、禁改区、验证命令），因此直接把每片 brief 一起输出，写进 `slices[i].brief`，字段 `{sliceId, architecture, details, outOfScope, openQuestions?}`。宿主在 design 回收时落盘 `plan.json`，主会话只核对 `designRef` 与 `warnings`，不读写 brief 正文：
 
 - `architecture`（≤1 页）：本片改动落在哪些模块、依赖方向、接口/契约增量、被拒绝的替代方案；
-- `details`：受影响符号的 `file:line`、禁改区、验证命令、验收标准——**必须含至少一个 `file:line` 与一条验证命令**，`render-implement` 会硬校验；
-- brief 不再单独起调研：设计阶段的 `research` 是唯一代码调研来源，缺失或编造行号视为设计未完成，回到 `design` 补。
+- `details`：受影响符号的 `file:line`、禁改区、验证命令、验收标准——**必须含至少一个 `file:line` 与一条验证命令**，`render-implement` 会硬校验；行号只是入口提示，任务书会注明「以实际代码为准」，所以 `architecture` 必须写成能长期有效的契约与行为描述；
+- `outOfScope`：本片**明确不该动**的东西（相邻功能、顺手重构、相邻接口），数组可为空但必须显式声明——缺这个字段 `render-implement` 直接拒绝，避免实现者自己扩大范围；
+- brief 不单独起调研、也不改由主会话代写：设计阶段的 `research` 是唯一代码调研来源，designer 输出里缺 brief 或叙述与 research 对不上，视为设计未完成，重派 designer 补齐。
 
 brief 是后续生成与审查模型的上下文入口；`briefReview` 已归档，brief 写完直接进实现。brief 文字按[产出文档语言规范](../shared/plain-language.md)写：先结论后依据、术语首次出现解释、不写流程黑话。
 
@@ -56,12 +57,39 @@ brief 是后续生成与审查模型的上下文入口；`briefReview` 已归档
 
 - **机械校验**：`render-implement` / `render-fix`（round=1）与批处理 `slice` 都会校验该字段——缺记录、`sliceId` 与本片不符、`userConfirmed != true`、无决策又无豁免 → 直接报错且不渲染任务书；`openQuestions` 非空 → 返回 `nextAction=ask-user`。
 - **豁免**：用户明说本片不用讨论时写 `waiver: { "byUser": true, "quote": "用户原话" }`，原话照抄；豁免不等于可以自行拍板，仍受主计划接口契约与切片边界约束。
-- **冲突回流**：主会话写 brief 时发现讨论结论与设计/代码现实冲突，必须交回用户；不得自行改方向或静默按旧结论实现。
+- **冲突回流**：designer 在产出 brief 时发现讨论结论与设计/代码现实冲突，必须在 `openQuestions` 里提出并交回用户；主会话不代改方向，也不静默按旧结论实现。
 - `discussion` 是门禁输入，不进各阶段 prompt 的「本片定义」JSON；本片决策由 brief 的 `architecture` 层体现。
+
+**讨论怎么问（轮次法）**：把讨论当成一棵设计树，按轮次推进，别一次性甩一长串问题。
+
+- **一轮只问 frontier**：把「前置已经定下来」的问题挑出来，这一轮能问的一次问完；每题编号并**附推荐答案**，措辞让用户一句「就按你说的」就能过。
+- **事实归子代理，决策归用户**：需要读代码 / 查文档才能回答的前提，派子代理去查（不要反问用户）；只有需要拍板的取舍才问用户，问完等回答。
+- **答完再算下一轮**：已定的把下一层推开，未定的留到下一轮；frontier 空 = 讨论结束。
+- `openQuestions` 就是还没答的 frontier：非空即未讨论完，不得进入实现。
 
 ### 4.2 brief 产出后的第一道检查
 
-主会话写完 `slices[i].brief` 后，用 `render-implement` 渲染任务书；brief 缺字段、`sliceId` 不一致、`details` 缺 `file:line` 或验证命令都会在这里报错——修 brief 即可。`mode='brief'`（派 agent 写 brief）已从工具入口移除（脚本层仅保留手工内联兜底），不要回退重跑 agent，那会重复调研。
+`render-implement` 渲染任务书时会校验 `slices[i].brief`：缺字段、`sliceId` 不一致、`details` 缺 `file:line` 或验证命令、引用不足 2 个 research 符号都会在这里报错——把错误原文交回原 designer 补齐即可（`mode='brief'` 已从工具入口移除，脚本层仅保留手工内联兜底）。
+
+### 4.3 切片粒度与宽改（expand–contract）
+
+- **垂直切片**：每片贯穿「改动 → 可验证结果」的完整路径，单独可编译、可验证、可回滚；片间依赖单向无环。避免只改一层的横切片——改完不能独立验证的切片不算切片。
+- **粒度**：以「一个新鲜上下文的子代理能独立做完」为准；超出就先拆，不要把多个目标塞进同一份任务书。
+- **宽改例外**：机械性改动（重命名符号、换类型、移文件、批量改签名）爆炸半径横跨全库，任何单片都无法保持绿色。按三段序列切，每段保持编译通过：
+  1. **expand**：新形态与旧形态并存，旧调用点一律不动；
+  2. **migrate**：按包 / 目录 / 模块分批迁移调用点，每批一片，依赖 expand；
+  3. **contract**：旧形态已无调用方后删除，依赖全部 migrate 片。
+
+  报切片时把这三段写进各片 `scope`，不要把一个宽改伪装成单片，也不要因为"看起来是一个改动"就跳过 expand。
+
+### 4.4 迷雾与出界（design 的两个必填产物）
+
+`design` 除了 `slices` 还要交两张清单，它们决定"这次不做什么"和"还没想清什么"：
+
+- **迷雾 `notYetSpecified`**：范围内、但还说不清到能切片的疑点。写成一句话的疑点，不要预先切成片；后续解决一个就毕业成一个切片或并进某片。
+- **出界 `outOfScope`**：明确不做的事 + 理由（`{topic, reason}`）。由宿主按任务分段写进 `outDir` 上一级的 `out-of-scope.md`（默认 `<项目>/AIOut/out-of-scope.md`），新任务的 design 会拿到这个路径并要求先读、不得重复讨论已被拒绝的方案。
+
+判据：能说清的问题写成切片或迷雾；说不清能不能要的，才进出界。
 
 ## 5. 与 slice-pipeline 的衔接
 

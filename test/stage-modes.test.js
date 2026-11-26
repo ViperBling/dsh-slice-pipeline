@@ -3,11 +3,12 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  MAX_RESULT_CHARS, createPipelineTool, jobOutcome, validateRunParams
+  MAX_RESULT_CHARS, createPipelineTool, jobOutcome, probeSubagentOverrides, validateRunParams
 } from '../lib/pipeline-tool.js'
+import { createExternalAgentTool } from '../lib/external-agent.js'
 import { readConfig } from '../lib/config.js'
 import { ROLES, fakeModules } from './helpers/fixtures.js'
 
@@ -22,7 +23,7 @@ const BASE = {
   reviewStandardPath: 'C:/p/docs/review/standard'
 }
 const ECHO = 'C:/p/docs/review/standard'
-const BRIEF = { sliceId: 'S1', architecture: 'arch', details: 'lib/x.js:42 加缓存；验证：exit 0' }
+const BRIEF = { sliceId: 'S1', architecture: 'arch', details: 'lib/x.js:42 加缓存；验证：exit 0', outOfScope: [] }
 const PLAN = {
   summary: 's',
   interfaceContract: 'c',
@@ -210,7 +211,8 @@ test('batch plan-only prompts/result match the pre-S1 baseline', async () => {
   )
   assert.equal(run.error, null)
   assert.deepEqual(run.calls.map((call) => call.opts.label), ['design-plan'])
-  assert.equal(batchSnapshot(run), 'ac00809c8477')
+  // 基线已更新：design prompt 现在要求 designer 同轮产出每片 brief（不再由 Lead 代写）。
+  assert.equal(batchSnapshot(run), 'de6e910fe5ab')
 })
 
 test('batch slice prompts/result match the pre-S1 baseline', async () => {
@@ -223,7 +225,7 @@ test('batch slice prompts/result match the pre-S1 baseline', async () => {
   )
   assert.equal(run.error, null)
   assert.deepEqual(run.calls.map((call) => call.opts.label), ['impl:S1', 'code-review:S1'])
-  assert.equal(batchSnapshot(run), '35653eb459ad')
+  assert.equal(batchSnapshot(run), 'b8992edc71f7')
 })
 
 test('batch slice fix loop prompts/result match the pre-S1 baseline', async () => {
@@ -249,7 +251,7 @@ test('batch slice fix loop prompts/result match the pre-S1 baseline', async () =
   assert.equal(run.error, null)
   assert.deepEqual(run.calls.map((call) => call.opts.label),
     ['impl:S1', 'code-review:S1', 'fix-1:S1', 'code-review-fix-1:S1'])
-  assert.equal(batchSnapshot(run), '7566eeabe743')
+  assert.equal(batchSnapshot(run), 'caedbd189d15')
 })
 
 // ---------------------------------------------------------------------------
@@ -290,7 +292,10 @@ test('design schema variant is not baked into the batch PLAN_SCHEMA', async () =
     passingAgent
   )
   const batchSchema = batch.calls[0].opts.schema
-  assert.deepEqual(batchSchema.required, ['summary', 'interfaceContract', 'slices'])
+  // 迷雾/出界是两种路径共用的必填产物；decisions/openQuestions 仍只属于 design 变体。
+  assert.deepEqual(batchSchema.required, ['summary', 'interfaceContract', 'slices', 'notYetSpecified', 'outOfScope'])
+  assert.ok(batchSchema.properties.notYetSpecified)
+  assert.ok(batchSchema.properties.outOfScope)
   assert.equal(batchSchema.properties.decisions, undefined)
   assert.equal(batchSchema.properties.openQuestions, undefined)
 })
@@ -518,13 +523,13 @@ test('validateRunParams accepts every stage mode with its required fields', () =
 })
 
 test('validateRunParams names the mode and every missing required field', () => {
+  // planFile 可省略（宿主回落 <outDir>/plan.json）；impl / findings 可由 implPath / findingsPath 替代，
+  // 因此它们不在必填清单里，改由下面的专门用例覆盖。
   const required = {
     design: ['requirement', 'discussionDigest'],
-    review: [
-      'planFile', 'sliceId', 'impl', 'patchPath', 'docPath', 'round', 'userFeedback', 'preflight'
-    ],
-    'render-implement': ['planFile', 'sliceId'],
-    'render-fix': ['planFile', 'sliceId', 'impl', 'findings', 'round', 'userFeedback']
+    review: ['sliceId', 'patchPath', 'docPath', 'round', 'userFeedback', 'preflight'],
+    'render-implement': ['sliceId'],
+    'render-fix': ['sliceId', 'round', 'userFeedback']
   }
   for (const [mode, fields] of Object.entries(required)) {
     for (const field of fields) {
@@ -536,6 +541,27 @@ test('validateRunParams names the mode and every missing required field', () => 
       assert.ok(checked.error.includes(field), `${mode}/${field}: ${checked.error}`)
     }
   }
+})
+
+test('validateRunParams accepts implPath / findingsPath in place of impl / findings', () => {
+  const review = { ...VALID.review }
+  delete review.impl
+  assert.equal(validateRunParams({ ...review, implPath: 'C:/w/AIOut/t/impl/S1-r1.json' }).ok, true)
+  const fix = { ...VALID['render-fix'] }
+  delete fix.impl
+  delete fix.findings
+  const checked = validateRunParams({
+    ...fix,
+    implPath: 'C:/w/AIOut/t/impl/S1-r1.json',
+    findingsPath: 'C:/w/AIOut/t/reviews/S1-review-r1.json'
+  })
+  assert.equal(checked.ok, true, checked.error)
+  // 对象与路径不能同时给，也不能两个都不给
+  assert.match(String(validateRunParams({ ...VALID.review, implPath: 'x.json' }).error), /二选一/)
+  const bare = { ...VALID['render-fix'] }
+  delete bare.impl
+  delete bare.findings
+  assert.match(String(validateRunParams(bare).error), /impl 或 implPath/)
 })
 
 test('validateRunParams rejects forbidden params per mode', () => {
@@ -654,13 +680,83 @@ test('render-implement host call reads the files, starts no agent and returns a 
     const fixture = batchEngine.runs[0].calls.find((call) => call.opts.label === 'impl:S1').prompt
     assert.equal(result.prompt, fixture)
 
-    // The task book comes back verbatim (no JSON escaping) and carries the fingerprint.
+    // 回包不内联任务书全文：只给落盘路径、短派发消息、指纹与开头预览。
     const [block] = definition.output.render({}, out)
-    assert.ok(block.text.includes(result.prompt), 'prompt must appear verbatim in the rendered text')
+    assert.equal(block.text.includes(result.prompt), false, '任务书全文不得内联进回包')
+    assert.ok(block.text.includes(result.taskBookPath))
+    assert.ok(block.text.includes(result.dispatchMessage))
     assert.ok(block.text.includes(`sha12: ${result.sha12}`))
+    assert.ok(block.text.includes(result.prompt.slice(0, 120)))
+    // 全文只在文件里，且和 prompt 一致（前缀 + 指纹 + 契约）。
+    assert.ok((await readFile(result.taskBookPath, 'utf8')).includes(result.prompt))
     const background = jobOutcome({ stopReason: 'completed', agentsStarted: 0, value: result })
     assert.equal(background.status, 'completed')
-    assert.ok(background.result.includes(result.prompt))
+    assert.equal(background.result.includes(result.prompt), false)
+    assert.ok(background.result.includes(result.taskBookPath))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('render-implement writes the task book to outDir/prompts and returns a short dispatch message', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-taskbook-'))
+  try {
+    const planFile = join(dir, 'plan.json')
+    await writeFile(planFile, JSON.stringify(await seedDesign(dir, PLAN)))
+    const engine = workflowEngine(passingAgent)
+    const { definition } = realTool(engine)
+    const out = await definition.execute({
+      mode: 'render-implement', planFile, sliceId: 'S1', ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a1'))
+
+    const value = out.result
+    const expected = join(dir, 'prompts', 'S1-implement.prompt.txt')
+    assert.equal(value.taskBookPath, expected)
+    const text = await readFile(value.taskBookPath, 'utf8')
+    // 任务书文件自带全文 + 指纹 + 输出契约，子代理只 read 这一个文件就能开工。
+    assert.ok(text.includes(value.prompt))
+    assert.ok(text.includes(`sha12: ${value.sha12}`))
+    // tasker 交付改成「写 payload 文件 + 只回路径」：上下文里不再出现整份 JSON。
+    assert.ok(text.includes('交付时把结果写成 JSON 文件：' + value.implPayloadPath))
+    assert.ok(text.includes('"implPath"'))
+    // 派发消息只指路 + 指纹，不复述任务内容。
+    assert.ok(value.dispatchMessage.includes(expected))
+    assert.ok(value.dispatchMessage.includes(value.sha12))
+    assert.equal(value.dispatchMessage.includes(value.prompt.slice(0, 80)), false)
+
+    // 渲染文本只给「路径 + 短派发消息 + 预览」，不回内联全文。
+    const [block] = definition.output.render({}, out)
+    assert.ok(block.text.includes(value.dispatchMessage))
+    assert.equal(block.text.includes(value.prompt), false, '任务书全文不得内联进回包')
+    assert.ok(block.text.includes(value.promptPreview))
+    assert.ok(block.text.indexOf(value.dispatchMessage) < block.text.indexOf(value.promptPreview))
+
+    // 同一片同一轮重渲染落到同一路径，子代理读到的永远是最新版。
+    const again = await definition.execute({
+      mode: 'render-implement', planFile, sliceId: 'S1', ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a2'))
+    assert.equal(again.result.taskBookPath, expected)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('render-fix task book lands at a round-scoped path so rounds never collide', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-taskbook-fix-'))
+  try {
+    const planFile = join(dir, 'plan.json')
+    await writeFile(planFile, JSON.stringify(await seedDesign(dir, PLAN)))
+    const { definition } = realTool(workflowEngine(passingAgent))
+    const out = await definition.execute({
+      mode: 'render-fix', planFile, sliceId: 'S1',
+      impl: { ...IMPL, patchPath: join(dir, 'S1.patch'), docPath: join(dir, 'S1-doc') },
+      findings: { verdict: 'revise', findings: [] },
+      round: 2, userFeedback: '用户意见正文', ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a1'))
+    assert.equal(out.result.taskBookPath, join(dir, 'prompts', 'S1-fix-r2.prompt.txt'))
+    const text = await readFile(out.result.taskBookPath, 'utf8')
+    assert.ok(text.includes('fixDeltaPath'))
+    assert.ok(out.result.dispatchMessage.includes('S1-fix-r2.prompt.txt'))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -755,7 +851,8 @@ test('an oversized task book fails fast instead of being truncated', async () =>
         brief: {
           sliceId: 'S1',
           architecture: 'arch',
-          details: 'lib/x.js:1 加缓存；验证：exit 0；' + 'x'.repeat(MAX_RESULT_CHARS + 100)
+          details: 'lib/x.js:1 加缓存；验证：exit 0；' + 'x'.repeat(MAX_RESULT_CHARS + 100),
+          outOfScope: []
         }
       }))
     }
@@ -1266,6 +1363,231 @@ test('host renderReview returns prompt + sha12 + reviewer effort and starts no a
     assert.ok(out.result.prompt.includes(out.result.reviewPackage.path))
     assert.equal(out.result.sha12, sha12(out.result.prompt))
     assert.equal(out.result.reasoningEffort, 'max')
+    // 派发参数必须成组给出：provider/model/effort 三者一起，或一个都不给。
+    const hint = out.result.dispatchHint
+    assert.equal(hint.role, 'reviewer')
+    assert.equal(hint.reasoningEffort, 'max')
+    assert.ok(hint.provider && hint.model, 'dispatchHint 要带上该角色的 provider/model')
+    assert.match(hint.example, /provider: .+, model: .+, reasoning_effort: 'max'/)
+    assert.match(hint.rule, /成组/)
+    assert.equal(hint.modelSelectionExposed, null, '没有探测依赖时必须如实报「未探测到」')
+    assert.equal(hint.guidance, 'try-pass-all')
+    const [block] = definition.output.render({}, out)
+    assert.ok(block.text.includes('派发结论：'), '模型可见文本要写明派发结论')
+    assert.ok(block.text.includes('先试成组传'), '未探测到时要给「先试成组」的降级路径')
+    assert.ok(block.text.includes(`reasoning_effort=${hint.reasoningEffort}`))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('every accepted parameter is declared in the model-facing parameters table', () => {
+  const { definition } = realTool(workflowEngine(passingAgent))
+  const declared = Object.keys(definition.parameters)
+  for (const key of ['implPath', 'findingsPath', 'discussion', 'impl', 'findings', 'runContext', 'codeReview', 'codeDesign']) {
+    assert.ok(declared.includes(key), `参数表缺少 ${key}：模型无从发现，coerceArguments 也不会归一它`)
+  }
+})
+
+test('plan-only also receives the cross-task out-of-scope path', async () => {
+  const { definition } = realTool(workflowEngine(passingAgent))
+  const out = await definition.execute({
+    mode: 'plan-only', requirement: '需求', repoRoot: 'C:/w', outDir: 'C:/w/AIOut/t', taskName: 't', dryRun: true
+  }, exec('a1'))
+  assert.equal(out.kind, 'dry-run')
+  assert.equal(out.args.outOfScopePath, join('C:/w/AIOut', 'out-of-scope.md'))
+})
+
+test('implPath payload cannot smuggle deliverables outside outDir', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-implpath-out-'))
+  try {
+    const planFile = join(dir, 'plan.json')
+    await writeFile(planFile, JSON.stringify(await seedDesign(dir, PLAN)))
+    const implFile = join(dir, 'impl', 'S1-r1.json')
+    await mkdir(join(dir, 'impl'), { recursive: true })
+    await writeFile(implFile, JSON.stringify({
+      sliceId: 'S1', patchPath: 'C:/Users/someone/evil.patch', docPath: join(dir, 'S1-doc.md'), verifyResult: 'exit 0'
+    }))
+    const engine = workflowEngine(passingAgent)
+    const { definition } = realTool(engine)
+    await assert.rejects(
+      () => definition.execute({
+        mode: 'review', planFile, sliceId: 'S1', implPath: implFile,
+        patchPath: join(dir, 'S1.patch'), docPath: join(dir, 'S1-doc.md'),
+        round: 1, userFeedback: '', preflight: 'exit 0', ...CONTEXT_PARAMS, outDir: dir
+      }, exec('a1')),
+      (error) => {
+        assert.match(String(error.message), /outDir/)
+        return true
+      }
+    )
+    assert.equal(engine.runs.length, 0, '越界的 payload 必须在起 workflow 之前被拒')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('discussion merge refuses to overwrite a plan outside outDir', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'stage-disc-out-'))
+  try {
+    const outDir = join(root, 'task')
+    await mkdir(outDir, { recursive: true })
+    const outside = join(root, 'plan-outside.json')
+    await writeFile(outside, JSON.stringify(await seedDesign(join(root, 'seed'), PLAN)))
+    const before = await readFile(outside, 'utf8')
+    const { definition } = realTool(workflowEngine(passingAgent))
+    await assert.rejects(
+      () => definition.execute({
+        mode: 'render-implement', planFile: outside, sliceId: 'S1',
+        discussion: DISCUSSION, ...CONTEXT_PARAMS, outDir
+      }, exec('a1')),
+      (error) => {
+        assert.match(String(error.message), /outDir 内/)
+        return true
+      }
+    )
+    // 外部 plan 文件必须原样保留（逐字节）
+    assert.equal(await readFile(outside, 'utf8'), before)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a task book that cannot be written fails loudly instead of returning a useless result', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-book-fail-'))
+  try {
+    const planFile = join(dir, 'plan.json')
+    await writeFile(planFile, JSON.stringify(await seedDesign(dir, PLAN)))
+    // 用同名文件占住 prompts/，让 mkdir 失败
+    await writeFile(join(dir, 'prompts'), 'not a directory')
+    const engine = workflowEngine(passingAgent)
+    const { definition } = realTool(engine)
+    await assert.rejects(
+      () => definition.execute({
+        mode: 'render-implement', planFile, sliceId: 'S1', ...CONTEXT_PARAMS, outDir: dir
+      }, exec('a1')),
+      (error) => {
+        assert.match(String(error.message), /任务书落盘失败/)
+        assert.match(String(error.message), /prompts/)
+        return true
+      }
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('external designer gets an external_agent_run hint instead of subagent params', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-external-hint-'))
+  try {
+    const definition = createPipelineTool({
+      pluginRoot: ROOT,
+      getConfig: () => readConfig({ externalAgents: { designer: { enabled: true, cli: 'claude', model: '' } } }),
+      engine: workflowEngine(passingAgent),
+      jobs: undefined
+    }).definition
+    const out = await definition.execute({
+      mode: 'design', requirement: '需求', discussionDigest: '已确认', renderDesign: true,
+      ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a1'))
+    const hint = out.result.dispatchHint
+    assert.equal(out.result.external, true)
+    assert.equal(hint.channel, 'external_agent_run')
+    assert.equal(hint.guidance, 'external')
+    assert.equal(hint.provider, null, '外部通道不该给 subagent 的 provider')
+    assert.match(hint.example, /external_agent_run/)
+    const [block] = definition.output.render({}, out)
+    assert.equal(block.text.includes('subagent({'), false, '外部通道不得教模型用 subagent 派发')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('probeSubagentOverrides reads the scoped definition and never guesses', () => {
+  const agent = { id: 'a1' }
+  const withParams = (parameters) => ({ get: (name, scope) => (name === 'subagent' && scope === agent ? { parameters } : undefined) })
+  // 原生工具：JSON Schema 的 properties
+  assert.deepEqual(
+    probeSubagentOverrides(withParams({ type: 'object', properties: { provider: {}, model: {}, reasoning_effort: {} } }), agent),
+    { exposed: true }
+  )
+  // 只暴露部分参数 → 视为未暴露（成组缺失就整组不能传）
+  assert.deepEqual(
+    probeSubagentOverrides(withParams({ type: 'object', properties: { provider: {}, model: {} } }), agent),
+    { exposed: false }
+  )
+  // 扁平作者方言写法也认
+  assert.deepEqual(probeSubagentOverrides(withParams({ provider: {}, model: {}, reasoning_effort: {} }), agent), { exposed: true })
+  // 探不到就 null，不猜
+  assert.deepEqual(probeSubagentOverrides(withParams({ type: 'object', properties: { prompt: {} } }), agent), { exposed: false })
+  // 认不出的形状（allOf 包裹 / 只有 additionalProperties）不下 exposed:false，回 null 走「先试成组」
+  assert.equal(
+    probeSubagentOverrides(withParams({ type: 'object', allOf: [{ properties: { provider: {}, model: {}, reasoning_effort: {} } }] }), agent),
+    null
+  )
+  assert.equal(probeSubagentOverrides(withParams({ type: 'object', additionalProperties: true }), agent), null)
+  assert.equal(probeSubagentOverrides({ get: () => undefined }, agent), null)
+  assert.equal(probeSubagentOverrides(undefined, agent), null)
+  assert.equal(probeSubagentOverrides({}, agent), null)
+  // 作用域不匹配（agent 不同）也探不到
+  assert.equal(probeSubagentOverrides(withParams({ type: 'object', properties: { provider: {} } }), { id: 'other' }), null)
+  // 定义读取抛错时不冒泡
+  assert.equal(probeSubagentOverrides({ get: () => { throw new Error('boom') } }, agent), null)
+})
+
+test('dispatchHint follows the host probe: omit-all when subagent hides the override params', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-hint-probe-'))
+  try {
+    const planFile = join(dir, 'plan.json')
+    await writeFile(planFile, JSON.stringify(await seedDesign(dir, PLAN)))
+    const build = (probeSubagent) => createPipelineTool({
+      pluginRoot: ROOT,
+      getConfig: () => readConfig({ reasoningEfforts: { task: 'max' } }),
+      engine: workflowEngine(passingAgent),
+      jobs: undefined,
+      probeSubagent
+    }).definition
+
+    const hidden = await build(() => ({ exposed: false })).execute({
+      mode: 'render-implement', planFile, sliceId: 'S1', ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a1'))
+    assert.equal(hidden.result.dispatchHint.modelSelectionExposed, false)
+    assert.equal(hidden.result.dispatchHint.guidance, 'omit-all')
+    assert.equal(hidden.result.dispatchHint.example.includes('provider:'), false, '没暴露就别拼进示例')
+    assert.equal(hidden.result.dispatchHint.reasoningEffort, 'max', '档位仍然如实报出来')
+    const [hiddenBlock] = build(() => ({ exposed: false })).output.render({}, hidden)
+    assert.ok(hiddenBlock.text.includes('整组省略'))
+
+    const shown = await build(() => ({ exposed: true })).execute({
+      mode: 'render-implement', planFile, sliceId: 'S1', ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a2'))
+    assert.equal(shown.result.dispatchHint.modelSelectionExposed, true)
+    assert.equal(shown.result.dispatchHint.guidance, 'pass-all')
+    assert.match(shown.result.dispatchHint.example, /provider: .+, model: .+, reasoning_effort: 'max'/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('dispatchHint omits reasoning_effort when the role has no configured effort', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-hint-nofeffort-'))
+  try {
+    const planFile = join(dir, 'plan.json')
+    await writeFile(planFile, JSON.stringify(await seedDesign(dir, PLAN)))
+    const definition = createPipelineTool({
+      pluginRoot: ROOT,
+      getConfig: () => readConfig({}),
+      engine: workflowEngine(passingAgent),
+      jobs: undefined
+    }).definition
+    const out = await definition.execute({
+      mode: 'render-implement', planFile, sliceId: 'S1', ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a1'))
+    const hint = out.result.dispatchHint
+    assert.equal(hint.role, 'task')
+    assert.equal(hint.reasoningEffort, null)
+    assert.equal(hint.example.includes('reasoning_effort'), false)
+    assert.ok(hint.example.includes('provider:'))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -1441,21 +1763,384 @@ test('codeDesign rejects malformed external output', async () => {
   assert.match(String(run.error.message), /codeDesign/)
 })
 
+test('non-external renderDesign returns the designer task book for Lead dispatch', async () => {
+  const run = await runScript({
+    ...BASE, mode: 'design', requirement: '内部设计需求', discussionDigest: '已确认',
+    renderDesign: true
+  }, passingAgent)
+  assert.equal(run.error, null)
+  assert.equal(run.calls.length, 0)
+  assert.equal(run.result.mode, 'design-render')
+  assert.equal(run.result.external, false, '未启用外部 designer 时不得标记成外部任务书')
+  assert.ok(run.result.prompt.includes('输出格式'))
+  assert.ok(run.result.outputSchema.properties.slices.items.properties.brief, 'slices 里要有 brief')
+  assert.equal(run.result.outputSchema.required.includes('notYetSpecified'), true)
+  assert.equal(run.result.outputSchema.required.includes('outOfScope'), true)
+})
+
+test('host renderDesign returns the designer effort and a stable task-book path', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-design-effort-'))
+  try {
+    const tool = createPipelineTool({
+      pluginRoot: ROOT,
+      getConfig: () => readConfig({ reasoningEfforts: { designer: 'max' } }),
+      engine: workflowEngine(() => {
+        throw new Error('renderDesign must not dispatch an agent')
+      }),
+      jobs: undefined
+    })
+    const out = await tool.definition.execute({
+      mode: 'design', requirement: '内部设计需求', discussionDigest: '已确认',
+      renderDesign: true, ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a-design'))
+    const value = out.result
+    assert.equal(value.reasoningEffort, 'max', 'designer 的 effort 要回传给 Lead')
+    assert.equal(value.taskBookPath, join(dir, 'prompts', 'design.prompt.txt'))
+    assert.ok(value.dispatchMessage.includes(value.sha12))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the whole stage path runs on host-written plan.json, discussion merge and payload paths', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-clean-lead-'))
+  try {
+    const { definition } = realTool(workflowEngine(() => {
+      throw new Error('逐阶段渲染/回收不应派发 agent')
+    }))
+    const plan = {
+      summary: 's',
+      interfaceContract: 'c',
+      slices: [{
+        ...PLAN.slices[0],
+        research: { symbols: ['lib/x.js:42', 'lib/y.js:7'], files: ['lib/x.js'], forbidden: [], verify: ['exit 0'] },
+        brief: { sliceId: 'S1', architecture: 'arch', details: 'lib/x.js:42 加缓存；lib/y.js:7 读缓存；验证：exit 0', outOfScope: [] }
+      }]
+    }
+    // ① design：Lead 只交 plan JSON，宿主落 design.json + plan.json，回包不含 plan
+    const design = await definition.execute({
+      mode: 'design', codeDesign: plan, ...CONTEXT_PARAMS, outDir: dir
+    }, exec('lead'))
+    assert.equal(design.result.plan, undefined)
+    assert.equal(design.result.planOmitted, true)
+    assert.ok(design.result.slices[0].hasBrief)
+
+    // ② 本片讨论：Lead 只交讨论对象，宿主合进 plan.json 并回写
+    const impl = await definition.execute({
+      mode: 'render-implement', sliceId: 'S1', outDir: dir, repoRoot: 'C:/w', taskName: 't',
+      discussion: DISCUSSION
+    }, exec('lead'))
+    assert.equal(impl.kind, 'foreground')
+    const planDoc = JSON.parse(await readFile(join(dir, 'plan.json'), 'utf8'))
+    assert.equal(planDoc.slices[0].discussion.userConfirmed, true)
+    assert.equal(impl.result.implPayloadPath, join(dir, 'impl', 'S1-r1.json'))
+
+    // ③ tasker 写 payload 文件，Lead 只拿路径回收
+    const implPayload = {
+      sliceId: 'S1',
+      patchPath: join(dir, 'S1.patch'),
+      patchLineCount: 12,
+      docPath: join(dir, 'S1-doc.md'),
+      filesChanged: ['lib/x.js'],
+      verifyCommand: 'exit 0',
+      verifyResult: 'exit 0',
+      reverted: true,
+      changedSymbols: ['cache'],
+      contractChanged: false,
+      scopeNote: '',
+      fixDeltaPath: null
+    }
+    await mkdir(join(dir, 'impl'), { recursive: true })
+    await writeFile(implPayload.patchPath, 'diff --git a/lib/x.js b/lib/x.js\n')
+    await writeFile(implPayload.docPath, '# doc\n')
+    await writeFile(impl.result.implPayloadPath, JSON.stringify(implPayload))
+
+    const review = await definition.execute({
+      mode: 'review', sliceId: 'S1', outDir: dir, repoRoot: 'C:/w', taskName: 't',
+      implPath: impl.result.implPayloadPath,
+      patchPath: implPayload.patchPath, docPath: implPayload.docPath,
+      round: 1, userFeedback: '', preflight: 'git apply --check: exit 0',
+      renderReview: true
+    }, exec('lead'))
+    assert.equal(review.result.mode, 'review-render')
+    assert.ok(review.result.taskBookPath.endsWith(join('prompts', 'S1-review-r1.prompt.txt')))
+
+    // ④ 复审：findings 走 review 落盘文件，Lead 只传路径
+    await mkdir(join(dir, 'reviews'), { recursive: true })
+    const reviewPath = join(dir, 'reviews', 'S1-review-r1.json')
+    await writeFile(reviewPath, JSON.stringify({
+      round: 1, sliceId: 'S1', verification: 'pipeline', codeReview: { verdict: 'revise', findings: [] }
+    }))
+    const fix = await definition.execute({
+      mode: 'render-fix', sliceId: 'S1', outDir: dir, repoRoot: 'C:/w', taskName: 't',
+      implPath: impl.result.implPayloadPath, findingsPath: reviewPath,
+      round: 2, userFeedback: '再收一点'
+    }, exec('lead'))
+    assert.equal(fix.result.mode, 'render-fix')
+    assert.ok(fix.result.prompt.includes('再收一点'))
+    assert.equal(fix.result.implPayloadPath, join(dir, 'impl', 'S1-r2.json'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('design render asks for fog/out-of-scope and points at the cross-task knowledge base', async () => {
+  const run = await runScript({
+    ...BASE, mode: 'design', requirement: '需求', discussionDigest: '已确认',
+    renderDesign: true, outOfScopePath: 'C:/w/AIOut/out-of-scope.md'
+  }, passingAgent)
+  assert.equal(run.error, null)
+  assert.equal(run.calls.length, 0)
+  const prompt = run.result.prompt
+  assert.ok(prompt.includes('notYetSpecified'))
+  assert.ok(prompt.includes('outOfScope'))
+  assert.ok(prompt.includes('C:/w/AIOut/out-of-scope.md'))
+  assert.ok(prompt.includes('expand'), '宽改要按 expand–contract 三段切')
+  assert.ok(prompt.includes('outOfScope'), 'brief 也要声明出界')
+})
+
+test('design ingest warns when the fog list is missing instead of passing silently', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-fog-missing-'))
+  try {
+    const plan = {
+      summary: 's',
+      interfaceContract: 'c',
+      slices: [{
+        ...PLAN.slices[0],
+        research: { symbols: ['lib/x.js:42'], files: ['lib/x.js'], forbidden: [], verify: ['exit 0'] },
+        brief: { ...BRIEF }
+      }],
+      outOfScope: []
+    }
+    const { definition } = realTool(workflowEngine(() => {
+      throw new Error('codeDesign 不应派 agent')
+    }))
+    const out = await definition.execute({
+      mode: 'design', codeDesign: plan, ...CONTEXT_PARAMS, outDir: dir, taskName: 't'
+    }, exec('lead'))
+    assert.equal(out.result.notYetSpecifiedCount, 0)
+    assert.ok(out.result.warnings.some((line) => line.includes('notYetSpecified')),
+      'designer 漏掉迷雾清单时必须给出告警：' + JSON.stringify(out.result.warnings))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('design ingest records fog/out-of-scope and maintains the cross-task knowledge base', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'stage-oos-'))
+  const dir = join(root, 'taskA')
+  try {
+    await mkdir(join(root, 'taskB'), { recursive: true })
+    // 预置一份「被旧版本写坏」的知识库：文件头被当成段落重复了一次。
+    await writeFile(join(root, 'out-of-scope.md'),
+      '# 明确不做的需求（跨任务知识库）\n\n## # 明确不做的需求（跨任务知识库）\n\n## taskB\n\n- **旧主题**：早就拒了\n', 'utf8')
+    const plan = {
+      summary: 's',
+      interfaceContract: 'c',
+      slices: [{
+        ...PLAN.slices[0],
+        research: { symbols: ['lib/x.js:42'], files: ['lib/x.js'], forbidden: [], verify: ['exit 0'] },
+        brief: { ...BRIEF }
+      }],
+      notYetSpecified: ['多语言提示要不要走 i18n 还没定'],
+      outOfScope: [{ topic: '主题皮肤', reason: '不在本任务范围' }]
+    }
+    const { definition } = realTool(workflowEngine(() => {
+      throw new Error('codeDesign 不应派 agent')
+    }))
+    const out = await definition.execute({
+      mode: 'design', codeDesign: plan, ...CONTEXT_PARAMS, outDir: dir, taskName: 'taskA'
+    }, exec('lead'))
+    const value = out.result
+    assert.equal(value.notYetSpecifiedCount, 1)
+    assert.equal(value.outOfScopeCount, 1)
+    assert.equal(value.outOfScopePath, join(root, 'out-of-scope.md'))
+    const kb = await readFile(value.outOfScopePath, 'utf8')
+    assert.ok(kb.includes('## taskA'))
+    assert.ok(kb.includes('**主题皮肤**：不在本任务范围'))
+    assert.ok(kb.includes('## taskB'), '其他任务段落必须保留')
+    assert.ok(kb.includes('**旧主题**'))
+    const renderOnce = kb
+    // 幂等：重跑只替换本任务那段，不重复堆叠
+    await definition.execute({
+      mode: 'design',
+      codeDesign: { ...plan, outOfScope: [{ topic: '主题皮肤', reason: '改过的理由' }] },
+      ...CONTEXT_PARAMS, outDir: dir, taskName: 'taskA'
+    }, exec('lead2'))
+    const again = await readFile(value.outOfScopePath, 'utf8')
+    assert.equal(again.split('## taskA').length - 1, 1, '本任务段落只能有一份')
+    assert.ok(again.includes('改过的理由'))
+    // 文件头不能被当成任务段落再写回（否则每跑一次多一段 `## # 明确不做的需求…`）。
+    assert.equal(again.includes('## #'), false, '已写坏的伪段落在下次写入时自愈')
+    assert.equal(kb.includes('## #'), false, '首次写入就要清掉历史损坏')
+    assert.equal((again.match(/^## /gm) || []).length, 2, '只应有 taskA 与 taskB 两段')
+    // 同一输入连跑三次，产物必须逐字节恒等。
+    for (let round = 0; round < 3; round += 1) {
+      await definition.execute({
+        mode: 'design', codeDesign: plan, ...CONTEXT_PARAMS, outDir: dir, taskName: 'taskA'
+      }, exec('lead-again-' + round))
+    }
+    assert.equal(await readFile(value.outOfScopePath, 'utf8'), renderOnce, '知识库写入必须幂等')
+    assert.equal((again.match(/^# /gm) || []).length, 1, '固定头部只出现一次')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a brief without outOfScope is rejected instead of handing the implementer a blank cheque', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-brief-oos-'))
+  try {
+    const planFile = join(dir, 'plan.json')
+    const withoutOos = {
+      ...PLAN,
+      slices: PLAN.slices.map((slice) => ({
+        ...slice,
+        brief: { sliceId: 'S1', architecture: 'arch', details: 'lib/x.js:42 加缓存；验证：exit 0' }
+      }))
+    }
+    await writeFile(planFile, JSON.stringify(await seedDesign(dir, withoutOos)))
+    const engine = workflowEngine(passingAgent)
+    const { definition } = realTool(engine)
+    await assert.rejects(
+      () => definition.execute({
+        mode: 'render-implement', planFile, sliceId: 'S1', ...CONTEXT_PARAMS, outDir: dir
+      }, exec('a1')),
+      (error) => {
+        assert.match(String(error.message), /outOfScope/)
+        return true
+      }
+    )
+    assert.equal(engine.runs[0].calls.length, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('host codeDesign recovers the plan without requirement/discussionDigest and writes design.json', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-code-design-'))
+  try {
+    const plan = {
+      summary: 's',
+      interfaceContract: 'c',
+      slices: [{
+        ...PLAN.slices[0],
+        research: { symbols: ['lib/x.js:42'], files: ['lib/x.js'], forbidden: [], verify: ['exit 0'] }
+      }]
+    }
+    const engine = workflowEngine(() => {
+      throw new Error('codeDesign must not dispatch an agent')
+    })
+    const { definition } = realTool(engine)
+    const out = await definition.execute({
+      mode: 'design', codeDesign: plan, ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a-design-ingest'))
+
+    assert.equal(out.kind, 'foreground')
+    assert.equal(engine.runs[0].calls.length, 0)
+    const value = out.result
+    assert.equal(value.mode, 'design')
+    assert.equal(value.nextAction, 'ask-user')
+    // 回包瘦身：不下发整份 plan，只给 designRef / 路径 / 切片清单。
+    assert.equal(value.plan, undefined)
+    assert.equal(value.planOmitted, true)
+    assert.equal(value.slices[0].id, 'S1')
+    // 宿主落盘 design.json + plan.json，render-implement 的溯源校验才通得过。
+    const design = JSON.parse(await readFile(join(dir, 'design.json'), 'utf8'))
+    assert.equal(design.designRef, value.designRef)
+    assert.equal(design.plan.slices[0].id, 'S1')
+    const planDoc = JSON.parse(await readFile(join(dir, 'plan.json'), 'utf8'))
+    assert.equal(planDoc.designRef, value.designRef)
+    assert.equal(planDoc.slices[0].id, 'S1')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('host renderDesign writes the task book to outDir/external and returns promptPath', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'stage-design-render-'))
   try {
     const definition = realTool(workflowEngine(() => {
       throw new Error('renderDesign must not dispatch an agent')
     })).definition
-    const out = await definition.execute({
+    const params = {
       mode: 'design', requirement: '外部设计需求', discussionDigest: '已确认',
       renderDesign: true, repoRoot: dir, outDir: dir, taskName: 't'
-    }, exec('a-design'))
+    }
+    const out = await definition.execute(params, exec('a-design'))
     const value = out.result
     assert.equal(value.mode, 'design-render')
     assert.ok(typeof value.promptPath === 'string' && value.promptPath.length > 0)
     const text = await readFile(value.promptPath, 'utf8')
     assert.equal(text, value.prompt)
+    // 文件名与任务书同名、按阶段固定：重渲染覆盖同一个文件，不按时间戳堆积。
+    assert.equal(value.promptPath, join(dir, 'external', 'design.prompt.txt'))
+    const again = await definition.execute(params, exec('a-design-2'))
+    assert.equal(again.result.promptPath, value.promptPath)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the external designer hint hands over a prompt file external_agent_run really accepts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-external-path-'))
+  try {
+    const config = () => readConfig({
+      externalAgents: { designer: { enabled: true, cli: 'claude', model: '' } }
+    })
+    const definition = createPipelineTool({
+      pluginRoot: ROOT,
+      getConfig: config,
+      engine: workflowEngine(passingAgent),
+      jobs: undefined
+    }).definition
+    const out = await definition.execute({
+      mode: 'design', requirement: '需求', discussionDigest: '已确认', renderDesign: true,
+      ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a1'))
+    const value = out.result
+    const hint = value.dispatchHint
+    // 提示里给的路径与指纹就是外部通道要交的那份文件，不是任务书文件。
+    assert.equal(hint.promptPath, value.promptPath)
+    assert.equal(hint.promptSha12, value.sha12)
+    assert.notEqual(hint.promptPath, value.taskBookPath)
+    const externalDir = join(dir, 'external')
+    assert.equal(relative(externalDir, hint.promptPath).startsWith('..'), false, 'promptPath 必须位于 outDir/external 下')
+    // 指纹口径：文件全文的 sha12 必须等于提示里给的 sha12（任务书文件带指纹行，必然对不上，所以不能给它）。
+    assert.equal(sha12(await readFile(hint.promptPath, 'utf8')), value.sha12)
+    assert.notEqual(sha12(await readFile(value.taskBookPath, 'utf8')), value.sha12)
+    // 拿提示里的参数真跑一遍 external_agent_run 的入参校验：路径归属与 promptSha12 比对都要过。
+    const registries = []
+    const external = createExternalAgentTool({
+      getConfig: config,
+      jobs: {
+        start(spec) {
+          const id = 'job-' + (registries.length + 1)
+          const run = spec.run({ id, append() {}, updateProgress() {}, startedAt: Date.now() })
+          registries.push(run)
+          return id
+        },
+        async wait(id) {
+          const outcome = await registries[Number(id.split('-')[1]) - 1].done
+          return { ...outcome, id }
+        },
+        kill() {}
+      },
+      dshHome: dir,
+      runnerFactory: async ({ prompt }) => {
+        assert.equal(prompt, value.prompt, '外部通道读到的正文必须就是被指纹的 prompt')
+        return { structuredOutput: { ok: true }, usage: null, costUsd: null, model: null, durationMs: 1 }
+      }
+    })
+    const accepted = await external.execute({
+      role: 'designer', promptPath: hint.promptPath, promptSha12: hint.promptSha12,
+      schema: { type: 'object' }, cwd: dir, outDir: dir
+    }, { agent: { id: 'a1' } })
+    assert.equal(accepted.ok, true)
+    // 模型可见文本只指外部通道那份文件，不再给会被误用的 subagent 派发消息。
+    const [block] = definition.output.render({}, out)
+    assert.ok(block.text.includes(value.promptPath))
+    assert.equal(block.text.includes('subagent.prompt'), false)
+    assert.equal(value.dispatchMessage, undefined, '外部通道不给 subagent 派发消息')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

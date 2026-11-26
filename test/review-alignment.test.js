@@ -16,7 +16,7 @@ const ECHO = 'C:/p/docs/review/standard'
 const CONTEXT = { repoRoot: 'C:/w', outDir: 'C:/w/AIOut/t', taskName: 't' }
 const BRIEF_FILE = 'C:/w/AIOut/t/brief.json'
 
-const BRIEF = { sliceId: 'S1', architecture: '只在 lib/x.js 增加一层缓存，不动上游', details: 'lib/x.js:10 缓存；验证：exit 0' }
+const BRIEF = { sliceId: 'S1', architecture: '只在 lib/x.js 增加一层缓存，不动上游', details: 'lib/x.js:10 缓存；验证：exit 0', outOfScope: [] }
 const PLAN = {
   summary: 's',
   interfaceContract: 'c',

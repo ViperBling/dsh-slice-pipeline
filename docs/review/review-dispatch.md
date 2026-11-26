@@ -83,6 +83,7 @@
 
 ### 2.5 工具权限与调用纪律
 
+- 派发与消息协作（`subagent` 派发后立即结束回合、`send_message` 补信息、`wait_agent` 只用于等用户）见[子代理派发与消息协作](../shared/agent-dispatch.md)；不要用 `wait_agent` 等 reviewer 完成。
 - 默认省略 sandbox_permissions / justification，不传无用字段，也不填 null；审批或提权以当前工具说明和实际权限模式为准。
 - 该报错**不是命令失败**：提权判定在命令执行前完成，被拒时什么都没跑、无副作用。命中后按「去掉两个字段、原样重发一次」处理，**不得**改写成别的命令绕行，也不得在 `workspace-write` / `danger-full-access` 之间连环重试（只会白烧步骤与 token）。
 - 只有确实收到 `[sandbox: file access denied under <mode> mode]`、且当前档位**确实窄于**目标档位时，才允许按本文「2.4 派发提示词」的角色约定做一次提权重试；当前档位已是 `danger-full-access` 时不存在合法提权目标，拒绝即为最终结果。

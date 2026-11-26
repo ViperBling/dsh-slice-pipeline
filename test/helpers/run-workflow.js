@@ -36,7 +36,7 @@ export async function runWorkflow(args, { echo, failLabels = [] } = {}) {
       return { alignment: 'aligned', findings: [], standardPath: actualEcho }
     }
     if (label.startsWith('brief')) {
-      return { sliceId: 'S1', architecture: 'arch', details: 'det' }
+      return { sliceId: 'S1', architecture: 'arch', details: 'det', outOfScope: [] }
     }
     if (label.startsWith('design')) {
       return PLAN

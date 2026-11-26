@@ -17,8 +17,8 @@ whenToUse: 制定方案或做代码设计、长线或多模块开发、拆分 Sl
 1. 读取正文末尾 `## 当前模块配置` 中本模块规范的绝对路径（注入块「规范文件」行），先 read 规范再动手。
 2. 该路径标为「（缺失）」或读取失败时：报告该确切路径并询问用户，不自行补规则、不换别的文件。
 3. 计划评审（`planReview`）与 brief 审查（`briefReview`）已归档：design 定稿后直接交用户确认，不再需要评审门禁。
-4. **每个 Slice 开工前先与用户讨论本片方案**，结论写进主计划的 `slices[i].discussion`（`openQuestions` 清空、`userConfirmed: true`）；用户明说不用讨论时写 `waiver.quote` 原话。缺这条记录流水线会拒绝派发任务书。
-5. brief 由主会话根据 design 输出的 `research` 写进 `plan.json` 的 `slices[i].brief`（`details` 必须含 `file:line` 与验证命令）；不单独起 brief agent、不重复调研。
+4. **每个 Slice 开工前先与用户按轮次法讨论本片方案**：每轮只问前置已定的问题、每题附推荐答案，事实派子代理查、取舍交用户；结论写进 `slices[i].discussion`（`openQuestions` 清空、`userConfirmed: true`）；用户明说不用讨论时写 `waiver.quote` 原话。缺这条记录流水线会拒绝派发任务书。
+5. brief 由 designer 在 design 同轮产出（依据自己那轮 `research`，`details` 必须含 `file:line` 与验证命令），宿主落进 `plan.json` 的 `slices[i].brief`；主会话不代写、不另起 agent、不重复调研，缺 brief 就重派 designer。
 6. 需要评审或配图时，按注入块中「相关模块」行给出的绝对路径加载 `slice-review` / `slice-diagrams`。
 7. 派发子代理时，按注入块中「派发角色」行的 provider/model 路由；加载本 Skill 本身不切换当前会话模型。
 

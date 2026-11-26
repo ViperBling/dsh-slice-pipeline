@@ -11,6 +11,7 @@ const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url))
 
 const BRIEF = {
   sliceId: 'S1',
+  outOfScope: ['不动上游'],
   architecture: '只在 lib/x.js 增加缓存层，不动上游',
   details: 'lib/x.js:42 增加缓存；验证：node --test test/x.test.js（exit 0）'
 }

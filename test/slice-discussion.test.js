@@ -24,7 +24,7 @@ const DISCUSSION = {
   userConfirmed: true
 }
 
-const BRIEF = { sliceId: 'S1', architecture: 'arch', details: 'lib/x.js:42 加缓存；验证：exit 0' }
+const BRIEF = { sliceId: 'S1', architecture: 'arch', details: 'lib/x.js:42 加缓存；验证：exit 0', outOfScope: [] }
 
 const slice = (discussion) => {
   const entry = { id: 'S1', title: 'T1', scope: 'x', acceptance: 'a', brief: { ...BRIEF } }

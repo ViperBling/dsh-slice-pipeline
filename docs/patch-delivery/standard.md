@@ -63,7 +63,7 @@
 
 **默认交付物 = `<项目根目录>/AIOut/<任务名>/` 下的三件套，不是改好的代码文件，也不是大而全的 Markdown Diff 文档。** 除非用户明确要求"直接修改 / 落盘到仓库"，否则按下述流程执行：
 
-0. **先产出 Slice brief（主会话写，不派 agent）**：按[规划规范「4. Slice brief」](../planning/standard.md)执行；brief 从 `design` 输出的 `research` 提炼，写入 `plan.json` 的 `slices[i].brief`（含 `file:line` 与验证命令），不再单独起调研。多 Slice 任务的计划评审（`planReview`）与 brief 审查（`briefReview`）已归档，不阻塞实现。
+0. **先产出 Slice brief（designer 在 design 同轮输出）**：按[规划规范「4. Slice brief」](../planning/standard.md)执行；brief 由设计者依据自己那轮 `research` 产出、宿主落进 `plan.json` 的 `slices[i].brief`（含 `file:line` 与验证命令）；主会话不代写、不另起调研，缺 brief 就把错误交回 designer 补。多 Slice 任务的计划评审（`planReview`）与 brief 审查（`briefReview`）已归档，不阻塞实现。
 1. **在 Scratch 实现完整代码**：依据[审查运行时规范「十维审查清单」](../review/review-standard.md) / [审查派发规范「设计原则清单」](../review/review-dispatch.md) 产出代码；文件段序为依赖拓扑序（头文件先于对应 .cpp、wiring/测试靠后，见本文「1. Diff 的唯一事实源与落盘顺序」）；代码放置与 include 顺序逐条满足本文「2. 最终 patch 的代码放置与 include 顺序」；只含源码变更，不含构建产物。禁止直接在用户工作区改码。
 2. **选验证场地**：按[工作区恢复规范「1. 验证场地与基线快照」](../workspace-recovery/standard.md)执行。
 3. **编译验证**：运行项目真实编译/构建命令（或覆盖改动文件的最小构建目标），以**退出码 0** 判定通过，并记录命令与关键输出。单目标/单 TU 的快速做法与负向注入取证见[审查派发规范「验证类证据的最小成本路径」](../review/review-dispatch.md)。未通过则修复后回到第 2 步重新验证，直到通过；遇到无法解决的阻塞时停止并如实报告，不得声称"可编译"。当前环境无法编译时，必须如实标注"未验证编译"。

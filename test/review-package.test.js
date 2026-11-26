@@ -35,7 +35,8 @@ const PATCH = [
 const BRIEF = {
   sliceId: 'S1',
   architecture: '只在 lib/x.js 加一层缓存，不动上游',
-  details: '受影响符号：lib/x.js:1；验证：exit 0；基线 commit abc1234'
+  details: '受影响符号：lib/x.js:1；验证：exit 0；基线 commit abc1234',
+  outOfScope: []
 }
 
 const PLAN = {

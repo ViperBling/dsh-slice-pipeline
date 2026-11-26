@@ -10,7 +10,7 @@ const DOCS_ROOT = fileURLToPath(new URL('../docs/', import.meta.url))
 const DOCS = [
   'INDEX.md', 'planning/standard.md', 'patch-delivery/standard.md', 'patch-delivery/thin-document-template.md',
   'workspace-recovery/standard.md', 'review/review-standard.md', 'review/review-dispatch.md', 'diagrams/standard.md',
-  'shared/dispatch-guide.md', 'shared/plain-language.md', 'global-agents-entry.md'
+  'shared/dispatch-guide.md', 'shared/plain-language.md', 'shared/agent-dispatch.md', 'global-agents-entry.md'
 ]
 const RULES = JSON.parse(readFileSync(new URL('./fixtures/rule-anchors.json', import.meta.url), 'utf8'))
 const readDoc = (rel) => readFileSync(path.join(DOCS_ROOT, rel), 'utf8')

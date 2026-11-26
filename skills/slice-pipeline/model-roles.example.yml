@@ -6,7 +6,7 @@
 #
 # 角色说明：
 #   default  = 兜底角色
-#   designer = design（brief 由主会话产出，不再占 designer 的 agent 调用）
+#   designer = design（同轮一并产出 brief，不再单独起 brief agent）
 #   task     = implement / fix
 #   reviewer = codeReview（planReview / briefReview 已归档，不启用）
 #
