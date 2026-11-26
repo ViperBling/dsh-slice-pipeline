@@ -50,7 +50,8 @@
 - Lead 不读写设计产物：design 回收时宿主写 `design.json` + `plan.json`，回包只给 `designRef`/路径/切片清单（`planOmitted=true`）；`brief` 由 designer 在 design 同轮产出。回收一律走路径——tasker 交 `implPayloadPath` → Lead 用 `implPath`；reviewer 交 `reviewPath`；修复用 `findingsPath`；本片讨论用 `discussion` 参数由宿主合并进 `plan.json`。新增或改名这些字段要同步 SKILL、`docs/shared/agent-dispatch.md` 与 `test/stage-modes.test.js`。
 - design 除 `slices` 还产出 `notYetSpecified`（迷雾）与 `outOfScope`（不做 + 理由）；宿主把后者按任务分段写进 `outDir` 上一级的 `out-of-scope.md`，新任务 design 会拿到该路径并要求先读。brief 必须显式带 `outOfScope`（可空数组），缺了 `render-implement` 直接拒绝。
 - `subagent` 的 `provider` / `model` / `reasoning_effort` 必须成组传（只给 effort 会被工具拒绝）；`modelSelection` 关闭时三者不存在，只能整组省略并按 profile 默认跑，且要如实报实际档位。render 结果的 `dispatchHint` 已拼好这三项并带宿主探测结论 `modelSelectionExposed`（`probeSubagentOverrides` 读 `ctx.tools.get('subagent', agent)`），派发照抄，不要自创参数。
-- patch 新增行禁止出现切片 id / 标题 / 序号（`slice-leak` 硬门禁）。
+- patch 新增行禁止出现切片 id / 标题 / 序号（`slice-leak` 硬门禁）。宿主门禁对测试文件只豁免**字符串字面量里的 fixture 值**：
+  测试名（`test(` / `describe(` / `it(` 的名字）、注释、标识符照旧拦下；门禁读不出 patch 的文件头时按生产文件扫描（fail-closed）。
 - 配置里的文档字段是**路径**不是内容；内容型取值会回退到默认文件并给 warning。
 - `slice_pipeline_run` 只在 profile 启用 `workflow` 且加载 `workflowEngine` 时注册；缺失时插件仍加载、工具不出现（`pipelineToolStatus` 记录原因）。
 - 工具参数要能被任何模型协议调用：Claude（Anthropic Messages）按 schema 逐个解码，`type:'json'` 参数会以字符串到达；DeepSeek / GPT 等 OpenAI 风格送对象；部分模型会二次编码对象或把整数 / 布尔写成字符串。新增工具一律经 `toCanonicalDefinition` 注册（它包一层 `coerceArguments`），工具内部仍保留严格校验，不要在各工具里各写一套解析。

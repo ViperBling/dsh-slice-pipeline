@@ -43,11 +43,19 @@
 
 | 子代理产出 | 落盘位置 | Lead 传给 `slice_pipeline_run` 的字段 |
 | :--- | :--- | :--- |
-| tasker 实现/修复结果 | `render-*` 回包给的 `implPayloadPath`（`<outDir>/impl/<sliceId>-r<n>.json`） | `implPath` |
+| tasker 实现结果 | `render-implement` 回包给的 `implPayloadPath`（`<outDir>/impl/<sliceId>-impl-r<n>.json`） | `implPath` |
+| tasker 修复结果 | `render-fix` 回包给的 `implPayloadPath`（`<outDir>/impl/<sliceId>-fix-r<n>.json`） | `implPath` |
 | reviewer 审查结果 | `<outDir>/reviews/<sliceId>-review-r<n>.payload.json` | `codeReview:{reviewPath}` |
 | 上一轮审查（供修复/复审） | `<outDir>/reviews/<sliceId>-review-r<n>.json` | `findingsPath` |
 | 设计结果 | 宿主自动写 `design.json` + `plan.json` | `codeDesign:{...}`；之后 `planFile` 可省略 |
 | 本片讨论结论 | 宿主合并进 `plan.json` 的 `slices[i].discussion` | `discussion` 对象 |
+
+实现轮与修复轮的文件名带阶段名，因为两轮都从 `round=1` 起算：只按轮次命名会让修复轮的输出盖掉实现轮的输入 payload。
+
+`render-fix` 的任务书只带 findings 的**文件路径**，整份审查 JSON 不内联：条数一多就会顶过工具的单次回包上限，
+而截断等于丢条目。`findings` 对象与 `findingsPath` 两种交法都由宿主统一落盘到
+`<outDir>/reviews/<sliceId>-findings-r<n>.json`，任务书拿到的就是这个绝对路径；文件正文是宿主拆掉 review 落盘信封
+`{round, codeReview, …}` 之后的 `codeReview` 本体，与脚本回收时拿到的表示一致，任务书按其中的 `findings` 数组逐条处理。
 
 Lead 全程只认路径和 `sha12`：不抄 payload、不改 `plan.json`、不重述任务书。
 

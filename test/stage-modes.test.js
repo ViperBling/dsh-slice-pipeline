@@ -773,15 +773,84 @@ test('render-fix host call renders both sections and starts no agent', async () 
     const { definition } = realTool(engine)
     const out = await definition.execute({
       mode: 'render-fix', planFile, briefFile, sliceId: 'S1',
-      impl: IMPL, findings: { verdict: 'revise', findings: [] },
-      round: 1, userFeedback: '用户意见正文', ...CONTEXT_PARAMS
+      impl: { ...IMPL, patchPath: join(dir, 'S1.patch'), docPath: join(dir, 'S1-doc') },
+      findings: { verdict: 'revise', findings: [] },
+      round: 1, userFeedback: '用户意见正文', ...CONTEXT_PARAMS, outDir: dir
     }, exec('a1'))
     assert.equal(out.agentsStarted, 0)
     assert.equal(engine.runs[0].calls.length, 0)
     assert.ok(out.result.prompt.includes('## 用户意见（优先，最高优先级）'))
     assert.ok(out.result.prompt.includes('用户意见正文'))
-    assert.ok(out.result.prompt.includes('## 审查意见（findings，JSON，逐条处理）'))
+    // 宿主把 findings 落盘，任务书只给路径：整份 JSON 不进 prompt。
+    const findingsPath = join(dir, 'reviews', 'S1-findings-r1.json')
+    assert.ok(out.result.prompt.includes('## 审查意见（findings 文件，逐条处理）'))
+    assert.ok(out.result.prompt.includes(findingsPath))
+    assert.deepEqual(JSON.parse(await readFile(findingsPath, 'utf8')), { verdict: 'revise', findings: [] })
     assert.equal(out.result.sha12, sha12(out.result.prompt))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a long findings list lands on disk instead of blowing the task-book budget', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-fix-findings-'))
+  try {
+    const planFile = join(dir, 'plan.json')
+    const briefFile = join(dir, 'brief.json')
+    await writeFile(planFile, JSON.stringify(PLAN))
+    await writeFile(briefFile, JSON.stringify(BRIEF))
+    // 40 条带证据的 findings：内联就会把任务书顶过 MAX_RESULT_CHARS。
+    const findings = {
+      verdict: 'revise',
+      standardPath: ECHO,
+      findings: Array.from({ length: 40 }, (unused, index) => ({
+        severity: 'yellow',
+        category: 'defect',
+        file: 'lib/x.js',
+        line: String(index + 1),
+        issue: 'i'.repeat(200),
+        fix: 'f'.repeat(200),
+        evidence: 'e'.repeat(200)
+      }))
+    }
+    const inlineChars = JSON.stringify(findings, null, 2).length
+    assert.ok(inlineChars > MAX_RESULT_CHARS, '用例前提：这份 findings 内联即超限（' + inlineChars + ' 字符）')
+    const { definition } = realTool(workflowEngine(passingAgent))
+    const out = await definition.execute({
+      mode: 'render-fix', planFile, briefFile, sliceId: 'S1',
+      impl: { ...IMPL, patchPath: join(dir, 'S1.patch'), docPath: join(dir, 'S1-doc') },
+      findings, round: 1, userFeedback: '按意见收一遍', ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a1'))
+    const prompt = out.result.prompt
+    assert.ok(prompt.length < MAX_RESULT_CHARS, '任务书必须留在预算内：' + prompt.length)
+    const findingsPath = join(dir, 'reviews', 'S1-findings-r1.json')
+    assert.ok(prompt.includes(findingsPath), '任务书只给 findings 文件路径')
+    assert.equal(prompt.includes('i'.repeat(200)), false, 'findings 正文不得内联进任务书')
+    assert.deepEqual(JSON.parse(await readFile(findingsPath, 'utf8')), findings)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('implement and fix rounds never share one payload path', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-payload-path-'))
+  try {
+    const planFile = join(dir, 'plan.json')
+    await writeFile(planFile, JSON.stringify(await seedDesign(dir, PLAN)))
+    const { definition } = realTool(workflowEngine(passingAgent))
+    const implement = await definition.execute({
+      mode: 'render-implement', sliceId: 'S1', ...CONTEXT_PARAMS, outDir: dir
+    }, exec('lead'))
+    // 修复轮同样从 round=1 起算：路径里必须有阶段名，否则会覆盖上面那个实现轮输入。
+    const fix = await definition.execute({
+      mode: 'render-fix', sliceId: 'S1', round: 1, userFeedback: '按意见改',
+      impl: { ...IMPL, patchPath: join(dir, 'S1.patch'), docPath: join(dir, 'S1-doc') },
+      findings: { verdict: 'revise', findings: [] },
+      ...CONTEXT_PARAMS, outDir: dir
+    }, exec('lead'))
+    assert.equal(implement.result.implPayloadPath, join(dir, 'impl', 'S1-impl-r1.json'))
+    assert.equal(fix.result.implPayloadPath, join(dir, 'impl', 'S1-fix-r1.json'))
+    assert.notEqual(fix.result.implPayloadPath, implement.result.implPayloadPath)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -1655,6 +1724,65 @@ test('host codeReview ingest persists the review and returns nextAction', async 
   }
 })
 
+test('a persisted review hands its two-phase record to the next round', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-review-alignment-'))
+  try {
+    const outDir = dir
+    const patchPath = join(dir, 'S1.patch')
+    const docPath = join(dir, 'S1.md')
+    const planFile = join(dir, 'plan.json')
+    await writeFile(patchPath, 'diff --git a/lib/x.js b/lib/x.js\n')
+    await writeFile(docPath, '# doc')
+    await writeFile(planFile, JSON.stringify(PLAN))
+    const seen = []
+    const base = workflowEngine(passingAgent)
+    const engine = { runs: base.runs, start(request) { seen.push(request.args); return base.start(request) } }
+    const definition = realTool(engine).definition
+    const reviewArgs = (extra) => ({
+      mode: 'review', planFile, sliceId: 'S1', patchPath, docPath,
+      round: 1, userFeedback: '', preflight: 'git apply --check: exit 0',
+      impl: {
+        sliceId: 'S1', patchPath, docPath, verifyResult: 'exit 0',
+        filesChanged: 'lib/x.js', changedSymbols: [], contractChanged: false, scopeNote: '只按上一轮意见收敛'
+      },
+      codeReview: {
+        verdict: 'revise', standardPath: ECHO, withdrawn: [],
+        blindFindings: [{ severity: 'red', file: 'lib/x.js', line: '1', issue: 'i', fix: 'f', evidence: 'e', source: 'blind' }],
+        findings: [{ severity: 'red', file: 'lib/x.js', line: '1', issue: 'i', fix: 'f', evidence: 'e', source: 'blind' }]
+      },
+      ...CONTEXT_PARAMS, outDir, ...extra
+    })
+    await definition.execute(reviewArgs(), exec('a1'))
+    const saved = JSON.parse(await readFile(join(outDir, 'reviews', 'S1-review-r1.json'), 'utf8'))
+    assert.equal(saved.round, 1)
+    assert.equal(saved.reviewAlignment.applied, true, '落盘必须带两段式留痕')
+    assert.equal(saved.reviewAlignment.blindFindingCount, 1)
+    assert.equal(saved.reviewAlignment.withdrawnCount, 0)
+
+    // 第二轮增量复审：宿主从同一份落盘结果读出上一轮的留痕再交给脚本。
+    const deltaPath = join(outDir, 'S1-fix-r1.patch')
+    await writeFile(deltaPath, [
+      'diff --git a/lib/x.js b/lib/x.js',
+      '--- a/lib/x.js',
+      '+++ b/lib/x.js',
+      '@@ -1 +1,2 @@',
+      '+const value = 1'
+    ].join('\n'))
+    const second = await definition.execute(reviewArgs({
+      round: 2, userFeedback: '再收一点',
+      impl: {
+        sliceId: 'S1', patchPath, docPath, verifyResult: 'exit 0', filesChanged: 'lib/x.js',
+        changedSymbols: [], contractChanged: false, scopeNote: '只按上一轮意见收敛', fixDeltaPath: deltaPath
+      },
+      codeReview: { verdict: 'pass', standardPath: ECHO, findings: [], previousFindings: [] }
+    }), exec('a2'))
+    assert.equal(second.result.reviewScope, 'incremental')
+    assert.equal(seen[1].previousReview.reviewAlignment.applied, true, '下一轮要能读到上一轮的两段式留痕')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('host codeReview accepts {reviewPath} and writes the canonical envelope separately', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'stage-modes-'))
   try {
@@ -1833,7 +1961,7 @@ test('the whole stage path runs on host-written plan.json, discussion merge and 
     assert.equal(impl.kind, 'foreground')
     const planDoc = JSON.parse(await readFile(join(dir, 'plan.json'), 'utf8'))
     assert.equal(planDoc.slices[0].discussion.userConfirmed, true)
-    assert.equal(impl.result.implPayloadPath, join(dir, 'impl', 'S1-r1.json'))
+    assert.equal(impl.result.implPayloadPath, join(dir, 'impl', 'S1-impl-r1.json'))
 
     // ③ tasker 写 payload 文件，Lead 只拿路径回收
     const implPayload = {
@@ -1878,7 +2006,12 @@ test('the whole stage path runs on host-written plan.json, discussion merge and 
     }, exec('lead'))
     assert.equal(fix.result.mode, 'render-fix')
     assert.ok(fix.result.prompt.includes('再收一点'))
-    assert.equal(fix.result.implPayloadPath, join(dir, 'impl', 'S1-r2.json'))
+    assert.equal(fix.result.implPayloadPath, join(dir, 'impl', 'S1-fix-r2.json'))
+    // findings 走路径：宿主把拆完信封的正文另存一份，任务书只引这份文件，不复述 JSON 正文
+    const findingsFile = join(dir, 'reviews', 'S1-findings-r2.json')
+    assert.ok(fix.result.prompt.includes(findingsFile), '任务书必须引宿主写出的 findings 文件')
+    assert.equal(fix.result.prompt.includes(reviewPath), false, '任务书不得引未拆信封的 review 文件')
+    assert.deepEqual(JSON.parse(await readFile(findingsFile, 'utf8')), { verdict: 'revise', findings: [] })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -1982,6 +2115,84 @@ test('design ingest records fog/out-of-scope and maintains the cross-task knowle
     }
     assert.equal(await readFile(value.outOfScopePath, 'utf8'), renderOnce, '知识库写入必须幂等')
     assert.equal((again.match(/^# /gm) || []).length, 1, '固定头部只出现一次')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('plan-only writes this task section into the cross-task knowledge base', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'stage-plan-oos-'))
+  const dir = join(root, 'taskA')
+  try {
+    const plan = {
+      ...PLAN,
+      notYetSpecified: ['多语言提示要不要走 i18n 还没定'],
+      outOfScope: [{ topic: '主题皮肤', reason: '不在本任务范围' }]
+    }
+    const { definition } = realTool(workflowEngine((prompt, opts) => {
+      if (String(opts.label || '').startsWith('design')) return plan
+      throw new Error('plan-only 只应派发 design')
+    }))
+    const out = await definition.execute({
+      mode: 'plan-only', requirement: '需求', ...CONTEXT_PARAMS, outDir: dir, taskName: 'taskA'
+    }, exec('lead'))
+    assert.equal(out.kind, 'foreground')
+    assert.equal(out.result.outOfScopePath, join(root, 'out-of-scope.md'))
+    assert.equal(out.result.outOfScopeCount, 1)
+    const kb = await readFile(out.result.outOfScopePath, 'utf8')
+    assert.ok(kb.includes('## taskA'))
+    assert.ok(kb.includes('**主题皮肤**：不在本任务范围'))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a background plan-only run also writes the knowledge base and reports its path', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'stage-plan-oos-bg-'))
+  const dir = join(root, 'taskA')
+  try {
+    const plan = {
+      ...PLAN,
+      notYetSpecified: [],
+      outOfScope: [{ topic: '主题皮肤', reason: '不在本任务范围' }]
+    }
+    // 后台 job 只靠 done 回包说话：知识库路径必须出现在 job 结果文本里，Lead 才找得到。
+    const started = []
+    const jobs = {
+      start(spec) {
+        const handle = { id: 'job-1', append() {}, updateProgress() {} }
+        started.push({ id: handle.id, run: spec.run(handle) })
+        return handle.id
+      },
+      async wait(id) {
+        const record = started.find((item) => item.id === id)
+        return { ...(await record.run.done), id }
+      },
+      kill() {}
+    }
+    const { definition } = createPipelineTool({
+      pluginRoot: ROOT,
+      getConfig: () => readConfig({}),
+      engine: workflowEngine((prompt, opts) => {
+        if (String(opts.label || '').startsWith('design')) return plan
+        throw new Error('plan-only 只应派发 design')
+      }),
+      jobs
+    })
+    const out = await definition.execute({
+      mode: 'plan-only', requirement: '需求', run_in_background: true,
+      ...CONTEXT_PARAMS, outDir: dir, taskName: 'taskA'
+    }, exec('lead'))
+    assert.equal(out.kind, 'background')
+    const outcome = await jobs.wait(out.jobId)
+    assert.equal(outcome.status, 'completed')
+    const kbPath = join(root, 'out-of-scope.md')
+    // 回包正文是 JSON，路径里的反斜杠被转义：按 JSON 转义后的形式比对。
+    assert.ok(outcome.result.includes(JSON.stringify(kbPath).slice(1, -1)),
+      '后台回包必须带知识库路径：' + outcome.result)
+    const kb = await readFile(kbPath, 'utf8')
+    assert.ok(kb.includes('## taskA'))
+    assert.ok(kb.includes('**主题皮肤**：不在本任务范围'))
   } finally {
     await rm(root, { recursive: true, force: true })
   }

@@ -104,7 +104,7 @@ test('render-fix accepts JSON-string impl / findings and a string round (schema-
     }, EXEC)
     assert.equal(out.agentsStarted, 0)
     assert.ok(out.result.prompt.includes('用户意见正文'))
-    assert.ok(out.result.prompt.includes('## 审查意见（findings，JSON，逐条处理）'))
+    assert.ok(out.result.prompt.includes('## 审查意见（findings 文件，逐条处理）'))
     assert.equal(out.result.sha12, sha12(out.result.prompt))
   } finally {
     await rm(fixture.dir, { recursive: true, force: true })

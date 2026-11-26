@@ -1174,7 +1174,10 @@ const implementPrompt = (slice, brief, briefReview) => withStandards([
 // fix（修订闭环）：修复回**生成方**（本阶段用 task 角色），不是审查方。
 // 产出同一对交付物（patch + 薄文档）的修订版——覆盖同一 outDir 路径。
 // userFeedback 仅在逐阶段 render-fix 传入；批处理 slice 的 fix 阶段不传，输出保持不变。
-const fixPrompt = (slice, brief, impl, codeReview, round, userFeedback) => withStandards([
+// findingsPath is filled in by the host after it lands the findings on disk: staged fixes only
+// carry the path, so the review body never inlines into the task book (it would overrun
+// MAX_RESULT_CHARS). Batch mode has no host write-out and keeps the inline body.
+const fixPrompt = (slice, brief, impl, codeReview, round, userFeedback, findingsPath) => withStandards([
   ['补丁交付规范', DOCS.delivery],
   ['薄文档模板', DOCS.template],
   ['工作区恢复规范', DOCS.recovery],
@@ -1196,11 +1199,20 @@ const fixPrompt = (slice, brief, impl, codeReview, round, userFeedback) => withS
     '用户意见与审查意见冲突时：以用户意见为准，并在薄文档「审查处置摘要」里写明取舍理由。',
     ''
   ]),
-  userFeedback === undefined
-    ? '## 代码审查发现的问题（JSON，逐条处理）'
-    : '## 审查意见（findings，JSON，逐条处理）',
-  JSON.stringify(codeReview, null, 2),
-  '',
+  ...((typeof findingsPath === 'string' && findingsPath !== '')
+    ? [
+      '## 审查意见（findings 文件，逐条处理）',
+      'findings 已落盘：' + findingsPath,
+      '先 read 该文件全文，以文件里的 findings 数组为准逐条处理；正文不在任务书里重复（内联会让任务书超长，只能靠裁剪，反而丢条目）。',
+      ''
+    ]
+    : [
+      userFeedback === undefined
+        ? '## 代码审查发现的问题（JSON，逐条处理）'
+        : '## 审查意见（findings，JSON，逐条处理）',
+      JSON.stringify(codeReview, null, 2),
+      ''
+    ]),
   '## 上一轮的交付物',
   '- patch: ' + ((impl && impl.patchPath) ? impl.patchPath : '(缺失)'),
   '- 薄文档: ' + ((impl && impl.docPath) ? impl.docPath : '(缺失)'),
@@ -2097,8 +2109,9 @@ if (isStageMode) {
   const stageSliceId = requireStageString(A.sliceId, 'sliceId');
   const implValue = requireStageImpl(A.impl);
   const round = requireStageRound(A.round);
-  if (!isPlainObject(A.findings) && !Array.isArray(A.findings)) {
-    throw new Error('args.findings is required in render-fix mode (the code review JSON object or findings array)');
+  const findingsPath = (typeof A.findingsPath === 'string' && A.findingsPath.trim() !== '') ? A.findingsPath : '';
+  if (!isPlainObject(A.findings) && !Array.isArray(A.findings) && findingsPath === '') {
+    throw new Error('args.findings is required in render-fix mode (the code review JSON object, a findings array, or args.findingsPath)');
   }
   if (typeof A.userFeedback !== 'string') {
     throw new Error('args.userFeedback is required in render-fix mode (may be an empty string)');
@@ -2112,7 +2125,7 @@ if (isStageMode) {
   const stageBrief = resolveBrief(stageSlice, stageSliceId, A.brief);
   return {
     ok: true, mode, stages: [], sliceId: stageSliceId, title: stageSlice.title, round,
-    prompt: fixPrompt(stageSlice, stageBrief, implValue, A.findings, round, A.userFeedback),
+    prompt: fixPrompt(stageSlice, stageBrief, implValue, A.findings, round, A.userFeedback, findingsPath),
     runContext, routes: ROUTES,
     reviewStandardPath: EXPECTED_STANDARD,
     reviewStandardConfirmed: reviewConfirmation()

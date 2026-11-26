@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parsePatchStats, extractThinDocForReview, renderFocusedReviewPackage, renderReviewPackage, MAX_PACKAGE_CHARS } from '../lib/review-package.js'
+import { MAX_PACKAGE_CHARS, diffHeaderPath, extractThinDocForReview, parsePatchStats, renderFocusedReviewPackage, renderReviewPackage } from '../lib/review-package.js'
 import { createPipelineTool } from '../lib/pipeline-tool.js'
 import { readConfig } from '../lib/config.js'
 
@@ -80,6 +80,19 @@ test('parsePatchStats counts files, hunks and changed lines', () => {
 test('parsePatchStats tolerates an empty or non-diff body', () => {
   assert.deepEqual(parsePatchStats(''), { files: [], hunks: 0, added: 0, removed: 0 })
   assert.deepEqual(parsePatchStats(undefined), { files: [], hunks: 0, added: 0, removed: 0 })
+})
+
+test('diffHeaderPath reads quoted paths and drops CRLF line endings', () => {
+  assert.equal(diffHeaderPath('diff --git a/lib/x.js b/lib/x.js'), 'lib/x.js')
+  // core.quotePath=true（默认）给非 ASCII 路径加引号：两条路径都要认出来。
+  assert.equal(diffHeaderPath('diff --git "a/lib/项目.js" "b/lib/项目.js"'), 'lib/项目.js')
+  // Windows 上 `git diff > x.patch` 写出 CRLF：路径里不能留下行尾 CR。
+  assert.equal(diffHeaderPath('diff --git a/lib/x.js b/lib/x.js\r'), 'lib/x.js')
+  assert.equal(diffHeaderPath('diff --git x x'), null)
+  assert.equal(diffHeaderPath('+++ b/lib/x.js'), null)
+  assert.deepEqual(
+    parsePatchStats('diff --git a/lib/x.js b/lib/x.js\r\n@@ -1 +1,2 @@\r\n+const v = 1\r\n').files.map((file) => file.path),
+    ['lib/x.js'])
 })
 
 test('extractThinDocForReview keeps only sections 1-3', () => {
