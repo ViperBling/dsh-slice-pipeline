@@ -164,12 +164,13 @@ function workflowEngine(responder) {
   }
 }
 
-function realTool(engine) {
+function realTool(engine, overrides = {}) {
   return createPipelineTool({
     pluginRoot: ROOT,
     getConfig: () => readConfig({}),
     engine,
-    jobs: undefined
+    jobs: undefined,
+    ...overrides
   })
 }
 
@@ -225,7 +226,8 @@ test('batch slice prompts/result match the pre-S1 baseline', async () => {
   )
   assert.equal(run.error, null)
   assert.deepEqual(run.calls.map((call) => call.opts.label), ['impl:S1', 'code-review:S1'])
-  assert.equal(batchSnapshot(run), 'b8992edc71f7')
+  // 基线已更新：IMPL_SCHEMA 明确修复轮 filesChanged / changedSymbols 只描述本轮 delta。
+  assert.equal(batchSnapshot(run), '4e0a621a312f')
 })
 
 test('batch slice fix loop prompts/result match the pre-S1 baseline', async () => {
@@ -251,7 +253,8 @@ test('batch slice fix loop prompts/result match the pre-S1 baseline', async () =
   assert.equal(run.error, null)
   assert.deepEqual(run.calls.map((call) => call.opts.label),
     ['impl:S1', 'code-review:S1', 'fix-1:S1', 'code-review-fix-1:S1'])
-  assert.equal(batchSnapshot(run), 'caedbd189d15')
+  // 基线已更新：修复任务书要求按本轮 delta 填写文件与符号，不复制整片清单。
+  assert.equal(batchSnapshot(run), 'e074f563e0d6')
 })
 
 // ---------------------------------------------------------------------------
@@ -668,13 +671,14 @@ test('render-implement host call reads the files, starts no agent and returns a 
     assert.equal(engine.runs[0].calls.length, 0)
     const result = out.result
     assert.equal(result.mode, 'render-implement')
+    assert.equal(result.convergenceReminder, undefined, '提醒只给 Designer / Reviewer，不给 tasker')
     assert.equal(result.sha12, sha12(result.prompt))
     assert.deepEqual(result.runContext,
       { repoRoot: 'C:/w', workspace: null, outDir: dir, taskName: 't' })
 
     // Byte-identical to implementPrompt(fixture) from the batch slice path.
     const batchEngine = workflowEngine(passingAgent)
-    await realTool(batchEngine).definition.execute({
+    await realTool(batchEngine, { getConfig: () => readConfig({ agentDispatchMode: 'workflow' }) }).definition.execute({
       mode: 'slice', plan: PLAN_D, sliceId: 'S1', stages: { slice: ['brief', 'implement'] }, ...CONTEXT_PARAMS, outDir: dir
     }, exec('a2'))
     const fixture = batchEngine.runs[0].calls.find((call) => call.opts.label === 'impl:S1').prompt
@@ -953,7 +957,7 @@ test('design and review host calls forward the stage params and return the docum
     await writeFile(planFile, JSON.stringify(PLAN))
     await writeFile(briefPath, JSON.stringify(BRIEF))
     const engine = workflowEngine(passingAgent)
-    const { definition } = realTool(engine)
+    const { definition } = realTool(engine, { getConfig: () => readConfig({ agentDispatchMode: 'workflow' }) })
     const design = await definition.execute({
       mode: 'design', requirement: 'r', discussionDigest: '已确认', ...CONTEXT_PARAMS
     }, exec('a1'))
@@ -1186,6 +1190,8 @@ test('full review round 2 carries the upgrade reason', async () => {
   assert.equal(run.error, null)
   assert.ok(run.calls[0].prompt.includes('本轮由增量复审升级为全量'))
   assert.ok(run.calls[0].prompt.includes('变更符号 8 个'))
+  assert.ok(run.calls[0].prompt.includes('本轮必须重新执行完整十维审查'))
+  assert.ok(run.calls[0].prompt.includes('不得把本轮缩成“只审这些条目”'))
   assert.equal(run.result.reviewScope, 'full')
   assert.equal(run.result.upgradeReason, '变更符号 8 个（>6）')
 })
@@ -1251,7 +1257,7 @@ test('design host call persists design.json and returns designRef', async () => 
   const dir = await mkdtemp(join(tmpdir(), 'stage-modes-'))
   try {
     const engine = workflowEngine(passingAgent)
-    const { definition } = realTool(engine)
+    const { definition } = realTool(engine, { getConfig: () => readConfig({ agentDispatchMode: 'workflow' }) })
     const out = await definition.execute({
       mode: 'design', requirement: 'r', discussionDigest: '已确认', ...CONTEXT_PARAMS, outDir: dir
     }, exec('a1'))
@@ -1432,6 +1438,8 @@ test('host renderReview returns prompt + sha12 + reviewer effort and starts no a
     assert.ok(out.result.prompt.includes(out.result.reviewPackage.path))
     assert.equal(out.result.sha12, sha12(out.result.prompt))
     assert.equal(out.result.reasoningEffort, 'max')
+    assert.equal(out.result.convergenceReminder.intervalMinutes, 20)
+    assert.equal(out.result.convergenceReminder.timer.args.command, 'Start-Sleep -Seconds 1200')
     // 派发参数必须成组给出：provider/model/effort 三者一起，或一个都不给。
     const hint = out.result.dispatchHint
     assert.equal(hint.role, 'reviewer')
@@ -1445,6 +1453,41 @@ test('host renderReview returns prompt + sha12 + reviewer effort and starts no a
     assert.ok(block.text.includes('派发结论：'), '模型可见文本要写明派发结论')
     assert.ok(block.text.includes('先试成组传'), '未探测到时要给「先试成组」的降级路径')
     assert.ok(block.text.includes(`reasoning_effort=${hint.reasoningEffort}`))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('external reviewer omits the Lead convergence reminder', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stage-external-review-reminder-'))
+  try {
+    const outDir = dir
+    const patchPath = join(dir, 'S1.patch')
+    const docPath = join(dir, 'S1.md')
+    const planFile = join(dir, 'plan.json')
+    await writeFile(patchPath, 'diff --git a/lib/x.js b/lib/x.js\n')
+    await writeFile(docPath, '# 薄文档')
+    await writeFile(planFile, JSON.stringify(PLAN))
+    const definition = createPipelineTool({
+      pluginRoot: ROOT,
+      getConfig: () => readConfig({
+        convergenceReminderMinutes: 20,
+        externalAgents: { reviewer: { enabled: true, cli: 'claude', model: '' } }
+      }),
+      engine: workflowEngine(passingAgent),
+      jobs: undefined
+    }).definition
+    const out = await definition.execute({
+      mode: 'review', renderReview: true, planFile, sliceId: 'S1',
+      impl: { patchPath, docPath, verifyResult: 'exit 0' },
+      patchPath, docPath, round: 1, userFeedback: '', preflight: 'exit 0',
+      ...CONTEXT_PARAMS, outDir
+    }, exec('external-review'))
+    assert.equal(out.result.external, true)
+    assert.equal(out.result.dispatchHint.channel, 'external_agent_run')
+    assert.equal(out.result.convergenceReminder, undefined)
+    const [block] = definition.output.render({}, out)
+    assert.equal(block.text.includes('非 External 收敛提醒'), false)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -1481,7 +1524,7 @@ test('implPath payload cannot smuggle deliverables outside outDir', async () => 
     const { definition } = realTool(engine)
     await assert.rejects(
       () => definition.execute({
-        mode: 'review', planFile, sliceId: 'S1', implPath: implFile,
+        mode: 'review', planFile, sliceId: 'S1', implPath: implFile, renderReview: true,
         patchPath: join(dir, 'S1.patch'), docPath: join(dir, 'S1-doc.md'),
         round: 1, userFeedback: '', preflight: 'exit 0', ...CONTEXT_PARAMS, outDir: dir
       }, exec('a1')),
@@ -1565,8 +1608,10 @@ test('external designer gets an external_agent_run hint instead of subagent para
     assert.equal(hint.guidance, 'external')
     assert.equal(hint.provider, null, '外部通道不该给 subagent 的 provider')
     assert.match(hint.example, /external_agent_run/)
+    assert.equal(out.result.convergenceReminder, undefined, 'External 不启用 Lead 收敛提醒')
     const [block] = definition.output.render({}, out)
     assert.equal(block.text.includes('subagent({'), false, '外部通道不得教模型用 subagent 派发')
+    assert.equal(block.text.includes('非 External 收敛提醒'), false)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -1906,12 +1951,13 @@ test('non-external renderDesign returns the designer task book for Lead dispatch
   assert.equal(run.result.outputSchema.required.includes('outOfScope'), true)
 })
 
-test('host renderDesign returns the designer effort and a stable task-book path', async () => {
+test('host renderDesign returns effort, a stable task-book path and the configured reminder', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'stage-design-effort-'))
   try {
+    let convergenceReminderMinutes = 5
     const tool = createPipelineTool({
       pluginRoot: ROOT,
-      getConfig: () => readConfig({ reasoningEfforts: { designer: 'max' } }),
+      getConfig: () => readConfig({ reasoningEfforts: { designer: 'max' }, convergenceReminderMinutes }),
       engine: workflowEngine(() => {
         throw new Error('renderDesign must not dispatch an agent')
       }),
@@ -1925,6 +1971,19 @@ test('host renderDesign returns the designer effort and a stable task-book path'
     assert.equal(value.reasoningEffort, 'max', 'designer 的 effort 要回传给 Lead')
     assert.equal(value.taskBookPath, join(dir, 'prompts', 'design.prompt.txt'))
     assert.ok(value.dispatchMessage.includes(value.sha12))
+    assert.equal(value.convergenceReminder.intervalMinutes, 5)
+    assert.equal(value.convergenceReminder.timer.args.command, 'Start-Sleep -Seconds 300')
+    assert.equal(value.convergenceReminder.timer.args.run_in_background, true)
+    assert.ok(value.convergenceReminder.messageTemplate.includes('【5 分钟收敛检查】'))
+    const [block] = tool.definition.output.render({}, out)
+    assert.ok(block.text.includes('非 External 收敛提醒（5 分钟）'))
+
+    convergenceReminderMinutes = 0
+    const disabled = await tool.definition.execute({
+      mode: 'design', requirement: '内部设计需求', discussionDigest: '已确认',
+      renderDesign: true, ...CONTEXT_PARAMS, outDir: dir
+    }, exec('a-design-disabled'))
+    assert.equal(disabled.result.convergenceReminder, undefined)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -2132,7 +2191,7 @@ test('plan-only writes this task section into the cross-task knowledge base', as
     const { definition } = realTool(workflowEngine((prompt, opts) => {
       if (String(opts.label || '').startsWith('design')) return plan
       throw new Error('plan-only 只应派发 design')
-    }))
+    }), { getConfig: () => readConfig({ agentDispatchMode: 'workflow' }) })
     const out = await definition.execute({
       mode: 'plan-only', requirement: '需求', ...CONTEXT_PARAMS, outDir: dir, taskName: 'taskA'
     }, exec('lead'))
@@ -2172,7 +2231,7 @@ test('a background plan-only run also writes the knowledge base and reports its 
     }
     const { definition } = createPipelineTool({
       pluginRoot: ROOT,
-      getConfig: () => readConfig({}),
+      getConfig: () => readConfig({ agentDispatchMode: 'workflow' }),
       engine: workflowEngine((prompt, opts) => {
         if (String(opts.label || '').startsWith('design')) return plan
         throw new Error('plan-only 只应派发 design')

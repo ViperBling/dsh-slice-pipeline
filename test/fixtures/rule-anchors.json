@@ -31,5 +31,10 @@
   { "anchor": "加载规范不等于启动完整 workflow", "files": ["planning/standard.md"] },
   { "anchor": "subagentModelSelectionPolicy", "files": ["shared/dispatch-guide.md"] },
   { "anchor": "原样重发一次", "files": ["review/review-dispatch.md"] },
-  { "anchor": "WIDER_MODES", "files": ["shared/dispatch-guide.md"] }
+  { "anchor": "WIDER_MODES", "files": ["shared/dispatch-guide.md"] },
+  { "anchor": "convergenceReminderMinutes", "files": ["shared/agent-dispatch.md", "global-agents-entry.md"] },
+  { "anchor": "agentDispatchMode", "files": ["shared/agent-dispatch.md", "global-agents-entry.md"] },
+  { "anchor": "先勘察后讨论", "files": ["planning/standard.md", "global-agents-entry.md"] },
+  { "anchor": "research-only", "files": ["shared/agent-dispatch.md", "global-agents-entry.md"] },
+  { "anchor": "不重复全面调研不等于不核验关键事实", "files": ["planning/standard.md", "shared/agent-dispatch.md"] }
 ]

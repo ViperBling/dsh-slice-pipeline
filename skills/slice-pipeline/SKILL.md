@@ -9,25 +9,25 @@ whenToUse: 需求已收敛要跑流水线：用户说“跑 slice-pipeline”“
 **运行模型：一次只跑一片，下一片由用户触发。** 每片独立可回退；没有跨 Slice 循环——循环等于自动开启下一片。
 
 两条路径共用同一套 prompt、规范与角色配置，**不要手写阶段 prompt**：
-- **逐阶段（主路径）**：用户要插话、要先看第一轮 patch，且 Lead 会话有 `subagent` / `send_message` → 按 ①–⑧ 逐步调用。
-- **批处理（可选）**：用户不想插话，或 profile 未启用 Agent Teams → 一次 `slice_pipeline_run`。
+- **逐阶段（默认）**：`agentDispatchMode='subagent'`，Lead 用 `subagent` / `send_message` 按 ①–⑧ 逐步调用；禁止用 `plan-only` / `slice` 或未渲染的 direct design/review 让 Workflow 执行 Agent。
+- **批处理（仅显式选择）**：用户明确要求无人值守且插件配置 `agentDispatchMode='workflow'` 时，才用 `plan-only` / `slice` 或 direct design/review。
 
 ## 外部 Agent（可选）
 注入 args 的 `externalAgents.<role>.enabled=true` 时：design 改走 `renderDesign:true` → `external_agent_run`（role=designer，promptPath/promptSha12/schema（=render 返回的 outputSchema）/cwd/outDir）→ `codeDesign:{resultPath}`；review 改走 `renderReview:true`（带 `external`）→ `external_agent_run`（role=reviewer）→ `codeReview:{resultPath}`。进度看 BetterSidebar 的 `Claude` tab；失败只报用户、不静默降级；批处理 `plan-only`/`slice` 会直接报错。若 `external_agent_run` 不在工具列表，停下报告注册问题，不要用 `subagent`/`subagent_claude_code` 代跑。**外部 CLI 走 `~/.claude/settings.json`，不是 DSH `routes.designer`；结果带 `external`/`routeSource=claude-cli`，不要把它当成同一 DSH 路由或与既有切片直接对比。**
 
 ## 前置检查（每次运行前）
 1. `slice_pipeline_run` 可用，且正文末尾有 `## 当前插件配置（由 dsh-slice-pipeline 注入）` 与 ```json args 块。注入块写「未注册」时把原因原样转述；缺注入块或 `workflow` 也不可用时停下，不要换工具硬跑。
-2. 走逐阶段前确认 Lead 有 `subagent` / `send_message` / `list_agents`；没有就降级批处理并说明原因。
+2. 走逐阶段前确认 Lead 有 `subagent` / `send_message` / `list_agents`；缺少任一工具就停下报告，不得静默降级 Workflow。确需批处理时，先让用户把 `agentDispatchMode` 改为 `workflow`。
 
 ## 运行方式（首选）
 - 调用 `slice_pipeline_run`，**只传工具参数**；不要读脚本、不要读注入的 args JSON 来拼工具参数；`render-*` 的 `dispatchMessage` 原样转交 tasker（任务书正文已在 `taskBookPath`），不改写；超大任务书同理、不截断。
-- 批处理：`plan-only` 前台；`slice` 建议 `run_in_background: true`，完成后 `job_output` 复述 `status`/`detail`；中断后先加载 `slice-workspace-recovery` 确认状态。
+- 批处理（仅 `agentDispatchMode='workflow'`）：`plan-only` 前台；`slice` 建议 `run_in_background: true`，完成后 `job_output` 复述 `status`/`detail`；中断后先加载 `slice-workspace-recovery` 确认状态。
 
 ## 逐阶段协议 ①–⑧
 
 | # | 做什么 | 调用 / 关键返回 |
 | :--- | :--- | :--- |
-| ① | 与用户把需求、设计方向讨论透（不派 agent） | 按轮次追问：每轮只问「前置已定」的问题、每题附推荐答案；事实派子代理查、取舍交用户；frontier 空后写 `discussionDigest` |
+| ① | 先代码勘察，再与用户讨论（不派 Designer/Tasker） | Lead 或 research-only 子代理先按规划规范「1.1」出证据卡（`file:line`、接口、调用方、验证命令、未证实假设），Lead 抽查关键源码；证据不足不给方案。再按轮次追问：每轮只问「前置已定」的问题、每题附推荐答案，frontier 空后写 `discussionDigest` |
 | ② | 出方案（designer 同轮出 brief） | `mode='design'` + `renderDesign:true` + `requirement` + `discussionDigest` → `taskBookPath`/`sha12`/`dispatchMessage` → `subagent`（fresh，`designer-<task>`）→ 回 plan JSON（每片含 `research` 与 `brief`）→ `mode='design'` + `codeDesign:{...}`（不必重传需求）→ 宿主落 `design.json`+`plan.json`+`out-of-scope.md`，只回 `designRef`/路径/切片清单/`warnings`/`notYetSpecifiedCount`/`outOfScopeCount`，`nextAction=ask-user` |
 | ②c | 用户批准（Lead 不写 plan.json） | `plan.json` 已由宿主在 ② 落盘（顶层带 `designRef`）；Lead 只用 `designRef`/`designPath` 做溯源核对，不读写 plan 内容 |
 | ②d | **本片讨论（每片必做，不派 agent）** | 同 ① 的轮次法讨论本片方案/边界/取舍；结论对象作为 `discussion` 参数交给 `render-implement`（宿主合并进 `plan.json`），`openQuestions` 清空才继续 |
@@ -37,7 +37,7 @@ whenToUse: 需求已收敛要跑流水线：用户说“跑 slice-pipeline”“
 | ④ | **用户看第一轮 patch 给意见** | `userFeedback` |
 | ⑤ | 首轮全量审查（Lead 侧盲审） | `mode='review'` + `renderReview:true` + `round=1` + `implPath`（tasker 交的 payload 路径）→ `taskBookPath`/`sha12`/`dispatchMessage` → `subagent`（fresh，**禁止 fork**，名字 reviewer-r1）→ 子智能体写 `<outDir>/reviews/<sliceId>-review-r1.payload.json`，只回 `{"reviewPath":"…"}` → `mode='review'` + `codeReview:{reviewPath}` → `redCount`/`reviewAlignment`/`nextAction` |
 | ⑥ | 回**同一个** tasker 修 | `mode='render-fix'` + `implPath` + `findingsPath`（review 落盘文件）→ `send_message` 发新的 `dispatchMessage`（不重派 tasker）；再机械预检 |
-| ⑦ | 复审（默认增量） | `renderReview:true` + `round=2..maxFixRounds+1` → 同一 subagent 流程（`dispatchMessage`、写 payload、回 `reviewPath`、`codeReview:{reviewPath}` 回收）；只审「上一轮 findings 状态 + 修复 delta + 调用链影响面」，材料不足/契约变更/符号>6 自动升级全量 → `deliver`/`send-fix`/`review-again` |
+| ⑦ | 复审（默认增量） | `renderReview:true` + `round=2..maxFixRounds+1` → 同一 subagent 流程（`dispatchMessage`、写 payload、回 `reviewPath`、`codeReview:{reviewPath}` 回收）；只审「上一轮 findings 状态 + 修复 delta + 调用链影响面」，材料不足/契约变更/符号>6 且影响面不封闭时自动升级全量 → `deliver`/`send-fix`/`review-again` |
 | ⑧ | 交付 | 按 `slice-patch-delivery` 三件套 |
 
 - `design` 的 `nextAction` **恒为 `ask-user`**：`openQuestions` 非空或用户未批准，不得进入实现；任何 `ask-user` 都必须回到用户。design 成功宿主落 `<outDir>/design.json` + `<outDir>/plan.json`，回包只给 `designRef`/`designPath`/`planPath`/切片清单（`planOmitted=true`，不含 plan 正文）；缺 brief 的切片进 `warnings`。design 还会产出 `notYetSpecified`（迷雾）与 `outOfScope`（不做 + 理由），后者由宿主写进 `outDir` 上一级的 `out-of-scope.md`：新任务设计前先读，别重复讨论已被拒绝的方案。**未实现项**：⑧ 自动清理（`render-cleanup`）与 ③d 机械预检自动化为暂手工。批处理 `slice` 的复审仍是全量（增量只对逐阶段路径生效）。
@@ -56,8 +56,8 @@ whenToUse: 需求已收敛要跑流水线：用户说“跑 slice-pipeline”“
 | `codeReview`、`fix` 复审 | review | `reviewer` |
 | `implement`、`fix`（**仅批处理**） | patchDelivery | `task` |
 
-**逐阶段用 `subagent` 派发**（fresh 上下文）：tasker 取 `roles.task`，reviewer 取 `roles.reviewer`；render 结果的 `dispatchHint` 已带 role 的 provider/model/effort 与**宿主探测结论**（`modelSelectionExposed`）——一次成组传（只传 `reasoning_effort` 会被拒）；`false` 就整组省略、用 profile 默认并写明实际档位，`null` 先试成组、报 disabled 再省略。**审查必须 `subagent`，禁止 `subagent_fork`**（继承会话会破坏盲审）。批处理仍走 workflow `agent()`（不支持 effort）。
-**派发纪律（硬规则）**：`subagent` 派发后**立即结束回合**等完成通知，禁止用 `wait_agent` 等子代理；补信息/修复只 `send_message` 同一子代理，不复述任务书全文；工具语义见 `docs/shared/agent-dispatch.md`。
+**逐阶段用 `subagent` 派发**（fresh 上下文）：tasker 取 `roles.task`，reviewer 取 `roles.reviewer`；render 结果的 `dispatchHint` 已带 role 的 provider/model/effort 与**宿主探测结论**（`modelSelectionExposed`）——一次成组传（只传 `reasoning_effort` 会被拒）；`false` 就整组省略、用 profile 默认并写明实际档位，`null` 先试成组、报 disabled 再省略。**审查必须 `subagent`，禁止 `subagent_fork`**（继承会话会破坏盲审）。仅显式 `agentDispatchMode='workflow'` 的批处理走 workflow `agent()`（不支持 effort）。
+**派发纪律（硬规则）**：`subagent` 派发后**立即结束回合**等完成通知，禁止用 `wait_agent` 等子代理；补信息/修复只 `send_message` 同一子代理，不复述任务书全文。非 External design/review 还要按回包 `convergenceReminder` 启动后台计时（`convergenceReminderMinutes` 默认 20、0–60、0 关闭），到点由 Lead 检查并注入收敛消息，完成取消；External/tasker 不启用。工具语义见 `docs/shared/agent-dispatch.md`。
 
 ## 工具参数
 
@@ -74,7 +74,7 @@ whenToUse: 需求已收敛要跑流水线：用户说“跑 slice-pipeline”“
 | `runContext` | `brief`、`review`、`render-*` | 上一调用返回值，原样回传；冲突报错 |
 | `workspace`/`outDir`/`taskName`/`repoRoot`、`maxFixRounds`/`stages`/`maxSlices`、`dryRun`/`run_in_background` | 全部 | 覆盖注入配置（`null` 视为未给）；`dryRun` 只回 args 与脚本指纹 |
 
-`roles`/`modules`/`reviewStandardPath`/`reasoningEfforts` 由宿主注入，**不要传，传了会被拒绝**。
+`roles`/`modules`/`reviewStandardPath`/`reasoningEfforts`/`agentDispatchMode`/`convergenceReminderMinutes` 由宿主注入，**不要传，传了会被拒绝**；前四项之外的这两个配置在插件设置页修改。
 
 **机械预检**（③→⑤、⑥→⑦ 之间由 Lead 执行，不过不进审查）：`git apply --check`、`--reverse`、`git diff --check`；仓库不是 git 时用备份哈希 + 文件清单核对。
 

@@ -34,7 +34,7 @@ function fakeEngine(result) {
 function realTool(engine, overrides = {}) {
   return createPipelineTool({
     pluginRoot: ROOT,
-    getConfig: () => readConfig(DESKTOP_CONFIG),
+    getConfig: () => readConfig({ ...DESKTOP_CONFIG, agentDispatchMode: 'workflow' }),
     engine,
     jobs: undefined,
     ...overrides

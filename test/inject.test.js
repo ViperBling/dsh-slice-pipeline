@@ -43,6 +43,8 @@ test('pipeline args expand roles, mirror the review path and omit the pipeline r
   assert.equal('missing' in a.modules.planning, false)
   assert.deepEqual(a.stages, DESKTOP_CONFIG.stages)
   assert.equal(a.maxFixRounds, 3)
+  assert.equal(a.convergenceReminderMinutes, 20)
+  assert.equal(a.agentDispatchMode, 'subagent')
   assert.equal(a.plainLanguagePath, 'docs/shared/plain-language.md')
 })
 
@@ -62,7 +64,7 @@ test('pipeline block: heading, script, no-scan rule, parseable JSON, ≤3,500 by
   assert.ok(block.includes('slice-pipeline/slice-pipeline.js`'))
   assert.ok(block.includes('- workflow 脚本（仅手工内联回退时使用）：`' + at('skills/slice-pipeline/slice-pipeline.js') + '`（read 后原样作为 workflow 工具的 script 传入；首选路径用 slice_pipeline_run 工具，不要读脚本）'))
   assert.ok(block.includes('- 文档索引：`' + at('docs/INDEX.md') + '`'))
-  assert.ok(block.includes('下面的 JSON：首选路径下不要用它拼工具参数（工具会自行注入配置）；仅手工内联回退时作为 workflow args 传入；读取其中的路径（如 modules.planning.docs.standard）是允许的。'))
+  assert.ok(block.includes('下面的 JSON：仅供手工内联回退；首选路径由工具注入配置，不要用它拼参数。可读取其中的文档路径。'))
   assert.ok(block.includes('slice_pipeline_run'))
   assert.ok(block.includes('不要读取规范内容再传 reviewStandard'))
   assert.ok(block.includes('禁止 find /'))
@@ -156,7 +158,7 @@ test('resolution failures preserve docs and render unresolved placeholders witho
 test('args preserve resolved module fields without warnings or mutation', () => {
   const before = JSON.stringify({ cfg, noTemplate, disabledCfg, disabledStates, legacyStates, roleStates })
   const args = buildPipelineArgs(cfg, noTemplate)
-  assert.deepEqual(Object.keys(args), ['roles', 'stages', 'maxFixRounds', 'reviewStandardPath', 'reasoningEfforts', 'plainLanguagePath', 'modules'])
+  assert.deepEqual(Object.keys(args), ['roles', 'stages', 'maxFixRounds', 'agentDispatchMode', 'convergenceReminderMinutes', 'reviewStandardPath', 'reasoningEfforts', 'plainLanguagePath', 'modules'])
   assert.deepEqual(Object.keys(args.modules), MODULE_KEYS)
   for (const k of MODULE_KEYS) {
     const expected = {

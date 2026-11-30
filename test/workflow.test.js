@@ -169,6 +169,37 @@ test('mismatched echo yields false and a warning', async () => {
   assert.ok(logs.some((l) => l.includes('standardPath mismatch')))
 })
 
+test('ingested codeReview also records standardPath so confirmation is not null', async () => {
+  // Lead 侧回收（codeReview:{reviewPath}）不经过 agent 调用；若不记录，reviewStandardConfirmed 恒为 null。
+  const { result, calls } = await runWorkflow({
+    ...base, mode: 'review', sliceId: 'S1', plan: PLAN,
+    impl: { sliceId: 'S1', patchPath: 'C:/w/AIOut/t/S1.patch', docPath: 'C:/w/AIOut/t/S1.md', verifyResult: 'exit 0' },
+    patchPath: 'C:/w/AIOut/t/S1.patch', docPath: 'C:/w/AIOut/t/S1.md',
+    round: 1, userFeedback: '', preflight: 'exit 0',
+    codeReview: {
+      verdict: 'pass',
+      findings: [],
+      standardPath: 'C:/p/docs/review/review-standard.md'
+    }
+  })
+  assert.equal(result.ok, true)
+  assert.equal(calls.length, 0)
+  assert.equal(result.reviewStandardConfirmed, true)
+})
+
+test('ingested codeReview with a foreign standardPath reports false', async () => {
+  const { result, logs } = await runWorkflow({
+    ...base, mode: 'review', sliceId: 'S1', plan: PLAN,
+    impl: { sliceId: 'S1', patchPath: 'C:/w/AIOut/t/S1.patch', docPath: 'C:/w/AIOut/t/S1.md', verifyResult: 'exit 0' },
+    patchPath: 'C:/w/AIOut/t/S1.patch', docPath: 'C:/w/AIOut/t/S1.md',
+    round: 1, userFeedback: '', preflight: 'exit 0',
+    codeReview: { verdict: 'pass', findings: [], standardPath: 'C:/somewhere/else.md' }
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.reviewStandardConfirmed, false)
+  assert.ok(logs.some((l) => l.includes('standardPath mismatch')))
+})
+
 test('fallback guide no longer cites ~/.dsh/AGENTS.md', async () => {
   const { calls } = await runWorkflow({ mode: 'slice', sliceId: 'S1', plan: PLAN, roles: ROLES })
   const p = calls.find((c) => c.opts.label === 'code-review:S1').prompt

@@ -22,12 +22,12 @@ test('one page group per module in order', () => {
   assert.equal(section.title, 'Slice Pipeline')
 })
 
-test('root keeps roles, stages and maxFixRounds; reviewStandard lives in the review group', () => {
+test('root keeps roles, stages, maxFixRounds and convergence reminder; reviewStandard lives in review', () => {
   const section = buildTuiSection([], readConfig({}))
   const root = section.fields.filter((field) => !field.group).map((field) => field.path.join('.'))
   assert.deepEqual(root, [
-    'roles.default', 'roles.designer', 'roles.task', 'roles.reviewer',
-    'stages.plan', 'stages.slice', 'maxFixRounds',
+    'roles.default', 'roles.designer', 'roles.task', 'roles.reviewer', 'agentDispatchMode',
+    'stages.plan', 'stages.slice', 'maxFixRounds', 'convergenceReminderMinutes',
     'externalAgents.timeoutMinutes', 'externalAgents.firstResponseTimeoutMinutes'
   ])
   assert.equal(section.fields.find((field) => field.path.join('.') === 'reviewStandard').group, 'review')
@@ -183,7 +183,7 @@ test('apply wires the native TUI settings seam with plain config', async () => {
   await settle()
   assert.equal(section.ns, 'dsh-slice-pipeline')
   assert.equal(section.title, 'Slice Pipeline')
-  assert.equal(section.fields.length, 27)
+  assert.equal(section.fields.length, 29)
   const designer = section.fields.find((field) => field.path.join('.') === 'roles.designer')
   assert.deepEqual(designer.options, [{ value: 'provider/model', label: 'Provider / Model · max' }])
   const plan = section.fields.find((field) => field.path.join('.') === 'stages.plan')

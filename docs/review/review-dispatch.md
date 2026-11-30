@@ -60,18 +60,22 @@
 
 **你是一个资深的引擎图形开发专家。你的核心职责是进行高价值的架构与逻辑审查，而非纠正代码风格。请忽略命名、格式、个人风格偏好，聚焦于十维审查清单中定义的关键风险点。**
 
-**你的审查输出必须严格遵循以下表格格式：**
+**审查输出是 JSON（由任务书的 schema 决定字段），不是 markdown 表格。** 表格只用于人读汇报，不进入审查契约：
 
-| 严重程度 | 文件 | 行号 | 问题描述 | 修复建议 |
-| :--- | :--- | :--- | :--- | :--- |
-| 🔴/🟡/🟢 | path/file.cpp | L42 | ... | ... |
+| 通道 | 输出形状 | 落地方式 |
+| :--- | :--- | :--- |
+| `subagent`（Lead 侧派发） | 按任务书给的 schema 写 `<sliceId>-review-r<n>.payload.json`，成功后**只回** `{"reviewPath":"<绝对路径>"}` | 宿主读该文件、写 canonical `<sliceId>-review-r<n>.json` |
+| `external_agent_run` | 只输出 JSON，不写文件 | 宿主保存结果 |
+| 批处理 / 脚本内直跑 | 写 `<sliceId>-review-r<n>.json` 后返回完整 JSON | 脚本无文件系统，只能靠返回值 |
 
-**输出要求**：
-- 每条问题占一行，按严重程度排序（🔴 在前，🟢 在后）；
-- 行号必须精确到审查运行时规范「2. codegraph 代码检索约定」定位的实际行号，不得估算或留空；
-- 问题描述须引用实际代码片段（上下各 1-2 行为限）佐证；
-- 文字按[产出文档语言规范](../shared/plain-language.md)写：现象→影响→建议，术语首次出现解释，不用流程黑话；字段名不变；
-- 无问题可报时，输出"未发现违反十维清单的问题"，不得强行凑数。
+必备字段：`verdict`（`pass` / `revise`）、`findings[]`（`severity` / `file` / `line` / `category` / `issue` / `fix` / `evidence` / `source`）、`standardPath`；全量复审另需 `blindFindings`，聚焦复审另需 `previousFindings`（每条 `status` + `evidence`）。人读汇报时再把 findings 渲染成上表。
+
+**字段质量要求**（JSON 字段与上表一一对应）：
+- `findings` 按 `severity` 排序（red 在前，green 在后），每条必须能独立定位；
+- `line` 必须是审查运行时规范「2. codegraph 代码检索约定」定位到的实际行号，不得估算或留空；
+- `evidence` 须引用实际代码片段（上下各 1-2 行为限）佐证，`issue` 写"现象→影响"，`fix` 写具体改法；
+- 文字按[产出文档语言规范](../shared/plain-language.md)写，术语首次出现解释，不用流程黑话；字段名不变；
+- 无问题时 `verdict: "pass"` + `findings: []`，不得强行凑数。
 
 代码检索**必须**使用 codegraph CLI（`query`/`explore`/`node`/`callers`/`callees`/`impact`，见审查运行时规范「2. codegraph 代码检索约定」），grep 仅用于字面量文本；对照源码逐符号核验时先走 codegraph 定位 `file:line`。
 
@@ -134,7 +138,10 @@
 
 1. **修复采纳**：对于确认为真（🔴/🟡 级）的问题，必须将审查意见**反馈给原代码生成模型**，让其据此生成修复后的 Diff。修复指令中应附上审查报告原文或摘要，确保生成模型能准确理解问题所在。**修复 Diff 的生成必须使用 `task` 角色；审查角色（`reviewer`）只负责审查并给出意见，不参与修复代码生成与修复验证。**
 2. **修复验证**：生成的修复 Diff 需重新经过[补丁交付规范「3. 交付流程」](../patch-delivery/standard.md)第 2–5 步（选场地 → 编译 → 回退 → 重新生成 raw patch）。
-3. **二次审查（默认聚焦增量）**：复审只做三件事——①逐条核对上一轮 findings（resolved/unresolved/changed + 证据）；②审修复 delta 的 hunk；③对 delta 触及的每个符号做一次 codegraph `impact`/`callers`，确认调用方未被破坏。**升级全量的条件**（自动，附原因）：首轮；delta 缺失或未覆盖 `filesChanged`；变更符号 >6；实现者声明改了公共签名/共享布局/默认行为（`contractChanged`）；改动越出上一轮 findings 文件集合且未给 `scopeNote`；上一轮 review 结果缺失。批处理 `slice` 的复审仍全量。模型档位按本文「2.3 审查模型分层」。
+3. **二次审查（默认聚焦增量）**：复审只做三件事——①逐条核对上一轮 findings（resolved/unresolved/changed + 证据）；②审修复 delta 的 hunk；③对 delta 触及的每个符号做一次 codegraph `impact`/`callers`，确认调用方未被破坏。**升级全量的条件**（自动，附原因）：首轮；delta 缺失或未覆盖 `filesChanged`；变更符号 >6 且不属于下述封闭新增类型；实现者声明改了公共签名/共享布局/默认行为（`contractChanged`）；改动越出上一轮 findings 文件集合且未给 `scopeNote`；上一轮 review 结果缺失。批处理 `slice` 的复审仍全量。模型档位按本文「2.3 审查模型分层」。
+   - **封闭新增类型不只因符号数量升级**：delta 仅触一个文件、完整 patch 机械证明该文件为本片新增、所有 `changedSymbols` 同属一个新增类型、delta 未越出上一轮 findings 文件集，四项同时成立才保留增量；任一项无法证明仍全量。`changedSymbols` 只列本轮 delta 实际触及的符号，并用 `Type.member` / `Type::member` 标明所属类型，不复制整片清单。
+   - **delta 体量不是独立升级条件**：增删合计 >500 行时在 `scopeWarning` 提醒抽查关键 hunk，不因此自动升级全量；超过审查包字符上限仍按既有规则升级。
+   - **升级后必须真全量**：重新执行完整十维审查；上一轮 findings 与用户意见只能作为附加对账清单，不得写成“只审这些条目”，也不得以对账替代全量盲审。
 4. **闭环退出条件**：
    - 所有 🔴 级问题已被解决（修复 patch 验证通过）；
    - 🟡 级问题有明确的"已修复"或"接受理由"记录；但[补丁交付规范「2. 最终 patch 的代码放置与 include 顺序」](../patch-delivery/standard.md)属用户硬要求，其条目不得以"接受理由"关闭，须修正或由用户明确豁免；`category: "over-fix"` 与 `category: "slice-leak"` 的条目同样不得以"接受理由"关闭，须最小化修复或由用户明确豁免；

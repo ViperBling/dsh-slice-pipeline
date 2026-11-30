@@ -225,7 +225,7 @@ const reviewer = () => ({
 function toolFor(engine) {
   return createPipelineTool({
     pluginRoot: ROOT,
-    getConfig: () => readConfig({}),
+    getConfig: () => readConfig({ agentDispatchMode: 'workflow' }),
     engine,
     jobs: undefined
   }).definition
@@ -379,6 +379,105 @@ const PATCH_DELTA = [
   ''
 ].join('\n')
 
+const NEW_TYPE_FILE = 'lib/probe.js'
+const NEW_TYPE_PATCH = [
+  'diff --git a/lib/probe.js b/lib/probe.js',
+  'new file mode 100644',
+  '--- /dev/null',
+  '+++ b/lib/probe.js',
+  '@@ -0,0 +1,4 @@',
+  '+export class Probe {',
+  '+  one() {}',
+  '+  two() {}',
+  '+}',
+  'diff --git a/lib/register.js b/lib/register.js',
+  '--- a/lib/register.js',
+  '+++ b/lib/register.js',
+  '@@ -1 +1,2 @@',
+  ' const existing = true',
+  '+register(Probe)',
+  ''
+].join('\n')
+const NEW_TYPE_DELTA = [
+  'diff --git a/lib/probe.js b/lib/probe.js',
+  '--- a/lib/probe.js',
+  '+++ b/lib/probe.js',
+  '@@ -1,4 +1,5 @@',
+  ' export class Probe {',
+  '+  three() {}',
+  '   one() {}',
+  '   two() {}',
+  ' }',
+  ''
+].join('\n')
+const LARGE_NEW_TYPE_DELTA = NEW_TYPE_DELTA + [
+  '@@ -10,0 +11,501 @@',
+  ...Array.from({ length: 501 }, (_, index) => '+  added' + index + '() {}'),
+  ''
+].join('\n')
+const NEW_TYPE_SYMBOLS = [
+  'Probe.one() - adjusted',
+  'Probe.two() - adjusted',
+  'Probe.three() (new)',
+  'Probe.State.value (new)',
+  'Probe.validate()',
+  'Probe.finish()',
+  'Probe.report()'
+]
+
+async function runRound2Scope({
+  patchText = PATCH,
+  deltaText = PATCH_DELTA,
+  changedSymbols = ['cacheFn'],
+  filesChanged,
+  reviewScope = 'auto'
+}) {
+  const dir = await mkdtemp(join(tmpdir(), 'review-scope-'))
+  try {
+    const outDir = join(dir, 'AIOut', 't')
+    const patchPath = join(outDir, 'S1.patch')
+    const docPath = join(outDir, 'S1.md')
+    const planFile = join(outDir, 'plan.json')
+    const briefFile = join(outDir, 'brief.json')
+    const deltaPath = join(outDir, 'S1-fix-r1.patch')
+    const findingFile = parsePatchStats(deltaText).files[0]?.path ?? 'lib/x.js'
+    await mkdir(join(outDir, 'reviews'), { recursive: true })
+    await writeFile(patchPath, patchText)
+    await writeFile(docPath, '# 薄文档\n验证记录：exit 0')
+    await writeFile(planFile, JSON.stringify(PLAN))
+    await writeFile(briefFile, JSON.stringify(BRIEF))
+    await writeFile(deltaPath, deltaText)
+    await writeFile(join(outDir, 'reviews', 'S1-review-r1.json'), JSON.stringify({
+      round: 1,
+      codeReview: {
+        verdict: 'revise',
+        findings: [{ severity: 'red', file: findingFile, line: '1', issue: '缓存未失效', fix: 'f', evidence: 'e' }]
+      }
+    }))
+    const engine = engineDouble((prompt) => prompt.includes('对账式复审')
+      ? {
+          verdict: 'pass', standardPath: 'C:/p/docs/review/standard', findings: [],
+          previousFindings: [{ issue: '缓存未失效', file: findingFile, line: '1', status: 'resolved', evidence: findingFile + ':1' }]
+        }
+      : reviewer())
+    const out = await toolFor(engine).execute({
+      mode: 'review', planFile, briefFile, sliceId: 'S1',
+      impl: {
+        patchPath, docPath, verifyResult: 'exit 0', changedSymbols,
+        filesChanged: filesChanged ?? findingFile, fixDeltaPath: deltaPath
+      },
+      patchPath, docPath, round: 2, userFeedback: '修了缓存', preflight: 'exit 0', reviewScope,
+      repoRoot: dir, outDir, taskName: 't'
+    }, { agent: { id: 'a1' } })
+    const packageBody = out.result.reviewPackage?.path
+      ? await readFile(out.result.reviewPackage.path, 'utf8')
+      : ''
+    return { out, engine, packageBody }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
 test('focused package carries previous findings, delta and changed symbols (no full patch)', () => {
   const body = renderFocusedReviewPackage({
     slice: PLAN.slices[0],
@@ -488,6 +587,42 @@ test('round-2 review persists round-1 JSON and runs focused on the delta', async
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('a many-symbol fix inside one new type stays incremental and only warns about delta size', async () => {
+  const { out, engine, packageBody } = await runRound2Scope({
+    patchText: NEW_TYPE_PATCH,
+    deltaText: LARGE_NEW_TYPE_DELTA,
+    changedSymbols: NEW_TYPE_SYMBOLS,
+    filesChanged: [NEW_TYPE_FILE, 'lib/register.js'],
+    reviewScope: 'incremental'
+  })
+  assert.equal(out.result.ok, true)
+  assert.equal(out.result.reviewScope, 'incremental')
+  assert.equal(out.result.reviewPackage.mode, 'focused')
+  assert.equal(engine.runs.length, 1)
+  assert.ok(packageBody.includes('均属本片新增类型 Probe'))
+  assert.ok(packageBody.includes('体量本身不触发全量升级'))
+  assert.ok(packageBody.includes('本轮修复增量'))
+  assert.equal(packageBody.includes('new file mode 100644'), false)
+})
+
+test('many symbols spanning types in a new file still require a full review', async () => {
+  const { out } = await runRound2Scope({
+    patchText: NEW_TYPE_PATCH,
+    deltaText: NEW_TYPE_DELTA,
+    changedSymbols: [...NEW_TYPE_SYMBOLS.slice(0, 6), 'Other.report()']
+  })
+  assert.equal(out.result.reviewScope, 'full')
+  assert.equal(out.result.reviewPackage.mode, 'full')
+  assert.match(String(out.result.upgradeReason), />6.*新增类型/)
+})
+
+test('many symbols in an existing file still require a full review', async () => {
+  const { out } = await runRound2Scope({ changedSymbols: NEW_TYPE_SYMBOLS })
+  assert.equal(out.result.reviewScope, 'full')
+  assert.equal(out.result.reviewPackage.mode, 'full')
+  assert.match(String(out.result.upgradeReason), /变更符号 7 个/)
 })
 
 test('contractChanged upgrades round 2 to a full review with a reason', async () => {

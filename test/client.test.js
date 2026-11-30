@@ -84,6 +84,32 @@ test('legacy content is never rendered; alias shows the mapping note', async () 
   assert.ok(h.mount({ reviewStandard: 'review-standard.md' }).text().includes('已自动映射到 docs/review/review-standard.md'))
 })
 
+test('agent dispatch mode defaults to subagent and writes explicit workflow selection', async () => {
+  const m = (await loadClientHarness()).mount({})
+  const field = m.byField('agentDispatchMode')
+  assert.ok(field, 'agent dispatch mode select renders')
+  assert.equal(field.props.value, 'subagent')
+  field.props.onChange({ target: { value: 'workflow' } })
+  await settle()
+  assert.deepEqual(m.mutations, [[{ op: 'set', path: ['agentDispatchMode'], value: 'workflow' }]])
+})
+
+test('convergence reminder input writes 0-60 minutes and rejects larger values', async () => {
+  const m = (await loadClientHarness()).mount({})
+  const field = m.byField('convergenceReminderMinutes')
+  assert.ok(field, 'convergence reminder input renders')
+  assert.equal(field.props.max, 60)
+  field.props.onBlur({ target: { value: '45' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['convergenceReminderMinutes'], value: 45 }])
+  field.props.onBlur({ target: { value: '61' } })
+  await settle()
+  assert.equal(m.mutations.length, 1, 'values above 60 minutes are rejected')
+  field.props.onBlur({ target: { value: '0' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['convergenceReminderMinutes'], value: 0 }])
+})
+
 test('external agent timeout inputs write minutes and reject invalid values', async () => {
   const m = (await loadClientHarness()).mount({})
   assert.ok(m.byField('externalAgents.timeoutMinutes'), 'overall timeout input renders')

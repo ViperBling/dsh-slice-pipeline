@@ -5,7 +5,7 @@ import { resolveModules } from '../lib/paths.js'
 import { buildPipelineArgs } from '../lib/inject.js'
 import { createPipelineTool } from '../lib/pipeline-tool.js'
 
-const config = readConfig({})
+const config = readConfig({ agentDispatchMode: 'workflow' })
 const states = await resolveModules(config, {
   pluginRoot: '/p',
   exists: async () => true
@@ -30,7 +30,7 @@ function fakeEngine(result) {
 
 const tool = (engine, extra = {}) => createPipelineTool({
   pluginRoot: '/p',
-  getConfig: () => readConfig({}),
+  getConfig: () => readConfig({ agentDispatchMode: 'workflow' }),
   readScript: async () => 'SCRIPT',
   resolve: async () => states,
   engine,
@@ -82,6 +82,51 @@ test('dryRun does not start', async () => {
   assert.equal(engine.calls.length, 0)
 })
 
+test('subagent default rejects Workflow batch modes before engine start', async () => {
+  const engine = fakeEngine({ stopReason: 'completed', agentsStarted: 0, value: {} })
+  const { definition } = tool(engine, { getConfig: () => readConfig({}) })
+  for (const params of [
+    { mode: 'plan-only', requirement: 'r' },
+    { mode: 'slice', sliceId: 'S1', plan: { slices: [] } }
+  ]) {
+    await assert.rejects(
+      () => definition.execute(params, { agent: { id: 'a1' } }),
+      /agentDispatchMode=subagent.*Workflow 批处理/
+    )
+  }
+  assert.equal(engine.calls.length, 0)
+})
+
+test('subagent default rejects direct Designer and Reviewer with render guidance', async () => {
+  const engine = fakeEngine({ stopReason: 'completed', agentsStarted: 0, value: {} })
+  const { definition } = tool(engine, { getConfig: () => readConfig({}) })
+  await assert.rejects(
+    () => definition.execute({ mode: 'design', requirement: 'r', discussionDigest: 'd' }, { agent: { id: 'a1' } }),
+    /renderDesign:true.*subagent/
+  )
+  const outDir = 'C:/w/AIOut/t'
+  const patchPath = outDir + '/S1.patch'
+  const docPath = outDir + '/S1.md'
+  await assert.rejects(
+    () => definition.execute({
+      mode: 'review', planFile: outDir + '/plan.json', sliceId: 'S1',
+      impl: { patchPath, docPath, verifyResult: 'exit 0' }, patchPath, docPath,
+      round: 1, userFeedback: '', preflight: 'exit 0', repoRoot: 'C:/w', outDir, taskName: 't'
+    }, { agent: { id: 'a1' } }),
+    /renderReview:true.*subagent/
+  )
+  assert.equal(engine.calls.length, 0)
+})
+
+test('subagent default still permits dryRun because no Workflow Agent starts', async () => {
+  const engine = fakeEngine({ stopReason: 'completed', agentsStarted: 0, value: {} })
+  const { definition } = tool(engine, { getConfig: () => readConfig({}) })
+  const out = await definition.execute({ mode: 'plan-only', requirement: 'r', dryRun: true }, { agent: { id: 'a1' } })
+  assert.equal(out.kind, 'dry-run')
+  assert.equal(out.args.agentDispatchMode, 'subagent')
+  assert.equal(engine.calls.length, 0)
+})
+
 test('render shows the JSON for foreground', () => {
   const { definition } = tool(fakeEngine({ stopReason: 'completed', agentsStarted: 1, value: {} }))
   const blocks = definition.output.render({}, { kind: 'foreground', runId: 'run-1', agentsStarted: 1, result: { ok: true } })
@@ -101,7 +146,7 @@ test('script is re-read on every call (no caching)', async () => {
   const scripts = ['S1', 'S2']
   let i = 0
   const engine = fakeEngine({ stopReason: 'completed', agentsStarted: 0, value: {} })
-  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}),
+  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }),
     readScript: async () => scripts[i++], resolve: async () => states, engine, jobs: undefined })
   await definition.execute({ mode: 'plan-only', requirement: 'r' }, { agent: { id: 'a1' } })
   await definition.execute({ mode: 'plan-only', requirement: 'r' }, { agent: { id: 'a1' } })

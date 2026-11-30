@@ -23,8 +23,9 @@
 ## 4. 默认偏好
 - 默认交付 raw patch 加薄文档，不直接改用户工作区；用户明确要求时才落盘；不覆盖、不丢弃用户已有的改动。
 - 如实报告验证情况：没有编译或运行就写“未验证”，不得声称已通过。
+- 先勘察后讨论：Lead 给方案/计划/工作量前必须引用关键 `file:line`、调用方与验证命令；缺证据只说未勘察，不猜测。可派 research-only 子代理，但 Lead 要抽查关键源码；不重复全面调研也要核验事实。
 - 方案经用户确认后再实施；下一片只由用户触发（planReview/briefReview 已归档，评审按需人工派发）。
 - 闭环时立即同步主计划和索引；compact 之前先把工作状态落盘。
-- 派发子代理（`subagent`）后本轮即收尾，完成通知会开新回合：`wait_agent` 只用于等用户插话，**不要**用它等子代理；补信息或修轮用 `send_message` 发任务书路径与 `sha12`，不复述全文。
+- 派发子代理（`subagent`）后本轮即收尾，完成通知会开新回合：`wait_agent` 只用于等用户插话，**不要**用它等子代理；补信息或修轮用 `send_message` 发任务书路径与 `sha12`，不复述全文。非 External `agentDispatchMode` 默认 `subagent`，禁止批处理/未渲染 direct design/review，缺工具不降级；仅显式 `workflow` 放行。design/review 按 `convergenceReminder` 后台计时，到点由 Lead 检查并注入收敛消息（`convergenceReminderMinutes` 默认 20，0–60 可配，0 关闭），完成取消。
 - 模型：遵循用户点名和插件角色表。Opus（`claude-opus-5-5`，max）只审查、不写代码；GPT 审查用 xhigh；不得静默换模型或降档。
 - 结构图用 Mermaid：围栏首行必须是图类型关键字，不用 `graph`、`%%{init}%%` 或 frontmatter。禁止 ASCII 画框，ASCII 只用于 UI 草图和清单。

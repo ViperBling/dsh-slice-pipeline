@@ -4,7 +4,7 @@ import { readConfig } from '../lib/config.js'
 import { resolveModules } from '../lib/paths.js'
 import { createPipelineTool } from '../lib/pipeline-tool.js'
 
-const states = await resolveModules(readConfig({}), {
+const states = await resolveModules(readConfig({ agentDispatchMode: 'workflow' }), {
   pluginRoot: '/p',
   exists: async () => true
 })
@@ -78,7 +78,7 @@ function controllableEngine() {
 test('background registers a workflow job and returns jobId', async () => {
   const engine = fakeEngine({ stopReason: 'completed', agentsStarted: 1, value: { ok: true } })
   const jobs = fakeJobs()
-  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}), readScript: async () => 'S',
+  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }), readScript: async () => 'S',
     resolve: async () => states, engine, jobs })
   const out = await definition.execute({ mode: 'slice', sliceId: 'S1', plan: { slices: [] }, run_in_background: true }, { agent: { id: 'a1' } })
   assert.equal(out.kind, 'background')
@@ -93,7 +93,7 @@ test('background registers a workflow job and returns jobId', async () => {
 test('job done maps completed and disposes once', async () => {
   const engine = fakeEngine({ stopReason: 'completed', agentsStarted: 2, value: { ok: true } })
   const jobs = fakeJobs()
-  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}), readScript: async () => 'S',
+  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }), readScript: async () => 'S',
     resolve: async () => states, engine, jobs })
   await definition.execute({ mode: 'plan-only', requirement: 'r', run_in_background: true }, { agent: { id: 'a1' } })
   const outcome = await jobs.started[0].run({ id: 'job-1' }).done
@@ -106,14 +106,14 @@ test('job done maps completed and disposes once', async () => {
 test('job done maps killed and failed', async () => {
   const killed = fakeJobs()
   const e1 = fakeEngine({ stopReason: 'cancelled' })
-  await createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}), readScript: async () => 'S',
+  await createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }), readScript: async () => 'S',
     resolve: async () => states, engine: e1, jobs: killed }).definition
     .execute({ mode: 'plan-only', requirement: 'r', run_in_background: true }, { agent: { id: 'a1' } })
   assert.deepEqual(await killed.started[0].run({ id: 'job-1' }).done, { status: 'killed' })
 
   const failed = fakeJobs()
   const e2 = fakeEngine({ stopReason: 'error', error: 'boom' })
-  await createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}), readScript: async () => 'S',
+  await createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }), readScript: async () => 'S',
     resolve: async () => states, engine: e2, jobs: failed }).definition
     .execute({ mode: 'plan-only', requirement: 'r', run_in_background: true }, { agent: { id: 'a1' } })
   const out = await failed.started[0].run({ id: 'job-1' }).done
@@ -125,7 +125,7 @@ test('cancel forwards to run.cancel and clears the running map', async () => {
   let cancelled
   const engine = { calls: [], start() { return { id: 'run-1', result: new Promise(() => {}), cancel: (r) => { cancelled = r }, dispose: async () => {} } } }
   const jobs = fakeJobs()
-  const { definition, running } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}),
+  const { definition, running } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }),
     readScript: async () => 'S', resolve: async () => states, engine, jobs })
   await definition.execute({ mode: 'plan-only', requirement: 'r', run_in_background: true }, { agent: { id: 'a1' } })
   assert.equal(running.size, 1)
@@ -137,7 +137,7 @@ test('cancel forwards to run.cancel and clears the running map', async () => {
 test('double cancel does not double dispose', async () => {
   const engine = fakeEngine({ stopReason: 'cancelled' })
   const jobs = fakeJobs()
-  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}),
+  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }),
     readScript: async () => 'S', resolve: async () => states, engine, jobs })
   await definition.execute({ mode: 'plan-only', requirement: 'r', run_in_background: true }, { agent: { id: 'a1' } })
   const handle = jobs.started[0].run({ id: 'job-1' })
@@ -148,7 +148,7 @@ test('double cancel does not double dispose', async () => {
 
 test('missing jobs rejects only the background path', async () => {
   const engine = fakeEngine({ stopReason: 'completed', agentsStarted: 0, value: {} })
-  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}), readScript: async () => 'S',
+  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }), readScript: async () => 'S',
     resolve: async () => states, engine, jobs: undefined })
   const out = await definition.execute({ mode: 'plan-only', requirement: 'r' }, { agent: { id: 'a1' } })
   assert.equal(out.kind, 'foreground')
@@ -160,7 +160,7 @@ test('missing jobs rejects only the background path', async () => {
 test('a late done from a killed run does not free the newer slot', async () => {
   const engine = controllableEngine()
   const jobs = fakeJobs()
-  const { definition, running } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}),
+  const { definition, running } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }),
     readScript: async () => 'S', resolve: async () => states, engine, jobs })
   await definition.execute({ mode: 'plan-only', requirement: 'r', run_in_background: true }, { agent: { id: 'a1' } })
   const first = jobs.handles[0]
@@ -184,7 +184,7 @@ test('a late done from a killed run does not free the newer slot', async () => {
 test('job done frees the slot for the next call', async () => {
   const engine = fakeEngine({ stopReason: 'completed', agentsStarted: 1, value: {} })
   const jobs = fakeJobs()
-  const { definition, running } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}),
+  const { definition, running } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }),
     readScript: async () => 'S', resolve: async () => states, engine, jobs })
   await definition.execute({ mode: 'plan-only', requirement: 'r', run_in_background: true }, { agent: { id: 'a1' } })
   await jobs.handles[0].done
@@ -198,7 +198,7 @@ test('rejected run.result settles failed and still releases the slot', async () 
   const engine = controllableEngine()
   const jobs = fakeJobs()
   const warns = []
-  const { definition, running } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}),
+  const { definition, running } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }),
     readScript: async () => 'S', resolve: async () => states, engine, jobs,
     logger: { warn: (...args) => warns.push(args) } })
   await definition.execute({ mode: 'plan-only', requirement: 'r', run_in_background: true }, { agent: { id: 'a1' } })
@@ -213,7 +213,7 @@ test('rejected run.result settles failed and still releases the slot', async () 
 test('background render hint names job_output and job_kill', async () => {
   const engine = fakeEngine({ stopReason: 'completed', agentsStarted: 0, value: {} })
   const jobs = fakeJobs()
-  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({}),
+  const { definition } = createPipelineTool({ pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }),
     readScript: async () => 'S', resolve: async () => states, engine, jobs })
   const out = await definition.execute({ mode: 'plan-only', requirement: 'r', run_in_background: true }, { agent: { id: 'a1' } })
   const [block] = definition.output.render({}, out)
@@ -227,7 +227,7 @@ test('jobs may be a late-bound getter resolved on every call', async () => {
   const engine = fakeEngine({ stopReason: 'completed', agentsStarted: 0, value: {} })
   let available = fakeJobs()
   const { definition } = createPipelineTool({
-    pluginRoot: '/p', getConfig: () => readConfig({}), readScript: async () => 'S',
+    pluginRoot: '/p', getConfig: () => readConfig({ agentDispatchMode: 'workflow' }), readScript: async () => 'S',
     resolve: async () => states, engine, jobs: () => available
   })
 

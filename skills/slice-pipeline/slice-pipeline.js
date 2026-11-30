@@ -817,13 +817,16 @@ const IMPL_SCHEMA = {
     patchPath: { type: 'string' },
     patchLineCount: { type: 'integer' },
     docPath: { type: 'string' },
-    filesChanged: { type: 'string' },
+    filesChanged: {
+      type: 'string',
+      description: '实现轮列完整 patch 文件；修复轮只列本轮 delta 文件（逗号/换行分隔）'
+    },
     verifyCommand: { type: 'string' },
     verifyResult: { type: 'string', description: '命令 + exit code + 关键输出；未验证项如实标注' },
     reverted: { type: 'string', description: '回退方式与结果；副本模式写 not-needed' },
     changedSymbols: {
       type: 'array',
-      description: '本轮改动或新增的符号名（修复轮必须给，供复审界定调用链影响面）',
+      description: '本轮 delta 实际触及的符号（修复轮必须给，供复审界定调用链影响面）；用 Type.member / Type::member 标明所属类型，不复制整片符号清单',
       items: { type: 'string' }
     },
     contractChanged: {
@@ -1236,7 +1239,7 @@ const fixPrompt = (slice, brief, impl, codeReview, round, userFeedback, findings
   '   **最小防御**：热路径上不得为不可达路径加防御、不得引入防御性拷贝/锁/额外提交；',
   '   修复引入新行为时必须补最小回归测试；确需扩大改动范围先停下并在 scopeNote 说明，交回 Lead 决定。',
   '   不得为了迎合审查引入无消费者的抽象，也不得越出 brief 范围；确需改到 finding/brief 之外的文件时，',
-  '   在 `scopeNote` 写清为什么必须动，并在 `changedSymbols` 列出改动的符号（改了公共签名/共享布局/默认行为时 `contractChanged: true`）。',
+  '   在 `scopeNote` 写清为什么必须动，并在 `changedSymbols` 列出本轮 delta 实际触及的符号（`Type.member` / `Type::member`，不要复制整片清单；改了公共签名/共享布局/默认行为时 `contractChanged: true`）。',
   '   改动涉及的代码放置与 include 顺序按补丁交付规范「2. 最终 patch 的代码放置与 include 顺序」复核，上一轮的违规一并改正。',
   '4. 修完**必须重新编译验证**（同实现阶段的命令），记录 exit code。',
   '5. **生成本轮增量 patch**：`git diff $SNAP -- . "' + diffExclude + '"` 写入 `'
@@ -1250,8 +1253,8 @@ const fixPrompt = (slice, brief, impl, codeReview, round, userFeedback, findings
     : '按与实现阶段相同的方式把工作区回退到基线（`git add -N` 的索引状态一并恢复）。'),
   '',
   '## 返回（同实现阶段的字段，另加本轮增量信息）',
-  '- sliceId / patchPath / patchLineCount / docPath / filesChanged / verifyCommand / verifyResult / reverted',
-  '- changedSymbols / contractChanged / scopeNote / fixDeltaPath（增量 patch 路径，未产出留空）'
+  '- sliceId / patchPath / patchLineCount / docPath / filesChanged（修复轮只列本轮 delta 文件）/ verifyCommand / verifyResult / reverted',
+  '- changedSymbols（本轮 delta 符号）/ contractChanged / scopeNote / fixDeltaPath（增量 patch 路径，未产出留空）'
 ]).join('\n');
 
 // 两段式审查的 prompt 片段：只有逐阶段 review（带 briefPath）才出现；
@@ -1417,6 +1420,14 @@ const codeReviewPrompt = (slice, impl, stage, renderOnly = false, external = fal
       '## 机械预检结果（Lead 提供，仅作线索，不替代实际 read patch）',
       (typeof stage.preflight === 'string') ? stage.preflight : JSON.stringify(stage.preflight, null, 2)
     );
+    if (stage.round > 1) {
+      lines.push(
+        '',
+        '## 全量复审范围（硬约束）',
+        '本轮必须重新执行完整十维审查。上一轮 findings 与用户意见只能作为附加对账清单，',
+        '不得把本轮缩成“只审这些条目”，也不得以对账替代全量盲审。'
+      );
+    }
   }
   lines.push(...findingsPersistSection(slice, stage, renderOnly, external));
   return lines.join('\n');
@@ -1960,6 +1971,8 @@ if (isStageMode) {
         renderSchemaName = 'FOCUSED_REVIEW_SCHEMA';
       } else if (ingestReview !== null) {
         reviewed = ingestReview;
+        // 回收路径同样要留痕：不然 reviewReports 为空，reviewStandardConfirmed 恒为 null。
+        recordReview('code-review:' + stageSliceId, reviewed);
       } else {
         reviewed = await runPhase(STAGE_DEFS.codeReview, ' r' + round, () => agent(
           focusedReviewPrompt(stageSlice, reviewImpl, focusedStage),
@@ -2003,6 +2016,8 @@ if (isStageMode) {
         renderSchemaName = 'ALIGNED_REVIEW_SCHEMA';
       } else if (ingestReview !== null) {
         reviewed = ingestReview;
+        // 同上：回收路径也要记录 standardPath 回显。
+        recordReview('code-review:' + stageSliceId, reviewed);
       } else {
         reviewed = await runPhase(STAGE_DEFS.codeReview, ' r' + round, () => agent(
           codeReviewPrompt(stageSlice, reviewImpl, fullStage),

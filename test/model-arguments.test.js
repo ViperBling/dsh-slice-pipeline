@@ -74,7 +74,7 @@ const passingAgent = (prompt, opts) => {
 /** The definition exactly as the host registry receives it. */
 function registeredPipelineTool(engine) {
   const { definition } = createPipelineTool({
-    pluginRoot: ROOT, getConfig: () => readConfig({}), engine, jobs: undefined
+    pluginRoot: ROOT, getConfig: () => readConfig({ agentDispatchMode: 'workflow' }), engine, jobs: undefined
   })
   return toCanonicalDefinition(definition)
 }

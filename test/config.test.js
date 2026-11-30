@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   Config, ROLE_KEYS, DEFAULT_ROUTE, DEFAULT_REVIEW_STANDARD_PATH, DEFAULT_REVIEW_DISPATCH_PATH,
+  DEFAULT_CONVERGENCE_REMINDER_MINUTES, AGENT_DISPATCH_MODES, DEFAULT_AGENT_DISPATCH_MODE,
   LEGACY_REVIEW_STANDARD_ALIASES, INDEX_PATH, DISPATCH_GUIDE_PATH,
   MODULE_KEYS, MODULE_DEFS, SKILL_MODULES, readValue, readConfig, splitRoute, getConfigPath
 } from '../lib/config.js'
@@ -13,6 +14,8 @@ test('defaults: every module enabled with its default role and path', () => {
   assert.deepEqual(Object.keys(c.modules), MODULE_KEYS)
   assert.equal(c.reviewStandard, 'docs/review/review-standard.md')
   assert.equal(c.reviewDispatch, 'docs/review/review-dispatch.md')
+  assert.equal(c.convergenceReminderMinutes, DEFAULT_CONVERGENCE_REMINDER_MINUTES)
+  assert.equal(c.agentDispatchMode, DEFAULT_AGENT_DISPATCH_MODE)
   assert.deepEqual(c.modules.pipeline, { enabled: true })
   assert.deepEqual(c.modules.planning, { enabled: true, role: 'designer', standardPath: 'docs/planning/standard.md' })
   assert.deepEqual(c.modules.patchDelivery, { enabled: true, role: 'task', standardPath: 'docs/patch-delivery/standard.md', templatePath: 'docs/patch-delivery/thin-document-template.md' })
@@ -54,6 +57,22 @@ test('rejects unknown role names', () => {
   assert.throws(() => Config({ modules: { planning: { role: 'bogus' } } }))
 })
 
+test('agent dispatch mode defaults to subagent and accepts only explicit workflow fallback', () => {
+  assert.deepEqual(AGENT_DISPATCH_MODES, ['subagent', 'workflow'])
+  assert.equal(readValue(Config({}).agentDispatchMode), 'subagent')
+  assert.equal(readValue(Config({ agentDispatchMode: 'workflow' }).agentDispatchMode), 'workflow')
+  assert.throws(() => Config({ agentDispatchMode: 'auto' }), /agentDispatchMode/)
+})
+
+test('convergence reminder accepts 0-60 minutes and defaults to 20', () => {
+  assert.equal(readValue(Config({}).convergenceReminderMinutes), 20)
+  assert.equal(readValue(Config({ convergenceReminderMinutes: 0 }).convergenceReminderMinutes), 0)
+  assert.equal(readValue(Config({ convergenceReminderMinutes: 60 }).convergenceReminderMinutes), 60)
+  for (const value of [-1, 61, 1.5]) {
+    assert.throws(() => Config({ convergenceReminderMinutes: value }), /convergenceReminderMinutes/)
+  }
+})
+
 test('readConfig accepts plain values', () => {
   assert.equal(readConfig({ modules: { planning: { enabled: false } } }).modules.planning.enabled, false)
 })
@@ -93,6 +112,8 @@ test('exported role, route and document constants match the contract', () => {
 test('plain and volatile fields preserve overrides and fall back only when nullish', () => {
   const raw = structuredClone(DESKTOP_CONFIG)
   raw.maxFixRounds = 0
+  raw.agentDispatchMode = 'workflow'
+  raw.convergenceReminderMinutes = 0
   raw.reviewStandard = ''
   raw.reviewDispatch = ''
   raw.stages.slice = []

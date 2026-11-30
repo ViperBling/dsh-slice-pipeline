@@ -2,13 +2,29 @@
 
 > 适用范围：方案制定或代码设计、长线或多 Slice 规划、写 Slice brief；由 `slice-planning` Skill 加载。
 > 规范内容直接在本文件中维护；本规范不替代 brainstorming，只负责衔接。
-> 2026-11-03：`planReview` / `briefReview` 归档不启用；`design` 直接交用户确认，brief 改由主会话产出（见本文「4. Slice brief」）。
+> 2026-11-03：`planReview` / `briefReview` 归档不启用；`design` 直接交用户确认，brief 由 designer 在 design 同轮产出（见本文「4. Slice brief」）。
 
 ## 1. 方案先行（brainstorming 优先）
 
 **方案制定类任务**（技术选型、架构/API/数据库设计、给出实现方案/多种做法对比、重构方案等，即"需求已明确、但方案由 AI 决定"的场景）以及任何代码设计，**默认必须先调用 skill：`/brainstorming`**，通过苏格拉底式反问把目标、约束、成功标准、候选方案及其取舍理清，并让用户确认后再给出/实施方案。
 
 **禁止跳过反问直接自行拍板方案或直接写代码**；brainstorming 完成后才进入评审、实现或 Diff 产出。设计评审标准仍按[审查运行时规范「十维审查清单」](../review/review-standard.md)与[审查派发规范「设计原则清单」](../review/review-dispatch.md)执行，代码交付流程仍按[补丁交付规范「3. 交付流程」](../patch-delivery/standard.md)执行。
+
+## 1.1 Lead 方案前的代码勘察门禁
+
+**先勘察后讨论**：Lead 给出架构、实现路径、工作量估计、多方案对比或切片计划前，必须先完成与决策相关的最小代码勘察。没有勘察结论时，只能继续查证或询问未知事实，不得凭经验编造现状并给出确定方案。
+
+方案讨论前先写一张证据卡，缺任何一项都要标明「未核实」而不是补一句猜测：
+
+1. **代码事实**：相关 `file:line` 及该处实际行为；
+2. **现有接口**：真实签名、数据流、状态归属或配置来源；
+3. **调用方与影响面**：`codegraph callers` / `impact` 的实际结果；
+4. **已有能力与约束**：可复用实现、禁改区、现有测试及验证命令；
+5. **未证实假设**：还要查代码或请用户拍板的事项。
+
+勘察可由 Lead 用 `codegraph query/explore/node/callers/impact` + `read` 完成，也可派 **research-only** 子代理完成；子代理必须交回上述 `file:line` 证据，Lead 至少抽查一处关键结论的源码，不得把无证据摘要当事实。**不重复全面调研不等于不核验关键事实**：Designer 仍负责完整 research，Lead 只查方案决策必需的最小集合，不全库扫描。
+
+方案正文分三层写：**事实**（有 `file:line` 或命令输出）、**推断**（写明从事实到结论的推理）、**待决策**（需要用户选择或继续查证的未知项）。禁止把「可能是 / 应该是 / 一般来说」写成既定事实。全新项目或检索不到实现时，写明检索范围与「未发现既有实现」，再按新设计讨论，不得虚构代码。
 
 ## 2. 长线开发的分段策略
 
@@ -25,7 +41,7 @@
 
 ## 3. 计划与切片边界评审（已归档，不启用）
 
-> 2026-11-03 起 `planReview` 与 `briefReview` 归档：`design` 输出直接交用户确认，不再强制计划评审；brief 由主会话产出，不送审。代码与 prompt 保留在 workflow 脚本里（`ARCHIVED_STAGES`），配置或 `stages` 覆盖里出现会被剔除并告警。**重新启用**：从 `ARCHIVED_STAGES` 移除、恢复默认阶段表与本文原评审流程。
+> 2026-11-03 起 `planReview` 与 `briefReview` 归档：`design` 输出直接交用户确认，不再强制计划评审；brief 由 designer 在 design 同轮产出，不送审。代码与 prompt 保留在 workflow 脚本里（`ARCHIVED_STAGES`），配置或 `stages` 覆盖里出现会被剔除并告警。**重新启用**：从 `ARCHIVED_STAGES` 移除、恢复默认阶段表与本文原评审流程。
 
 用户主动要求时仍可人工派发一次计划评审（报告落盘 `<项目根目录>/AIOut/<任务名>/reviews/plan-review-<YYYYMMDD>.md`），但它是可选项，不再是进入实现的必要条件。
 
@@ -36,7 +52,7 @@
 - `architecture`（≤1 页）：本片改动落在哪些模块、依赖方向、接口/契约增量、被拒绝的替代方案；
 - `details`：受影响符号的 `file:line`、禁改区、验证命令、验收标准——**必须含至少一个 `file:line` 与一条验证命令**，`render-implement` 会硬校验；行号只是入口提示，任务书会注明「以实际代码为准」，所以 `architecture` 必须写成能长期有效的契约与行为描述；
 - `outOfScope`：本片**明确不该动**的东西（相邻功能、顺手重构、相邻接口），数组可为空但必须显式声明——缺这个字段 `render-implement` 直接拒绝，避免实现者自己扩大范围；
-- brief 不单独起调研、也不改由主会话代写：设计阶段的 `research` 是唯一代码调研来源，designer 输出里缺 brief 或叙述与 research 对不上，视为设计未完成，重派 designer 补齐。
+- brief 不单独起全面调研、也不改由主会话代写：设计阶段的 `research` 是完整代码调研来源，designer 输出里缺 brief 或叙述与 research 对不上，视为设计未完成，重派 designer 补齐；Lead 仍按「1.1 Lead 方案前的代码勘察门禁」抽查关键事实，不重复全面调研。
 
 brief 是后续生成与审查模型的上下文入口；`briefReview` 已归档，brief 写完直接进实现。brief 文字按[产出文档语言规范](../shared/plain-language.md)写：先结论后依据、术语首次出现解释、不写流程黑话。
 
@@ -63,7 +79,7 @@ brief 是后续生成与审查模型的上下文入口；`briefReview` 已归档
 **讨论怎么问（轮次法）**：把讨论当成一棵设计树，按轮次推进，别一次性甩一长串问题。
 
 - **一轮只问 frontier**：把「前置已经定下来」的问题挑出来，这一轮能问的一次问完；每题编号并**附推荐答案**，措辞让用户一句「就按你说的」就能过。
-- **事实归子代理，决策归用户**：需要读代码 / 查文档才能回答的前提，派子代理去查（不要反问用户）；只有需要拍板的取舍才问用户，问完等回答。
+- **事实先勘察，决策归用户**：Lead 先按「1.1 Lead 方案前的代码勘察门禁」完成最小核验；需要子代理时只派 research-only，要求它返回 `file:line`、调用方与验证命令，Lead 抽查关键源码。不得拿无证据前提反问用户或直接给方案；只有需要拍板的取舍才问用户，问完等回答。
 - **答完再算下一轮**：已定的把下一层推开，未定的留到下一轮；frontier 空 = 讨论结束。
 - `openQuestions` 就是还没答的 frontier：非空即未讨论完，不得进入实现。
 
@@ -93,6 +109,6 @@ brief 是后续生成与审查模型的上下文入口；`briefReview` 已归档
 
 ## 5. 与 slice-pipeline 的衔接
 
-**执行方式（一次一片，用户触发）**：按 `slice-pipeline` skill 执行。skill 随 `dsh-slice-pipeline` 插件分发；主会话加载 skill 后，调用 `slice_pipeline_run` 工具（只传运行参数：mode、requirement 或 sliceId/plan 等），配置由宿主注入；仅当该工具不可用、或用户明确要求手工内联时，才读取注入的 args JSON 并调用 `workflow` 工具。默认：`mode='plan-only'` 只跑 `design`（计划评审已归档）；`mode='slice'` 跑 `brief（投影）` → `implement` → `codeReview` → `fix`。**是否开启下一个 Slice 严格由用户触发**——一次运行只处理一片。交互式方案讨论仍在主会话完成、不进 workflow；**每个 Slice 开工前先在主会话完成本片讨论（见「4.1 每片开头的讨论」）**；文档/主计划同步在主会话闭环时完成。写入与交付约束按[补丁交付规范「3. 交付流程」](../patch-delivery/standard.md)；单 Slice 内部严格串行。
+**执行方式（一次一片，用户触发）**：按 `slice-pipeline` skill 执行。skill 随 `dsh-slice-pipeline` 插件分发；主会话加载 skill 后，调用 `slice_pipeline_run` 工具（只传运行参数：mode、requirement 或 sliceId/plan 等），配置由宿主注入；仅当该工具不可用、或用户明确要求手工内联时，才读取注入的 args JSON 并调用 `workflow` 工具。默认 `agentDispatchMode='subagent'`：Lead 按逐阶段协议派发，禁止用批处理或未渲染 direct design/review 代替 Subagent；仅显式 `agentDispatchMode='workflow'` 时才允许 `mode='plan-only'` / `mode='slice'` 的旧批处理路径。**是否开启下一个 Slice 严格由用户触发**——一次运行只处理一片。交互式方案讨论仍在主会话完成、不进 workflow；**每个 Slice 开工前先在主会话完成本片讨论（见「4.1 每片开头的讨论」）**；文档/主计划同步在主会话闭环时完成。写入与交付约束按[补丁交付规范「3. 交付流程」](../patch-delivery/standard.md)；单 Slice 内部严格串行。
 
 加载规范不等于启动完整 workflow；单次小改动、独立审查不强制运行多 Slice 流水线。

@@ -39,6 +39,29 @@
    再用 `send_message` 把新的 `dispatchMessage` 发给**同一个** tasker；不要重新 `subagent` 同名。
 6. **要打断**：`interrupt_agent`；打断后要它继续做，仍用 `send_message`。
 
+## 执行通道：默认 Subagent，Workflow 仅显式选择
+
+非 External 配置 `agentDispatchMode` 默认 `subagent`。此模式下，`plan-only` / `slice` 以及未带 `renderDesign` / `renderReview` 或对应回收参数的 direct design/review 会在启动 engine 前报错；不要用它们绕过 Lead 派发。缺少 `subagent` / `send_message` / `list_agents` 时停下报告，不静默降级。
+
+只有用户明确选择 `agentDispatchMode='workflow'` 才允许上述 Workflow Agent 路径。`render-implement` / `render-fix` 与 render-only design/review 虽然也由 workflowEngine 执行脚本，但 `agentsStarted=0`，实际 Agent 仍由 Lead 用 `subagent` 派发，不属于 Workflow Agent。`dryRun` 与 `codeDesign` / `codeReview` 回收同样不启动 Agent，不受默认门禁影响。External 角色仍走自己的 SDK 通道。
+
+## 方案前的 research-only 子代理
+
+讨论与规划阶段允许派 research-only 子代理查事实，它不是 Designer / Tasker，不给方案、不写代码。任务书必须要求它返回：相关 `file:line`、真实接口、调用方 / 影响面、已有测试与验证命令、未证实假设；缺项标「未核实」，不得用经验补齐。
+
+Lead 回收后至少抽查一处关键结论的源码，再把证据分成「事实 / 推断 / 待决策」与用户讨论。没有证据卡时不给确定方案；不重复全面调研不等于不核验关键事实。
+
+## 非 External Designer / Reviewer：定时收敛提醒
+
+非 External 的 `design-render` / `review-render` 回包带 `convergenceReminder`；External 与 tasker 不带。间隔由插件配置 `convergenceReminderMinutes` 决定：**默认 20，允许 0–60 分钟，0 = 关闭**。配置影响之后渲染的回包，不改已经启动的计时。
+
+1. `subagent` 返回名字后，立即按 `convergenceReminder.timer.args` 调 `pwsh` 启动后台计时，记录 `agent ↔ jobId`，然后结束本轮。不要用 `wait_agent` 或前台 sleep 等计时。
+2. 计时完成通知到达后，先用 `list_agents` 核对目标：`inactive` 不等于完成，必须结合完成通知或结果产物判断；不要因状态不明重复催促。
+3. 目标仍 `running` 时，Lead 必须按当前进展补一条最重要的收尾要求，用 `send_message` 注入。以回包的 `messageTemplate` 为底即可，不复述任务书、不扩大范围；若已有结论就要求立即按原 schema / 路径交付。
+4. 未完成则按同一间隔再启动一个后台计时；收到子代理完成通知时，用 `job_kill` 取消未触发的计时。一个子代理同时最多一个计时 job。
+
+计时提醒只负责唤醒 Lead，**不会自动给子代理发固定文案**；是否继续、优先收哪一项由 Lead 根据实际进展决定。External one-shot 不走这套协议。
+
 ## 回收也走路径，不搬正文
 
 | 子代理产出 | 落盘位置 | Lead 传给 `slice_pipeline_run` 的字段 |
