@@ -1,4 +1,4 @@
-# Slice Pipeline 文档制图规范
+# 文档制图规范
 
 > 适用范围：设计、计划或分析文档配图；由 `slice-diagrams` Skill 加载。
 > 规范内容直接在本文件中维护；普通问答、目录清单、无配图任务不加载。
@@ -23,7 +23,7 @@
 3. **围栏首行必须是图类型关键字**——DSH 渲染硬约束，违反则整块**退回源码显示、不出图**：
    - 合法首词：`flowchart` `sequenceDiagram` `classDiagram` `stateDiagram` / `stateDiagram-v2` `erDiagram` `gantt` `pie` `journey` `timeline` `mindmap` `gitGraph` `quadrantChart` `requirementDiagram` `c4Context`/`c4Container`/`c4Component`/`c4Dynamic`/`c4Deployment` `block` `packet` `architecture-beta` `sankey-beta` `xychart-beta` `zenuml`。
    - **禁止作为首行**：`graph`（旧式关键字，一律改写为 `flowchart`）、`%%{init: ...}%%` 或 `%%` 注释、YAML frontmatter（`---`）、`block-beta`。
-   - 原因：DSH 的 Shiki 没有 mermaid 语法，围栏走 plain 兜底，`<code>` 上**不带 `language-mermaid` 类**，渲染插件只能靠首词嗅探——首词不在白名单就识别不到。
+   - 原因：DSH 的 Shiki 没有 mermaid 语法，围栏退回到纯文本显示，`<code>` 上**不带 `language-mermaid` 类**，渲染插件只能靠首词嗅探——首词不在白名单就识别不到。
    - 需要初始化指令或注释时，写在图类型关键字**之后**的行；主题跟随 DSH 明暗模式，不要用 `%%{init}%%` 强行指定。
 4. **节点文字一律加双引号**：`A["文本"]`。不加引号时 `(` `)` `,` `<` `>` 会破坏解析。
 5. **换行用 `<br/>`**（Mermaid 默认 `htmlLabels` 支持）。
@@ -42,7 +42,7 @@
 └────────────────────────────────────────────────────────────────┘
 ```
 
-同一份文档里几张这样的图，**没有一张的边框是对齐的**；改一次内容就要重新数一遍空格。
+同一份文档里几张这样的图，**没有一张的边框是齐的**；改一次内容就要重新数一遍空格。
 
 **正例（拆成两张，各表一件事）：**
 

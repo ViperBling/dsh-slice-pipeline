@@ -22,15 +22,55 @@ test('one page group per module in order', () => {
   assert.equal(section.title, 'Slice Pipeline')
 })
 
-test('root keeps roles, stages, maxFixRounds and convergence reminder; reviewStandard lives in review', () => {
+test('root keeps roles, the module-flow settings and the convergence reminder; reviewStandard lives in review', () => {
   const section = buildTuiSection([], readConfig({}))
   const root = section.fields.filter((field) => !field.group).map((field) => field.path.join('.'))
   assert.deepEqual(root, [
-    'roles.default', 'roles.designer', 'roles.task', 'roles.reviewer', 'agentDispatchMode',
-    'stages.plan', 'stages.slice', 'maxFixRounds', 'convergenceReminderMinutes',
+    'roles.default', 'roles.designer', 'roles.task', 'roles.reviewer',
+    'convergenceReminderMinutes', 'aiOutRoot',
+    'budget.fixRounds', 'budget.dispatches', 'snapshotWarnMB',
+    'reviewTiers.high.route', 'reviewTiers.high.effort',
+    'reviewTiers.standard.route', 'reviewTiers.standard.effort',
+    'reviewTiers.light.route', 'reviewTiers.light.effort',
+    'focusDir', 'focusRules', 'p4CodeExtensions', 'plainWords',
     'externalAgents.timeoutMinutes', 'externalAgents.firstResponseTimeoutMinutes'
   ])
   assert.equal(section.fields.find((field) => field.path.join('.') === 'reviewStandard').group, 'review')
+})
+
+test('module-flow number fields are numbers', () => {
+  const section = buildTuiSection([], readConfig({}))
+  for (const path of ['convergenceReminderMinutes', 'budget.fixRounds', 'budget.dispatches', 'snapshotWarnMB']) {
+    assert.equal(section.fields.find((item) => item.path.join('.') === path).kind, 'number', path)
+  }
+})
+
+test('module-flow text fields format and parse list values', () => {
+  const section = buildTuiSection([], readConfig({}))
+  const field = (path) => section.fields.find((item) => item.path.join('.') === path)
+  const focusRules = field('focusRules')
+  assert.equal(
+    focusRules.format(['**/*.shader => shader', 'Editor/** => editor-tool']),
+    '**/*.shader => shader; Editor/** => editor-tool'
+  )
+  assert.deepEqual(
+    focusRules.parse('**/*.shader => shader; Editor/** => editor-tool'),
+    { kind: 'set', value: ['**/*.shader => shader', 'Editor/** => editor-tool'] }
+  )
+  assert.equal(focusRules.parse('not a rule'), undefined)
+  assert.deepEqual(focusRules.parse('   '), { kind: 'clear' })
+  const extensions = field('p4CodeExtensions')
+  assert.equal(extensions.format(['.cs', '.shader']), '.cs .shader')
+  assert.deepEqual(extensions.parse('cs shader'), { kind: 'set', value: ['.cs', '.shader'] })
+  assert.equal(extensions.parse('cs bad/name'), undefined)
+  const words = field('plainWords')
+  assert.equal(words.format(['落盘', '兜底']), '落盘、兜底')
+  assert.deepEqual(words.parse('落盘, 兜底'), { kind: 'set', value: ['落盘', '兜底'] })
+  const tier = field('reviewTiers.high.route')
+  assert.deepEqual(tier.options[0], { value: '', label: '跟 reviewer 角色' })
+  const aiOutRoot = field('aiOutRoot')
+  assert.deepEqual(aiOutRoot.parse(' "C:\\x" '), { kind: 'set', value: 'C:\\x' })
+  assert.deepEqual(aiOutRoot.parse(''), { kind: 'clear' })
 })
 
 test('external agent timeouts are editable numbers', () => {
@@ -41,13 +81,13 @@ test('external agent timeouts are editable numbers', () => {
   }
 })
 
-test('pipeline has only enabled; patchDelivery has two path fields', () => {
+test('module groups hold enabled, role and configurable doc paths', () => {
   const section = buildTuiSection([], readConfig({}))
   const of = (group) => section.fields.filter((field) => field.group === group).map((field) => field.path.join('.'))
-  assert.deepEqual(of('pipeline'), ['modules.pipeline.enabled'])
-  assert.deepEqual(of('patchDelivery'), [
-    'modules.patchDelivery.enabled', 'modules.patchDelivery.role',
-    'modules.patchDelivery.standardPath', 'modules.patchDelivery.templatePath'
+  assert.deepEqual(of('sliceModule'), ['modules.sliceModule.enabled'])
+  assert.deepEqual(of('review'), ['modules.review.enabled', 'modules.review.role', 'reviewStandard'])
+  assert.deepEqual(of('diagrams'), [
+    'modules.diagrams.enabled', 'modules.diagrams.role', 'modules.diagrams.standardPath'
   ])
 })
 
@@ -62,7 +102,7 @@ test('role options show current routes', () => {
 })
 
 test('path parse: newline blocks, blank clears, quotes stripped', () => {
-  const field = buildTuiSection([], readConfig({})).fields.find((item) => item.path.join('.') === 'modules.planning.standardPath')
+  const field = buildTuiSection([], readConfig({})).fields.find((item) => item.path.join('.') === 'modules.diagrams.standardPath')
   assert.equal(field.parse('a\nb'), undefined)
   assert.deepEqual(field.parse('   '), { kind: 'clear' })
   assert.deepEqual(field.parse('"C:\\r.md"'), { kind: 'set', value: 'C:\\r.md' })
@@ -79,9 +119,9 @@ test('legacy content is never shown as draft text', () => {
 })
 
 test('path fields use the path hint for ordinary paths', () => {
-  const field = buildTuiSection([], readConfig({})).fields.find((item) => item.path.join('.') === 'modules.planning.standardPath')
+  const field = buildTuiSection([], readConfig({})).fields.find((item) => item.path.join('.') === 'modules.diagrams.standardPath')
   assert.equal(field.hint, PATH_HINT)
-  assert.equal(field.format('docs/planning/standard.md'), 'docs/planning/standard.md')
+  assert.equal(field.format('docs/diagrams/standard.md'), 'docs/diagrams/standard.md')
 })
 
 test('root role select keeps an unknown current route visible and handles no options', () => {
@@ -183,12 +223,11 @@ test('apply wires the native TUI settings seam with plain config', async () => {
   await settle()
   assert.equal(section.ns, 'dsh-slice-pipeline')
   assert.equal(section.title, 'Slice Pipeline')
-  assert.equal(section.fields.length, 29)
+  assert.equal(section.fields.length, 28)
   const designer = section.fields.find((field) => field.path.join('.') === 'roles.designer')
   assert.deepEqual(designer.options, [{ value: 'provider/model', label: 'Provider / Model · max' }])
-  const plan = section.fields.find((field) => field.path.join('.') === 'stages.plan')
-  assert.equal(plan.format(['design', 'planReview']), 'design, planReview')
-  assert.deepEqual(plan.parse('design, , planReview'), { kind: 'set', value: ['design', 'planReview'] })
+  const focusRules = section.fields.find((field) => field.path.join('.') === 'focusRules')
+  assert.equal(focusRules.format(['**/*.shader => shader']), '**/*.shader => shader')
   handlers['llm/adapters-updated'].forEach((fn) => fn())
   await settle()
   assert.equal(disposed, 1)

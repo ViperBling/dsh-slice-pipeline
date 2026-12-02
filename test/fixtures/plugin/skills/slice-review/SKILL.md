@@ -1,6 +1,6 @@
 ---
 name: slice-review
 description: Review fixture skill
-whenToUse: When reviewing a slice
+whenToUse: When reviewing code
 ---
 review body

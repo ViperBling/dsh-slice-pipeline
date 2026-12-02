@@ -179,44 +179,32 @@ test('roots with spaces and non-ASCII are kept verbatim', async () => {
   assert.equal(result.path, defaultDoc)
 })
 
-test('resolveModules: defaults all ok, disabled wins, missing template reported', async () => {
+test('resolveModules: defaults all ok, disabled wins, missing module doc reported', async () => {
   const ok = await resolveModules(readConfig({}), { pluginRoot: root, exists: existsFrom(allDocs) })
   assert.deepEqual(ok, expectedDefaults())
   assert.equal(ok.review.docs.standard, at('docs/review/review-standard.md'))
-  const config = readConfig({ modules: { planning: { enabled: false } } })
-  const partial = allDocs.filter((file) => !file.endsWith('thin-document-template.md') && !file.endsWith('docs/planning/standard.md'))
+  const config = readConfig({ modules: { diagrams: { enabled: false } } })
+  const partial = allDocs.filter((file) => !file.endsWith('docs/module/lead-guide.md') && !file.endsWith('docs/diagrams/standard.md'))
   const states = await resolveModules(config, { pluginRoot: root, exists: existsFrom(partial) })
-  assert.equal(states.planning.status, 'disabled')
-  assert.equal(states.planning.enabled, false)
-  assert.deepEqual(states.planning.missing, [at('docs/planning/standard.md')])
-  assert.equal(states.patchDelivery.status, 'missingDoc')
-  assert.deepEqual(states.patchDelivery.missing, [at('docs/patch-delivery/thin-document-template.md')])
-  assert.deepEqual(states.patchDelivery.warnings, [])
+  assert.equal(states.diagrams.status, 'disabled')
+  assert.equal(states.diagrams.enabled, false)
+  assert.deepEqual(states.diagrams.missing, [at('docs/diagrams/standard.md')])
+  assert.equal(states.sliceModule.status, 'missingDoc')
+  assert.deepEqual(states.sliceModule.missing, [at('docs/module/lead-guide.md')])
 })
 
-test('resolveModules uses configured roles and document paths but keeps pipeline.script fixed', async () => {
-  const recovery = path.join(os.tmpdir(), 'custom recovery', 'standard.md')
+test('resolveModules uses configured roles and document paths but keeps sliceModule docs fixed', async () => {
   const diagrams = toSlash(path.join(os.homedir(), 'custom/diagrams.md'))
   const config = readConfig({
     reviewStandard: 'custom/review.md',
     modules: {
-      planning: { role: 'reviewer', standardPath: 'custom\\planning.md' },
-      patchDelivery: { role: 'designer', standardPath: 'custom/delivery.md', templatePath: 'custom-template.md' },
-      workspaceRecovery: { role: 'task', standardPath: '"' + recovery + '"' },
       review: { role: 'default' },
       diagrams: { role: 'task', standardPath: '~\\custom\\diagrams.md' }
     }
   })
-  config.modules.pipeline.script = 'untrusted.js'
-  config.modules.pipeline.scriptPath = 'untrusted.js'
+  config.modules.sliceModule.guide = 'untrusted.md'
+  config.modules.sliceModule.actionsPath = 'untrusted.md'
   const expected = expectedDefaults()
-  expected.planning.role = 'reviewer'
-  expected.planning.docs.standard = at('custom/planning.md')
-  expected.patchDelivery.role = 'designer'
-  expected.patchDelivery.docs = { standard: at('custom/delivery.md'), template: at('skills/slice-pipeline/custom-template.md') }
-  expected.patchDelivery.warnings = ['相对路径 custom-template.md 在插件根目录不存在，已改用旧位置 skills/slice-pipeline/custom-template.md。']
-  expected.workspaceRecovery.role = 'task'
-  expected.workspaceRecovery.docs.standard = toSlash(recovery)
   expected.review.role = 'default'
   expected.review.docs.standard = at('custom/review.md')
   expected.diagrams.role = 'task'
@@ -251,50 +239,46 @@ test('resolveModules never throws when exists() throws', async () => {
 })
 
 test('resolveModules isolates resolution errors and disabled still wins', async () => {
-  const config = readConfig({ modules: { planning: { enabled: false, role: 'reviewer' } } })
+  const config = readConfig({ modules: { diagrams: { enabled: false, role: 'reviewer' } } })
   const existing = existsFrom(allDocs)
   const states = await resolveModules(config, {
     pluginRoot: root,
     exists: async (file) => {
-      if (toSlash(file) === at('docs/planning/standard.md')) throw new Error('planning failed')
+      if (toSlash(file) === at('docs/diagrams/standard.md')) throw new Error('diagrams failed')
       return existing(file)
     }
   })
-  assert.deepEqual(states.planning, {
+  assert.deepEqual(states.diagrams, {
     enabled: false, role: 'reviewer', status: 'disabled', docs: {}, missing: [],
-    warnings: ['路径解析失败：planning failed']
+    warnings: ['路径解析失败：diagrams failed']
   })
-  for (const key of MODULE_KEYS.filter((key) => key !== 'planning')) {
+  for (const key of MODULE_KEYS.filter((key) => key !== 'diagrams')) {
     assert.deepEqual(states[key], expectedDefaults()[key])
   }
 })
 
 test('resolveModules retains already resolved docs and warnings when a later doc throws', async () => {
-  const config = readConfig({ modules: { patchDelivery: { standardPath: 'old.md' } } })
-  const existing = existsFrom([...allDocs, at('skills/slice-pipeline/old.md')])
-  const states = await resolveModules(config, {
+  const existing = existsFrom(allDocs)
+  const states = await resolveModules(readConfig({}), {
     pluginRoot: root,
     exists: async (file) => {
-      if (toSlash(file).endsWith('thin-document-template.md')) throw 'template failed'
+      if (toSlash(file).endsWith('docs/module/actions.md')) throw 'actions failed'
       return existing(file)
     }
   })
-  assert.deepEqual(states.patchDelivery, {
-    enabled: true, role: 'task', status: 'missingDoc',
-    docs: { standard: at('skills/slice-pipeline/old.md') }, missing: [],
-    warnings: [
-      '相对路径 old.md 在插件根目录不存在，已改用旧位置 skills/slice-pipeline/old.md。',
-      '路径解析失败：template failed'
-    ]
+  assert.deepEqual(states.sliceModule, {
+    enabled: true, role: null, status: 'missingDoc',
+    docs: { guide: at('docs/module/lead-guide.md') }, missing: [],
+    warnings: ['路径解析失败：actions failed']
   })
   assert.equal(states.diagrams.status, 'ok')
 })
 
 test('resolveModules catches invalid root resolution within each module', async () => {
-  const config = readConfig({ modules: { pipeline: { enabled: false } } })
+  const config = readConfig({ modules: { sliceModule: { enabled: false } } })
   const states = await resolveModules(config, { pluginRoot: null, exists: existsFrom([]) })
   for (const key of MODULE_KEYS) {
-    assert.equal(states[key].status, key === 'pipeline' ? 'disabled' : 'missingDoc')
+    assert.equal(states[key].status, key === 'sliceModule' ? 'disabled' : 'missingDoc')
     assert.equal(states[key].warnings.length, 1)
     assert.match(states[key].warnings[0], /^路径解析失败：/)
   }
@@ -302,7 +286,7 @@ test('resolveModules catches invalid root resolution within each module', async 
 
 test('desktop alias config resolves review to the new default', async () => {
   const states = await resolveModules(readConfig(DESKTOP_CONFIG), {
-    pluginRoot: root, exists: existsFrom([at('docs/review/review-standard.md'), at('docs/review/review-dispatch.md')])
+    pluginRoot: root, exists: existsFrom([at('docs/review/review-standard.md')])
   })
   assert.deepEqual(states.review, expectedDefaults().review)
 })

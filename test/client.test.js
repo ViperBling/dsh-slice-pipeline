@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { MODULE_DEFS, MODULE_KEYS } from '../lib/config.js'
+import { MODULE_DEFS, MODULE_KEYS, REVIEW_TIER_KEYS, parseFocusRule } from '../lib/config.js'
 import { cleanPathInput, isContentLike } from '../lib/paths.js'
 import { LEGACY_CONTENT_HINT } from '../lib/tui.js'
 import { loadClientHarness } from './helpers/client-harness.js'
@@ -24,18 +24,18 @@ test('registers the Slice Pipeline tab', async () => {
   assert.equal(registration.def.id, 'dsh-slice-pipeline')
 })
 
-test('renders six module cards in order', async () => {
+test('renders one module card per module in order', async () => {
   const { tree } = (await loadClientHarness()).mount({})
   assert.deepEqual(collectByProp(tree, 'data-module'), MODULE_KEYS)
 })
 
 test('toggle and role changes write path-level ops', async () => {
   const m = (await loadClientHarness()).mount({})
-  m.byField('modules.planning.enabled').props.onChange({ target: { checked: false } })
+  m.byField('modules.diagrams.enabled').props.onChange({ target: { checked: false } })
   m.byField('modules.review.role').props.onChange({ target: { value: 'task' } })
   await settle()
   assert.deepEqual(m.mutations, [
-    [{ op: 'set', path: ['modules', 'planning', 'enabled'], value: false }],
+    [{ op: 'set', path: ['modules', 'diagrams', 'enabled'], value: false }],
     [{ op: 'set', path: ['modules', 'review', 'role'], value: 'task' }]
   ])
 })
@@ -84,16 +84,6 @@ test('legacy content is never rendered; alias shows the mapping note', async () 
   assert.ok(h.mount({ reviewStandard: 'review-standard.md' }).text().includes('已自动映射到 docs/review/review-standard.md'))
 })
 
-test('agent dispatch mode defaults to subagent and writes explicit workflow selection', async () => {
-  const m = (await loadClientHarness()).mount({})
-  const field = m.byField('agentDispatchMode')
-  assert.ok(field, 'agent dispatch mode select renders')
-  assert.equal(field.props.value, 'subagent')
-  field.props.onChange({ target: { value: 'workflow' } })
-  await settle()
-  assert.deepEqual(m.mutations, [[{ op: 'set', path: ['agentDispatchMode'], value: 'workflow' }]])
-})
-
 test('convergence reminder input writes 0-60 minutes and rejects larger values', async () => {
   const m = (await loadClientHarness()).mount({})
   const field = m.byField('convergenceReminderMinutes')
@@ -124,8 +114,104 @@ test('external agent timeout inputs write minutes and reject invalid values', as
   assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['externalAgents', 'firstResponseTimeoutMinutes'], value: 15 }])
 })
 
+test('module-flow number inputs validate before writing', async () => {
+  const m = (await loadClientHarness()).mount({ budget: { fixRounds: 2, dispatches: 10 }, snapshotWarnMB: 500 })
+  m.byField('budget.fixRounds').props.onBlur({ target: { value: '4' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['budget', 'fixRounds'], value: 4 }])
+  m.byField('budget.fixRounds').props.onBlur({ target: { value: '11' } })
+  await settle()
+  assert.equal(m.mutations.length, 1, 'out-of-range fix rounds are rejected')
+  assert.ok(m.stateWrites.some((value) => typeof value === 'string' && value.includes('0–10')))
+  m.byField('budget.dispatches').props.onBlur({ target: { value: '0' } })
+  await settle()
+  assert.equal(m.mutations.length, 1, 'dispatches below one are rejected')
+  m.byField('budget.dispatches').props.onBlur({ target: { value: '25' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['budget', 'dispatches'], value: 25 }])
+  m.byField('snapshotWarnMB').props.onBlur({ target: { value: '-1' } })
+  await settle()
+  assert.equal(m.mutations.length, 2, 'negative thresholds are rejected')
+  m.byField('snapshotWarnMB').props.onBlur({ target: { value: '0' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['snapshotWarnMB'], value: 0 }])
+  const beforeBlank = m.mutations.length
+  for (const blank of ['', '   ']) {
+    for (const field of ['budget.fixRounds', 'budget.dispatches', 'snapshotWarnMB']) {
+      m.byField(field).props.onBlur({ target: { value: blank } })
+      await settle()
+    }
+  }
+  assert.equal(m.mutations.length, beforeBlank, 'blank numeric input must not write a value')
+  assert.ok(m.stateWrites.some((value) => typeof value === 'string' && value.includes('不能为空')))
+})
+
+test('module-flow path inputs clean quotes, skip unchanged and unset when blank', async () => {
+  const m = (await loadClientHarness()).mount({ aiOutRoot: '~/AIOut/modules', focusDir: 'D:/focus' })
+  m.byField('aiOutRoot').props.onBlur({ target: { value: '~/AIOut/modules' } })
+  m.byField('aiOutRoot').props.onBlur({ target: { value: ' "D:/AIOut/other" ' } })
+  await settle()
+  assert.deepEqual(m.mutations, [[{ op: 'set', path: ['aiOutRoot'], value: 'D:/AIOut/other' }]])
+  m.byField('aiOutRoot').props.onBlur({ target: { value: '' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'unset', path: ['aiOutRoot'] }])
+  m.byField('focusDir').props.onBlur({ target: { value: '' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'unset', path: ['focusDir'] }])
+})
+
+test('review tier selects write routes and efforts', async () => {
+  const m = (await loadClientHarness()).mount({ reviewTiers: { high: { route: 'p/m', effort: 'max' } } })
+  assert.equal(m.byField('reviewTiers.high.route').props.value, 'p/m')
+  m.byField('reviewTiers.high.route').props.onChange({ target: { value: 'x/y' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['reviewTiers', 'high', 'route'], value: 'x/y' }])
+  m.byField('reviewTiers.high.effort').props.onChange({ target: { value: 'low' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['reviewTiers', 'high', 'effort'], value: 'low' }])
+  for (const key of REVIEW_TIER_KEYS) {
+    assert.ok(m.byField('reviewTiers.' + key + '.route'), key + ' route select renders')
+    assert.ok(m.byField('reviewTiers.' + key + '.effort'), key + ' effort select renders')
+  }
+})
+
+test('focus rules text rejects a malformed line and writes valid lines', async () => {
+  const m = (await loadClientHarness()).mount({ focusRules: ['**/*.shader => shader'] })
+  m.byField('focusRules').props.onBlur({ target: { value: '**/*.shader => shader\nbad line' } })
+  await settle()
+  assert.deepEqual(m.mutations, [])
+  assert.ok(m.stateWrites.some((value) => typeof value === 'string' && value.includes('第 2 行')))
+  m.byField('focusRules').props.onBlur({ target: { value: '**/*.shader => shader\nEditor/** => editor-tool' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [
+    { op: 'set', path: ['focusRules'], value: ['**/*.shader => shader', 'Editor/** => editor-tool'] }
+  ])
+  m.byField('focusRules').props.onBlur({ target: { value: '' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'unset', path: ['focusRules'] }])
+})
+
+test('extensions and plain words inputs write cleaned lists', async () => {
+  const m = (await loadClientHarness()).mount({ p4CodeExtensions: ['.cs'], plainWords: ['落盘'] })
+  m.byField('p4CodeExtensions').props.onBlur({ target: { value: 'cs shader' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['p4CodeExtensions'], value: ['.cs', '.shader'] }])
+  m.byField('p4CodeExtensions').props.onBlur({ target: { value: 'cs bad/x' } })
+  await settle()
+  assert.equal(m.mutations.length, 1, 'invalid extensions are rejected')
+  m.byField('plainWords').props.onBlur({ target: { value: '落盘\n兜底' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['plainWords'], value: ['落盘', '兜底'] }])
+  m.byField('plainWords').props.onBlur({ target: { value: '' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'unset', path: ['plainWords'] }])
+})
+
 test('client definitions match the host', async () => {
-  const { MODULES, cleanPathInput: c, isContentLike: i } = (await loadClientHarness()).exports.helpers
+  const {
+    MODULES, cleanPathInput: c, isContentLike: i,
+    splitLines, parseFocusRulesText, parseExtensionsText, REVIEW_TIER_KEYS: tierKeys
+  } = (await loadClientHarness()).exports.helpers
   assert.deepEqual(MODULES.map((m) => m.key), MODULE_KEYS)
   assert.deepEqual(MODULES.map((m) => m.title), MODULE_KEYS.map((key) => MODULE_DEFS[key].title))
   assert.deepEqual(MODULES.map((m) => m.role), MODULE_KEYS.map((key) => MODULE_DEFS[key].role))
@@ -142,12 +228,19 @@ test('client definitions match the host', async () => {
   }
   for (const s of ['  "a b"  ', "'x'", '', 'docs' + String.fromCharCode(92) + 'y.md']) assert.equal(c(s), cleanPathInput(s))
   for (const s of ['# h', 'a\nb', 'x'.repeat(401), 'ok.md']) assert.equal(i(s), isContentLike(s))
+  assert.deepEqual(tierKeys, REVIEW_TIER_KEYS)
+  assert.deepEqual(splitLines(' a \r\n b \n\n'), ['a', 'b'])
+  for (const sample of ['**/*.shader => shader', 'Editor/** => editor-tool', 'bad', '', 'a => B']) {
+    assert.equal(parseFocusRulesText(sample).ok, splitLines(sample).every((line) => parseFocusRule(line) !== null), sample)
+  }
+  assert.deepEqual(parseExtensionsText('cs, .shader'), { ok: true, value: ['.cs', '.shader'] })
+  assert.equal(parseExtensionsText('cs bad/x').ok, false)
 })
 
 test('alias mapping note is scoped to the review doc', async () => {
   const { MODULES, describeStoredPath } = (await loadClientHarness()).exports.helpers
-  const planningDoc = MODULES.find((m) => m.key === 'planning').docs[0]
-  assert.equal(describeStoredPath(planningDoc, 'review-standard.md').note, null)
+  const diagramsDoc = MODULES.find((m) => m.key === 'diagrams').docs[0]
+  assert.equal(describeStoredPath(diagramsDoc, 'review-standard.md').note, null)
 })
 
 test('legacy content note matches the TUI hint exactly', async () => {

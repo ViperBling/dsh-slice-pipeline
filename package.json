@@ -1,7 +1,7 @@
 {
   "name": "dsh-slice-pipeline",
-  "version": "0.13.0",
-  "description": "Slice-pipeline 流水线插件（6 个可配置 Skill）：会话通过 slice_pipeline_run 工具运行，不再内联脚本。",
+  "version": "0.14.0",
+  "description": "Slice 模块流程插件（3 个 Skill）：Lead 用 slice_module 工具推进模块和 Slice，改动留在工作区、由用户提交。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -17,9 +17,8 @@
     "skills",
     "docs/INDEX.md",
     "docs/global-agents-entry.md",
-    "docs/planning",
+    "docs/module",
     "docs/patch-delivery",
-    "docs/workspace-recovery",
     "docs/review",
     "docs/diagrams",
     "docs/shared",
@@ -49,8 +48,7 @@
     "deepseek-harness",
     "plugin",
     "skill",
-    "workflow",
-    "slice-pipeline"
+    "slice-module"
   ],
   "engines": {
     "node": ">=22.19.0"

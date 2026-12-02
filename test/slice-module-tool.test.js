@@ -1,0 +1,566 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, readFile, rm } from 'node:fs/promises'
+import { join, sep } from 'node:path'
+import { readModule } from '../lib/slice-module/store.js'
+import {
+  ACTION_NAMES, SLICE_MODULE_TOOL, createSliceModuleTool, registerSliceModuleTool, sliceModuleToolStatus
+} from '../lib/slice-module/tool.js'
+import { toCanonicalDefinition } from '../lib/tool-schema.js'
+import { initParams, initRepo, outlineSlices, tempDir, writeJson } from './helpers/slice-module.js'
+
+/** Canonical tool used by the behaviour tests; this also exercises argument coercion. */
+function makeTool() {
+  return toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: '/p',
+    getConfig: () => ({}),
+    getTeams: () => undefined,
+    getTools: () => undefined
+  }).definition)
+}
+
+/** The line of a status summary that describes one slice. */
+function sliceLine(text, id) {
+  return text.split('\n').find((line) => line.startsWith(`- ${id}`))
+}
+
+test('the canonical definition keeps the fixed parameter table', () => {
+  const canonical = makeTool()
+
+  assert.equal(canonical.name, SLICE_MODULE_TOOL)
+  assert.equal(canonical.parameters.type, 'object')
+  assert.equal(canonical.parameters.additionalProperties, false)
+  assert.ok(canonical.parameters.required.includes('action'))
+  // The module may be named instead of addressed: `moduleDir` stays usable but is no longer required.
+  assert.equal(canonical.parameters.required.includes('moduleDir'), false)
+  assert.equal(canonical.parameters.properties.moduleDir.type, 'string')
+  assert.equal(canonical.parameters.properties.module.type, 'string')
+  assert.deepEqual(canonical.parameters.properties.action.enum, ACTION_NAMES)
+  assert.ok(canonical.parameters.properties.action.enum.includes('revert'))
+  assert.ok(canonical.parameters.properties.action.enum.includes('evidence-add'))
+  assert.equal(canonical.parameters.properties.workspaces.type, 'array')
+  assert.equal(canonical.parameters.properties.workspaces.items.type, 'object')
+  assert.equal(canonical.parameters.properties.workspaces.items.additionalProperties, true)
+  assert.equal(canonical.parameters.properties.workspaces.items.properties.root.type, 'string')
+  assert.equal(canonical.parameters.properties.workspaces.items.properties.tests.items.properties.timeoutMinutes.type, 'integer')
+  assert.equal(canonical.parameters.properties.nonGoals.items.type, 'string')
+  assert.equal(canonical.parameters.properties.userOwned.type, 'array')
+  assert.equal(canonical.parameters.properties.userOwned.items.type, 'string')
+  assert.equal(canonical.parameters.properties.highRiskConfirmed.type, 'boolean')
+  assert.ok(canonical.parameters.properties.action.enum.includes('review-render'))
+  assert.ok(canonical.parameters.properties.action.enum.includes('review-ingest'))
+  assert.equal(canonical.parameters.properties.full.type, 'boolean')
+  assert.equal(canonical.parameters.properties.leakExceptions.type, 'array')
+  assert.equal(canonical.parameters.properties.leakExceptions.items.type, 'string')
+  assert.equal(typeof canonical.execute, 'function')
+  assert.equal(typeof canonical.output.render, 'function')
+})
+
+test('a module goes from init to an approved outline', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+
+  const created = await tool.execute(initParams(moduleDir, repo))
+  assert.equal(created.ok, true)
+  assert.equal(created.revision, 1)
+
+  const initial = await tool.execute({ action: 'status', moduleDir })
+  assert.ok(initial.text.includes('还没有决定'))
+  assert.ok(initial.text.includes('未导入'))
+  assert.ok(initial.text.includes('outline-ingest'))
+
+  const first = await tool.execute({
+    action: 'decide', moduleDir, text: '先做状态文件', reason: '状态坏了后面全乱', userQuote: '1. 是'
+  })
+  const second = await tool.execute({
+    action: 'decide', moduleDir, text: '只支持 Git', reason: 'P4 以后再说', userQuote: '2. 是'
+  })
+  assert.equal(first.id, 'D01')
+  assert.equal(second.id, 'D02')
+
+  const withDecisions = await readModule(moduleDir)
+  assert.equal(withDecisions.contract.asOf, 'D02')
+  assert.equal(withDecisions.contract.decisions.length, 2)
+  assert.equal(withDecisions.contract.decisions[1].text, '只支持 Git')
+  assert.deepEqual(withDecisions.contract.decisions[0].affects, [])
+
+  const outlinePath = join(moduleDir, 'outline.json')
+  await writeJson(outlinePath, { slices: outlineSlices() })
+  const imported = await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath })
+  assert.equal(imported.ok, true)
+  assert.deepEqual(imported.ids, ['S01', 'S02'])
+
+  const draftStatus = await tool.execute({ action: 'status', moduleDir })
+  assert.ok(draftStatus.text.includes('草稿'))
+
+  const stored = await readModule(moduleDir)
+  assert.equal(stored.outline.status, 'draft')
+  assert.equal(stored.slices[0].status, 'planned')
+  assert.equal(stored.slices[0].designStale, false)
+  assert.deepEqual(stored.slices[0].checks, [])
+  assert.equal(stored.slices[0].dispatches, 0)
+  assert.deepEqual(stored.slices[1].dependsOn, ['S01'])
+  assert.equal(stored.slices[1].workspace, 'main')
+
+  const approved = await tool.execute({ action: 'outline-approve', moduleDir, userQuote: '大纲可以' })
+  assert.equal(approved.ok, true)
+  const approvedModule = await readModule(moduleDir)
+  assert.equal(approvedModule.outline.status, 'approved')
+  assert.equal(approvedModule.outline.approvalQuote, '大纲可以')
+  assert.equal(typeof approvedModule.outline.approvedAt, 'string')
+
+  const after = await tool.execute({ action: 'status', moduleDir })
+  assert.ok(after.text.includes('已批准'))
+  assert.ok(after.text.includes('截至 D02'))
+  const firstLine = sliceLine(after.text, 'S01')
+  const secondLine = sliceLine(after.text, 'S02')
+  assert.ok(firstLine !== undefined)
+  assert.ok(firstLine.includes('可以开工'))
+  assert.ok(secondLine !== undefined)
+  assert.ok(secondLine.includes('等 S01 交付'))
+
+  const doc = await readFile(join(moduleDir, 'module.md'), 'utf8')
+  assert.ok(doc.startsWith('# 演示模块'))
+  assert.ok(doc.includes('已批准'))
+  assert.ok(doc.includes('S01'))
+  assert.ok(doc.includes('只支持 Git'))
+})
+
+test('a slice marked as done outside starts accepted and unblocks its dependents', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+  await tool.execute(initParams(moduleDir, repo))
+
+  const slices = outlineSlices()
+  slices[0].doneOutside = '已经在插件之外做完，报告在 docs/outside.md'
+  const outlinePath = join(moduleDir, 'outline.json')
+  await writeJson(outlinePath, { slices })
+  await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath })
+
+  const stored = await readModule(moduleDir)
+  assert.equal(stored.slices[0].status, 'accepted')
+  assert.equal(stored.slices[0].acceptQuote, '已经在插件之外做完，报告在 docs/outside.md')
+  assert.equal(typeof stored.slices[0].acceptedAt, 'string')
+  assert.equal(stored.slices[1].status, 'planned')
+
+  await tool.execute({ action: 'outline-approve', moduleDir, userQuote: '可以' })
+  const after = await tool.execute({ action: 'status', moduleDir })
+  const secondLine = sliceLine(after.text, 'S02')
+  assert.ok(after.text.includes('S01（已交付）'))
+  assert.ok(secondLine !== undefined)
+  assert.ok(secondLine.includes('可以开工'))
+})
+
+test('decide marks affected designs stale and lifts a contract block', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+  await tool.execute(initParams(moduleDir, repo))
+  const outlinePath = join(moduleDir, 'outline.json')
+  await writeJson(outlinePath, { slices: outlineSlices() })
+  await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath })
+
+  const module = await readModule(moduleDir)
+  module.slices[0].status = 'designed'
+  module.slices[1].status = 'blocked'
+  module.slices[1].blockedReason = { kind: 'contract', detail: '契约没写清' }
+  await writeJson(join(moduleDir, 'module.json'), module)
+
+  const decided = await tool.execute({
+    action: 'decide', moduleDir, text: '补一条契约', reason: '原来看不清', userQuote: '好',
+    affects: ['S01', 'S02']
+  })
+  assert.equal(decided.ok, true)
+
+  const updated = await readModule(moduleDir)
+  assert.equal(updated.slices[0].designStale, true)
+  assert.equal(updated.slices[1].status, 'implementing')
+  assert.equal(updated.slices[1].blockedReason, null)
+  assert.deepEqual(updated.contract.decisions[0].affects, ['S01', 'S02'])
+
+  await assert.rejects(
+    () => tool.execute({ action: 'decide', moduleDir, text: 'x', reason: 'y', userQuote: 'z', affects: ['S09'] }),
+    (error) => String(error.message).includes('affects 里的 S09 不在大纲里')
+  )
+  await assert.rejects(
+    () => tool.execute({ action: 'decide', moduleDir, text: 'x', reason: 'y', userQuote: 'z', replaces: 'D09' }),
+    (error) => String(error.message).includes('replaces 里的 D09 不存在')
+  )
+})
+
+test('init rejects bad input with a precise reason', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const plain = join(root, 'plain')
+  await mkdir(plain, { recursive: true })
+  const tool = makeTool()
+  const good = initParams(join(root, 'module'), repo)
+
+  await assert.rejects(
+    () => tool.execute({ ...good, moduleDir: 'relative/module' }),
+    /moduleDir 必须是绝对路径/
+  )
+  await assert.rejects(
+    () => tool.execute({ ...good, moduleDir: join(root, 'm-empty'), workspaces: [] }),
+    /workspaces 必须是 1 到 4 个/
+  )
+  await assert.rejects(
+    () => tool.execute({
+      ...good, moduleDir: join(root, 'm-p4'), workspaces: [{ name: 'main', vcs: 'p4', root: repo }]
+    }),
+    /P4 工作区不能放在 git 仓库里/
+  )
+  await assert.rejects(
+    () => tool.execute({
+      ...good, moduleDir: join(root, 'm-nonrepo'), workspaces: [{ name: 'main', vcs: 'git', root: plain }]
+    }),
+    /不是 git 仓库的顶层目录/
+  )
+  await assert.rejects(
+    () => tool.execute({ ...good, moduleDir: join(repo, 'inner') }),
+    /不能和工作区放在一起/
+  )
+  await assert.rejects(
+    () => tool.execute({ ...good, moduleDir: root }),
+    /不能和工作区放在一起/
+  )
+  await assert.rejects(
+    () => tool.execute({
+      ...good, moduleDir: join(root, 'm-rel'), workspaces: [{ name: 'main', vcs: 'git', root: 'repo' }]
+    }),
+    /root 必须是绝对路径/
+  )
+  const nested = join(repo, 'sub')
+  await mkdir(nested, { recursive: true })
+  await assert.rejects(
+    () => tool.execute({
+      ...good, moduleDir: join(root, 'm-nested'), workspaces: [{ name: 'main', vcs: 'git', root: nested }]
+    }),
+    /不是 git 仓库的顶层目录/
+  )
+  await assert.rejects(
+    () => tool.execute({
+      ...good, moduleDir: join(root, 'm-missing'), workspaces: [{ name: 'main', vcs: 'git', root: join(root, 'nope') }]
+    }),
+    /不存在或不是目录/
+  )
+  await assert.rejects(
+    () => tool.execute({
+      ...good, moduleDir: join(root, 'm-name'), workspaces: [{ name: 'Main', vcs: 'git', root: repo }]
+    }),
+    /name 必须是小写字母开头/
+  )
+  await assert.rejects(
+    () => tool.execute({
+      ...good,
+      moduleDir: join(root, 'm-build'),
+      workspaces: [{ name: 'main', vcs: 'git', root: repo, build: [{ name: 'build' }] }]
+    }),
+    /缺少 command/
+  )
+  await assert.rejects(
+    () => tool.execute({
+      ...good,
+      moduleDir: join(root, 'm-timeout'),
+      workspaces: [{ name: 'main', vcs: 'git', root: repo, tests: [{ name: 'unit', command: 'npm test', timeoutMinutes: 0 }] }]
+    }),
+    /timeoutMinutes 必须是 1 到 1440 的整数/
+  )
+
+  const created = await tool.execute(good)
+  assert.equal(created.ok, true)
+  await assert.rejects(() => tool.execute(good), /已经有 module\.json/)
+})
+
+test('a failing module.md write is only a warning in the action summary', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+  await tool.execute(initParams(moduleDir, repo))
+
+  await rm(join(moduleDir, 'module.md'), { force: true })
+  await mkdir(join(moduleDir, 'module.md'))
+  const decided = await tool.execute({
+    action: 'decide', moduleDir, text: '先做状态文件', reason: '状态坏了后面全乱', userQuote: '1. 是'
+  })
+
+  assert.equal(decided.ok, true)
+  assert.match(decided.text, /状态已经保存/)
+  assert.match(decided.text, /module\.md 没更新/)
+  const module = await readModule(moduleDir)
+  assert.equal(module.contract.decisions.length, 1)
+  assert.equal(module.revision, 2)
+})
+
+test('init accepts a numeric timeout sent as text', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+
+  await tool.execute({
+    ...initParams(moduleDir, repo),
+    workspaces: [{
+      name: 'main',
+      vcs: 'git',
+      root: repo,
+      build: [],
+      tests: [{ name: 'unit', command: 'npm test', timeoutMinutes: '30' }]
+    }]
+  })
+
+  const module = await readModule(moduleDir)
+  assert.equal(module.workspaces.main.tests[0].timeoutMinutes, 30)
+})
+
+test('outline-ingest rejects a malformed outline with a precise reason', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+  await tool.execute(initParams(moduleDir, repo))
+  const outlinePath = join(moduleDir, 'outline.json')
+  const ingest = () => tool.execute({ action: 'outline-ingest', moduleDir, outlinePath })
+  const [first, second] = outlineSlices()
+
+  await writeJson(outlinePath, { slices: [] })
+  await assert.rejects(ingest, /slices 不能为空/)
+
+  await writeJson(outlinePath, { slices: [{ ...first, id: 'S03' }] })
+  await assert.rejects(ingest, /必须从 S 加两位数字开始/)
+
+  await writeJson(outlinePath, { slices: [{ ...first, dependsOn: ['S02'] }, second] })
+  await assert.rejects(ingest, /只能依赖前面的 Slice/)
+
+  await writeJson(outlinePath, { slices: [{ ...first, dependsOn: ['S01'] }] })
+  await assert.rejects(ingest, /不能依赖自己/)
+
+  await writeJson(outlinePath, { slices: [{ ...first, acceptance: [] }] })
+  await assert.rejects(ingest, /acceptance 必须是非空字符串数组/)
+
+  await writeJson(outlinePath, { slices: [{ ...first, size: 'huge' }] })
+  await assert.rejects(ingest, /size 必须是 small、medium 或 large/)
+
+  await writeJson(outlinePath, { slices: [{ ...first, doneOutside: 42 }] })
+  await assert.rejects(ingest, /doneOutside 必须是一句非空的说明/)
+
+  const outsidePath = join(root, 'outside.json')
+  await writeJson(outsidePath, { slices: outlineSlices() })
+  await assert.rejects(
+    () => tool.execute({ action: 'outline-ingest', moduleDir, outlinePath: outsidePath }),
+    /必须放在模块目录里面/
+  )
+
+  await assert.rejects(
+    () => tool.execute({ action: 'outline-ingest', moduleDir, outlinePath: join(moduleDir, 'nope.json') }),
+    /读不到大纲文件/
+  )
+
+  await writeJson(outlinePath, { slices: outlineSlices() })
+  await assert.rejects(
+    () => tool.execute({ action: 'outline-approve', moduleDir, userQuote: '可以' }),
+    /大纲现在还不能批准/
+  )
+  await ingest()
+  await tool.execute({ action: 'outline-approve', moduleDir, userQuote: '可以' })
+  await assert.rejects(ingest, /大纲已经批准/)
+})
+
+test('arrays sent as JSON text are restored before validation', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+  const params = initParams(moduleDir, repo, { nonGoals: undefined })
+  await tool.execute({
+    ...params,
+    nonGoals: JSON.stringify(['不做 P4']),
+    workspaces: JSON.stringify(params.workspaces)
+  })
+
+  const created = await readModule(moduleDir)
+  assert.deepEqual(created.contract.nonGoals, ['不做 P4'])
+  assert.equal(created.workspaces.main.root.includes('\\'), false)
+
+  const outlinePath = join(moduleDir, 'outline.json')
+  await writeJson(outlinePath, { slices: outlineSlices() })
+  await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath })
+  await tool.execute({
+    action: 'decide', moduleDir, text: '范围加一个', reason: '漏了', userQuote: '好',
+    affects: JSON.stringify(['S01'])
+  })
+  const updated = await readModule(moduleDir)
+  assert.deepEqual(updated.contract.decisions[0].affects, ['S01'])
+})
+
+test('an unknown action name is rejected', async () => {
+  const tool = makeTool()
+  await assert.rejects(
+    () => tool.execute({ action: 'nope', moduleDir: 'C:/m' }),
+    /action 必须是/
+  )
+})
+
+test('custom handlers receive the assembled context and render prints only text', async () => {
+  const seen = []
+  const { definition } = createSliceModuleTool({
+    pluginRoot: '/p',
+    getConfig: () => ({ roles: { task: 'p/m' } }),
+    getTeams: () => 'teams',
+    getTools: () => 'tools',
+    now: () => '2026-05-06T07:08:09.000Z',
+    handlers: {
+      status: async (params, context) => {
+        seen.push({ params, context })
+        return { ok: true, action: 'status', text: '自定义摘要' }
+      }
+    }
+  })
+
+  const value = await definition.execute({ action: 'status', moduleDir: 'C:/m' }, { agent: { id: 'lead-1' } })
+  assert.equal(value.text, '自定义摘要')
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].context.pluginRoot, '/p')
+  assert.equal(seen[0].context.now(), '2026-05-06T07:08:09.000Z')
+  assert.equal(seen[0].context.teams, 'teams')
+  assert.equal(seen[0].context.tools, 'tools')
+  assert.deepEqual(seen[0].context.exec, { agent: { id: 'lead-1' } })
+  assert.deepEqual(seen[0].context.config, { roles: { task: 'p/m' } })
+  assert.deepEqual(definition.output.render({}, value), [{ type: 'text', text: '自定义摘要' }])
+  assert.deepEqual(definition.output.render({}, undefined), [{ type: 'text', text: '' }])
+})
+
+test('registerSliceModuleTool registers the tool and records the status', () => {
+  const registered = []
+  const ctx = {
+    get() { return undefined },
+    tools: {
+      register(definition) {
+        registered.push(definition)
+        return () => {}
+      }
+    }
+  }
+
+  const dispose = registerSliceModuleTool(ctx, { pluginRoot: '/p', getConfig: () => ({}) })
+  assert.equal(registered.length, 1)
+  assert.equal(registered[0].name, SLICE_MODULE_TOOL)
+  assert.equal(registered[0].parameters.additionalProperties, false)
+  assert.equal(typeof dispose, 'function')
+  assert.equal(sliceModuleToolStatus().ok, true)
+})
+
+test('a throwing tool registry yields a no-op disposer and records the reason', () => {
+  const ctx = {
+    get() { return undefined },
+    tools: {
+      register() { throw new Error('registry boom') }
+    }
+  }
+
+  const dispose = registerSliceModuleTool(ctx, { pluginRoot: '/p', getConfig: () => ({}) })
+  assert.equal(typeof dispose, 'function')
+  assert.doesNotThrow(() => dispose())
+  assert.equal(sliceModuleToolStatus().ok, false)
+  assert.match(sliceModuleToolStatus().reason, /registry boom/)
+})
+test('an action without a handler says it is not implemented yet', async () => {
+  const { definition } = createSliceModuleTool({
+    pluginRoot: '/p',
+    getConfig: () => ({}),
+    handlers: { status: undefined }
+  })
+  await assert.rejects(
+    () => definition.execute({ action: 'status', moduleDir: 'C:/m' }),
+    /动作 status 这个动作还没有实现/
+  )
+})
+
+test('decide refuses a number-leak exception that is a number itself', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+  await tool.execute(initParams(moduleDir, repo))
+
+  for (const bad of ['D02', 'S01', 'S01-a']) {
+    await assert.rejects(
+      () => tool.execute({ action: 'decide', moduleDir, text: '原因', reason: '理由', userQuote: '好', leakExceptions: [bad] }),
+      /例外不能是编号本身/
+    )
+  }
+  await assert.rejects(
+    () => tool.execute({ action: 'decide', moduleDir, text: '原因', reason: '理由', userQuote: '好', leakExceptions: ['有 空格'] }),
+    /例外不能包含空白/
+  )
+  await assert.rejects(
+    () => tool.execute({ action: 'decide', moduleDir, text: '原因', reason: '理由', userQuote: '好', leakExceptions: ['x'.repeat(65)] }),
+    /不能超过 64 个字符/
+  )
+
+  const decided = await tool.execute({
+    action: 'decide', moduleDir, text: '格式名不是编号', reason: '正常代码', userQuote: '对', leakExceptions: ['D24_UNORM']
+  })
+  assert.equal(decided.ok, true)
+  const stored = await readModule(moduleDir)
+  assert.deepEqual(stored.contract.decisions[0].leakExceptions, ['D24_UNORM'])
+})
+test('a single git workspace keeps the old top-level error text and the old check order', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const plain = join(root, 'plain')
+  await mkdir(plain, { recursive: true })
+  const tool = makeTool()
+  const slash = (value) => value.split(sep).join('/')
+  const refuse = (params) => tool.execute(params).then(() => null, (error) => error)
+
+  // The full sentence the single-workspace version used, word for word.
+  const exact = await refuse({
+    action: 'init', moduleDir: join(root, 'm-top'), title: 't', goal: 'g',
+    workspaces: [{ name: 'main', vcs: 'git', root: plain, build: [], tests: [] }]
+  })
+  assert.equal(
+    exact.message,
+    `slice_module：workspaces[0].root 不是 git 仓库的顶层目录：${slash(plain)}；这一版要求工作区根目录就是仓库顶层`
+  )
+
+  // The git top-level check comes before the module-directory containment check.
+  const containment = await refuse({
+    action: 'init', moduleDir: join(plain, 'module'), title: 't', goal: 'g',
+    workspaces: [{ name: 'main', vcs: 'git', root: plain, build: [], tests: [] }]
+  })
+  assert.match(containment.message, /不是 git 仓库的顶层目录/)
+  assert.equal(containment.message.includes('模块目录不能和工作区放在一起'), false)
+
+  // It also comes before the build and test command checks.
+  const brokenBuild = await refuse({
+    action: 'init', moduleDir: join(root, 'm-build-order'), title: 't', goal: 'g',
+    workspaces: [{ name: 'main', vcs: 'git', root: plain, build: [{ name: 'build' }] }]
+  })
+  assert.match(brokenBuild.message, /不是 git 仓库的顶层目录/)
+  assert.equal(brokenBuild.message.includes('缺少 command'), false)
+
+  // The version check comes before the name check, as it always did for one workspace.
+  const versionFirst = await refuse({
+    action: 'init', moduleDir: join(root, 'm-vcs'), title: 't', goal: 'g',
+    workspaces: [{ name: 'Main', vcs: 'bzr', root: repo }]
+  })
+  assert.match(versionFirst.message, /workspaces\[0\]\.vcs 只支持 git 或 p4/)
+
+  // Several workspaces keep their own position in the message, because that position is new.
+  const many = await refuse({
+    action: 'init', moduleDir: join(root, 'm-many'), title: 't', goal: 'g',
+    workspaces: [
+      { name: 'engine', vcs: 'git', root: repo, build: [], tests: [] },
+      { name: 'other', vcs: 'git', root: plain, build: [], tests: [] }
+    ]
+  })
+  assert.match(many.message, /workspaces\[1\]\.root 不是 git 仓库的顶层目录/)
+  assert.ok(many.message.includes('这个工作区的根目录必须就是仓库顶层'))
+})

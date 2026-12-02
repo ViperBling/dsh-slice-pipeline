@@ -1,136 +1,145 @@
 # dsh-slice-pipeline
 
-面向 **DeepSeek Harness (DSH)** 的可配置开发流水线插件。把一次开发拆成可回退的 Slice：方案 → brief → 实现 → 审查 → 修复 → 交付；一次只跑一片，下一片由用户触发。
+面向 **DeepSeek Harness (DSH)** 的模块开发流程插件。它把一次开发拆成"模块 → 阶段大纲 → 一个 Slice 一个 Slice 地做"：每片从设计、实现、检查、审查、修复到报告都由 Lead 用子智能体团队推进，状态记在模块目录的 `module.json` 里，改动一直留在工作区，提交只由用户自己做。
 
-## 六个 Skill
+## 三个 Skill
 
 | Skill | 模块键 | 职责 |
 | :--- | :--- | :--- |
-| `slice-pipeline` | `pipeline` | 单 Slice workflow 调度；一次只跑一片 |
-| `slice-planning` | `planning` | 方案先行、长线分段、Slice brief 要点 |
-| `slice-patch-delivery` | `patchDelivery` | raw patch、编译验证、机械预检与薄文档 |
-| `slice-workspace-recovery` | `workspaceRecovery` | 原仓库验证前记录基线、验证后安全回退 |
-| `slice-review` | `review` | 审查、派发、十维清单与审查-修复闭环 |
-| `slice-diagrams` | `diagrams` | 设计 / 计划 / 分析文档的 Mermaid 配图 |
+| `slice-module` | `sliceModule` | 模块流程：讨论定型、阶段大纲、逐个 Slice 设计、实现、检查、审查、修复、出报告；状态在 `module.json` |
+| `slice-review` | `review` | 单独审查：不走模块流程时审代码、Diff 或设计，给分级问题和证据；codegraph 检索约定也在这里 |
+| `slice-diagrams` | `diagrams` | 设计、计划或分析文档的 Mermaid 配图 |
 
-```text
-plan-only : design
-slice     : brief（主会话投影）→ implement → codeReview → fix
+## 流程
+
+```mermaid
+flowchart TB
+  M1["模块讨论定型<br/>决定记成 D 编号"]:::lead --> M2["Designer 出阶段大纲"]:::agent
+  M2 --> M3{"用户批准？"}:::user
+  M3 -->|"要改"| M2
+  M3 -->|"批准"| M4["等用户触发下一个 Slice"]:::user
+  M4 --> S1["Designer 读当前代码写设计稿"]:::agent
+  S1 --> S2{"用户确认设计？"}:::user
+  S2 -->|"要改"| S1
+  S2 -->|"确认"| S3["插件拍基线、生成 Tasker 任务书"]:::plugin
+  S3 --> S4["Tasker 实现"]:::agent
+  S4 --> S5["插件检查：patch、编号、编译测试"]:::plugin
+  S5 -->|"不通过"| S4
+  S5 -->|"通过"| S6["Reviewer 审查"]:::agent
+  S6 --> S7{"有 🔴 或必须修？"}:::plugin
+  S7 -->|"有"| S8["Tasker 修复或反驳"]:::agent
+  S8 --> S5
+  S7 -->|"没有"| S9["插件出阶段报告"]:::plugin
+  S9 --> S10{"用户验收？"}:::user
+  S10 -->|"通过"| S11["用户自己提交"]:::user
+  classDef user fill:#fde68a,stroke:#b45309
+  classDef lead fill:#bfdbfe,stroke:#1d4ed8
+  classDef agent fill:#bbf7d0,stroke:#15803d
+  classDef plugin fill:#e5e7eb,stroke:#374151
 ```
 
-- brief 由主会话从 design 的 `research` 提炼，写进 `plan.json` 的 `slices[i].brief`；`brief` 阶段不派 agent。
-- 审查默认是 fresh `subagent` 盲审 + brief 对齐两段式；round>=2 默认只审上一轮 findings 与修复 delta。
-- 交付物是 raw patch + 薄文档；代码审查通过才进入交付。
+关键点：修完之后先回到"插件检查"，不是直接复审——每轮审查看到的都是插件刚编译测试过的代码。
+
+- **团队是默认工作方式**：Lead 派 Designer / Tasker / Reviewer，任务写在团队任务板上。团队模式没开时，插件在派发类动作里以 Lead 身份自动打开，并在返回文字里注明；只有自动打开失败才停下提示用户。
+- **Lead 不改代码**：Lead 只讨论、调用 `slice_module` 记录决定和状态、派发子智能体、看检查结果。代码只由 Tasker 改，设计稿和报告由子智能体写。
+- **证据由插件产生**：编译和测试命令由插件运行，记录命令、退出码和日志；Agent 自述不算证据。
+- **审查分档**：按每个 Slice 的侧重选 high / standard / light，每档的模型和推理档位在设置里配。
+- **预算**：每个 Slice 默认最多修 2 轮、最多派发 10 次，到上限就停下问用户。
 
 ## 安装
 
 ```sh
 # 本地目录
-dsh plugin --profile web add C:\path\to\dsh-slice-pipeline
+dsh plugin --profile refactor add C:\path\to\dsh-slice-pipeline
 
 # GitHub
-dsh plugin --profile web add github:<you>/dsh-slice-pipeline
+dsh plugin --profile refactor add github:<you>/dsh-slice-pipeline
 
 # npm（发布后）
-dsh plugin --profile web add dsh-slice-pipeline
+dsh plugin --profile refactor add dsh-slice-pipeline
 ```
 
-`web`、`dsh-tui`、`headless` 与自定义 profile 用上面的 `dsh plugin`。`desktop` profile 的插件管理走 Desktop 内置命令/UI，npm CLI 会拒绝。
+`refactor`、`dsh-tui`、`headless` 与自定义 profile 用上面的 `dsh plugin`。`desktop` profile 的插件管理走 Desktop 内置命令/UI，npm CLI 会拒绝。
 
-安装后重启 profile，并用 `dsh --profile web --dump-config` 确认组合层出现插件行。
+安装后重启 profile，并用 `dsh --profile refactor --dump-config` 确认组合层出现插件行。
 
 卸载：
 
 ```sh
-dsh plugin --profile web remove dsh-slice-pipeline
+dsh plugin --profile refactor remove dsh-slice-pipeline
 ```
 
 ## 配置
 
 角色固定为 `default` / `designer` / `task` / `reviewer`，provider/model 选项来自 DSH 当前实际配置。
 
-| 角色 | 默认用于 |
+| 角色 | 用来做什么 |
 | :--- | :--- |
-| `default` | `workspaceRecovery` |
-| `designer` | `planning`、`diagrams` |
-| `task` | `patchDelivery`（实现 / 修复） |
-| `reviewer` | `review`（代码审查与 fix 复审） |
+| `default` | 没有单列角色时的默认模型 |
+| `designer` | 阶段大纲、Slice 设计稿、制图 |
+| `task` | 实现、修复、诊断排查 |
+| `reviewer` | 代码审查 |
+
+设置项（都可以在设置页或 dsh-tui 里改）：
+
+| 设置 | 默认值 | 作用 |
+| :--- | :--- | :--- |
+| `roles.<角色>` | `deepseek-official/deepseek-flash` | 各角色的模型路由 |
+| `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认 |
+| `reviewTiers.<档位>.route` | 空 | 该审查档位用的模型；空 = 跟随 reviewer 角色 |
+| `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
+| `aiOutRoot` | `~/Documents/AIOut/modules` | 模块根目录（`~/` 表示用户主目录）；调用工具时可以只传模块名 |
+| `focusDir` | 空 | 用户自己的侧重文件目录 |
+| `focusRules` | 7 条 | 按路径选侧重的规则，写法是 `glob => 侧重名`，第一条命中的生效 |
+| `budget.fixRounds` | 2 | 每个 Slice 最多修几轮 |
+| `budget.dispatches` | 10 | 每个 Slice 最多派发几次 |
+| `snapshotWarnMB` | 500 | 快照库超过多少 MB 时 `status` 提醒；0 = 不提醒 |
+| `p4CodeExtensions` | 代码扩展名白名单 | P4 下允许 check out 的代码文件类型 |
+| `plainWords` | 20 个词 | 报告和设计稿的用语检查词表 |
+| `convergenceReminderMinutes` | 20 | 派出 Designer / Reviewer 后多少分钟没交回就提醒 Lead 问一句；0 关闭 |
+| `reviewStandard` | `docs/review/review-standard.md` | 单独审查时给审查者的指南 |
+| `modules.<模块>.enabled` | true | 是否加载对应 Skill |
+| `externalAgents.*` | 关闭 | 本机 Claude Code 外部通道；这一版模块流程不走外部通道 |
 
 ### 设置入口
 
 - **dsh-tui**：`/settings` → **Slice Pipeline**，按模块分页。
-- **Desktop / Web**：**设置 → 插件 → Slice Pipeline**，按模块卡片展示。
-
-每个模块可独立启用、指定派发角色与文档路径。`pipeline` 只有启用开关；`patchDelivery` 另有薄文档模板路径。
-
-### 模块与默认文档
-
-| 模块键 | Skill | 默认文档 / 脚本 |
-| :--- | :--- | :--- |
-| `pipeline` | `slice-pipeline` | `skills/slice-pipeline/slice-pipeline.js` |
-| `planning` | `slice-planning` | `docs/planning/standard.md` |
-| `patchDelivery` | `slice-patch-delivery` | `docs/patch-delivery/standard.md`、`docs/patch-delivery/thin-document-template.md` |
-| `workspaceRecovery` | `slice-workspace-recovery` | `docs/workspace-recovery/standard.md` |
-| `review` | `slice-review` | `reviewStandard` → `docs/review/review-standard.md`（reviewer 运行时）；`reviewDispatch` → `docs/review/review-dispatch.md`（Lead 派发/闭环） |
-| `diagrams` | `slice-diagrams` | `docs/diagrams/standard.md` |
-
-配置 schema 根键：`roles` / `stages` / `maxFixRounds` / `reviewStandard` / `reviewDispatch` / `reasoningEfforts` / `externalAgents` / `designProvenance` / `modules`。
-
-### 外部 Agent（可选，v0.12）
-
-`externalAgents.designer/reviewer.enabled=true` 时，对应角色改走本机 **Claude Code**（Claude Agent SDK one-shot）：
-
-- 首次运行把固定版本的 SDK 装到 `<DSH_HOME>/slice-pipeline/claude-sdk/`；使用本机 `claude` 二进制，不下载 200 MB 平台包。
-- 只读执行：`settingSources: []` + `disallowedTools` + `canUseTool` 白名单；不加载项目 `CLAUDE.md`/用户 hooks。
-- 认证/模型从 `~/.claude/settings.json` 的 `env` 合并，不在日志输出密钥；设置页 Model 下拉会读取本机 native aliases / resolved model：留空 = 完全交给 Claude CLI 决定；也可选 `opus` / `sonnet` / `haiku` 或精确 id（如 `claude-opus-5-5`）。
-- 进度写入 DSH job，并在 **dsh-better-sidebar** 的 `Claude` tab 显示阶段条/时间线/thinking/usage；默认自动打开，可在设置关闭。
-- Claude 进度事件按 **Session 隔离**：存放在该 Session 自己的目录（`<dshHome>/sessions/<project>/<sessionId>/slice-pipeline/claude-events/`）；历史列表、事件读取与删除都带 `sessionId` 校验，其他 Session 看不到也删不掉。旧版全局 `~/.dsh/slice-pipeline/claude-events/` 不再被直接读取，但会按会话日志里记录过的 job id 一次性认领到对应 Session（只复制，源文件保留）。
-- 外部 dispatch 可传 `effortLevel`（low/medium/high/xhigh/max）；`showThinkingSummaries` 默认 true。
-- 外部执行默认 `maxTurns=120`、整体超时 30 分钟、首个内容响应超时 10 分钟；这三项都在设置页「外部 Agent」区可改（`externalAgents.maxTurns` / `timeoutMinutes` / `firstResponseTimeoutMinutes`），单次调用仍可用 `timeoutMs` / `firstResponseTimeoutMs` 覆盖。`error_max_turns` 表示模型在预算内没收敛，不是卡死。
-- 本机 Claude CLI 的 thinking/effort 环境问题与回退方式见 [`docs/shared/external-claude-cli-troubleshooting.md`](docs/shared/external-claude-cli-troubleshooting.md)。
-- 外部执行失败只报错，不静默降级；批处理 `plan-only`/`slice` 遇到外部开关会直接报错。
-- 外部 CLI 若输出了自己的严重度词表（blocker / critical / major / minor / nit / P0–P3 等），会先归一化成 red / yellow / green 再判定；无法识别的 severity 按 yellow 处理并 `warn`，不会静默当成绿色放过。
-- **路由不是同一条**：外部 CLI 使用 `~/.claude/settings.json` 的 provider/base URL/model，不是 DSH 的 `roles.designer` 路由（例如 `paper-anthropic/claude-opus-5-5`）。结果会带 `external` / `routeSource: claude-cli`；不要把它与既有 DSH 路由产出的设计直接对比。
-- 不复用实验性 `subagent_claude_code`：它只返回最终文本，没有 output schema、结果文件或工具级进度；本插件需要结构化结果与细粒度进度。
-
-- 设置页只保存路径，不显示或编辑规范内容；路径相对插件根目录或绝对路径均可。
-- 关闭模块后对应 Skill 不再出现；被依赖模块关闭时，workflow 会在第一次 `agent()` 前报错。
-- `designProvenance` 控制实现前的 design 溯源校验：`enforce`（默认）/ `warn` / `off`（旧任务兼容）。
+- **Desktop / Web**：**设置 → 插件 → Slice Pipeline**。
 
 ### 生效方式
 
-- 设置保存后，下一次 Skill 加载就会拿到新配置；workflow 脚本每次运行重新读取，不需要为改设置重启。
+- 设置保存后，下一次调用 `slice_module` 就按新值执行，不需要重启。
 - 修改 `lib/` 或 `cordis.patch.yml` 后，需要完整重启 Desktop / dsh-tui。
+- 修改 `docs/` 或 `SKILL.md` 后，下一次 Skill 加载或新会话生效。
 
 ## 使用
 
-前置条件：目标 profile 启用 `workflow` 并加载 `workflowEngine`（`slice_pipeline_run` 工具据此注册）；已配置可用模型路由；`slice` 模式依赖 git。
+前置条件：目标 profile 启用插件；配置好模型路由；工作区是 Git 仓库或 P4 工作区（一个模块可以有 1 到 4 个）；本机有 `git`，P4 工作区还需要本机 `p4` 命令和可用的子智能体工具。
 
-1. 让模型使用 `slice-pipeline`，例如：`用 slice-pipeline，先出计划：<需求>`。
-2. 模型调用 `slice_pipeline_run`；`plan-only` 返回计划、切片与每片 `research`。
-3. 你确认计划后，主会话把 `designRef` 和 `slices[i].brief` 写进 `plan.json`，再说“做 S1”。
-4. `slice` 模式校验 design 溯源后产出 patch、薄文档与审查结论；耗时较长时用 `run_in_background: true`。
-5. 每片结束即停，等用户触发下一片；规范与模块路径见 `docs/INDEX.md`。
-
-如果 Skill 正文没有注入配置，会回退读取 `skills/slice-pipeline/pipeline.yml` 与 `model-roles.example.yml` 并明确告知；回退模板不是配置真源。
+1. 用户说"开个模块"或"接着做某个模块"，加载 `slice-module`。
+2. 新会话先调 `slice_module` 的 `status` 看状态和下一步；新模块从 `init` 开始。
+3. 和用户讨论、用 `decide` 记录决定；让 Designer 写阶段大纲，`outline-ingest` 导入、用户批准后 `outline-approve`。
+4. 用户说做某个 Slice 时，按 `docs/module/lead-guide.md` 里的调用顺序推进：`slice-start` → `design-ingest` → `design-confirm` → `check` → `review-render` → `review-ingest` → `report` → `accept`。
+5. 每次派发都只把工具返回的三行消息交给子智能体，任务书正文留在文件里；派发完结束这一轮，不要用 `wait_agent` 等子智能体。
+6. 子智能体不调用 `slice_module`；所有动作只由 Lead 调用。
 
 ## 迁移到新机器
 
 1. 在新机器安装同一版本的 `dsh-slice-pipeline`。
-2. 把 `docs/global-agents-entry.md` 复制为 `~/.dsh/AGENTS.md`（Windows：`C:\Users\<你>\.dsh\AGENTS.md`），作为全局轻量入口。
-3. 重新配置四个角色的 provider/model；模型路由与机器相关，不能照搬。
-4. 确认目标 profile 启用 `workflow`，重启 Desktop / dsh-tui 后再使用。
+2. 先备份新机器上已有的 `~/.dsh/AGENTS.md`（如果有），再用本包的 `docs/global-agents-entry.md` 全文替换它（Windows：`C:\Users\<你>\.dsh\AGENTS.md`），作为全局轻量入口。
+3. 重新配置四个角色的 provider/model 和各档审查设置；模型路由与机器相关，不能照搬。
+4. 把模块目录（默认 `~/Documents/AIOut/modules`）一起拷过去，或在设置里把 `aiOutRoot` 指到新的位置。
 
 ## 回滚
 
-1. 用备份的 `lib/` 与 `skills/` 整体替换当前插件；从旧的 `plugin-0.2.0` 回滚时，先删除 0.3.0 新增的五个 Skill 目录。
-2. 从备份恢复 `~/.dsh/AGENTS.md`，避免旧入口引用新 Skill。
-3. 若 0.3.0 设置里把 `reviewStandard` 存成了 `docs/review/review-standard.md`，回滚后改回 `review-standard.md`（旧位置 / 别名）。
-4. 完整重启 Desktop / dsh-tui。
+1. 卸载新版本，装回 `0.13.0` 的包，完整重启 DSH。
+2. 用迁移前的备份恢复 `~/.dsh/AGENTS.md`，避免全局入口指向已经不存在的 Skill；没有备份时，用 0.13.0 包里的 `docs/global-agents-entry.md` 取旧版全文。这份模板不包含你自己加过的内容。
+3. 旧插件不认识的模块目录可以留在磁盘上：`module.json` 是纯数据，不会被旧插件改写；需要旧流程时按旧包的使用说明操作。
+4. 回滚后如果还要用旧插件，把 profile 和模型路由恢复到旧配置。
 
 ## 包内结构
 
-npm 包只包含 `package.json` 的 `files` 白名单；`test/`、`docs/superpowers/`、`AIOut/` 不进包。
+npm 包只包含 `package.json` 的 `files` 白名单；`test/`、`AIOut/` 不进包。host 代码在 `lib/`，模块工具的核心在 `lib/slice-module/`。
 
 ```text
 dsh-slice-pipeline/
@@ -138,39 +147,52 @@ dsh-slice-pipeline/
 ├─ cordis.patch.yml
 ├─ README.md / LICENSE
 ├─ lib/
-│  ├─ index.js              # host 入口、配置注入、dsh-tui 设置
+│  ├─ index.js              # host 入口：Skill provider、slice_module 与 external_agent_run、三条 claude-* 路由、tui 设置
 │  ├─ client.js             # Desktop / Web 设置页 + BetterSidebar 进度 tab
-│  ├─ config.js             # 配置 schema 与模块定义
-│  ├─ paths.js              # 路径解析
-│  ├─ inject.js             # Skill 正文注入
-│  ├─ pipeline-tool.js      # slice_pipeline_run 工具
-│  ├─ external-agent.js     # external_agent_run 工具 + job 事件
-│  ├─ claude-sdk.js         # Claude Agent SDK 惰性安装 / one-shot runner
-│  ├─ tool-schema.js        # 参数 / output schema 方言转换
+│  ├─ config.js             # 配置 schema、模块定义、默认值和解析小工具
+│  ├─ paths.js              # 文档路径解析
+│  ├─ inject.js             # Skill 正文注入：配置摘要和模块文档路径
 │  ├─ skills.js             # Skill 发现与加载
-│  └─ tui.js                # dsh-tui 设置分区
+│  ├─ tui.js                # dsh-tui 设置分区
+│  ├─ review-package.js     # patch 解析小工具（stripCr、diffHeaderPath、parsePatchStats）
+│  ├─ external-agent.js     # external_agent_run 工具 + 进度事件
+│  ├─ claude-sdk.js         # Claude Agent SDK 惰性安装与只读 one-shot runner
+│  ├─ tool-schema.js        # 参数 / 输出 schema 方言转换
+│  └─ slice-module/         # 模块工具本体
+│     ├─ tool.js            #   slice_module 工具定义、动作表和参数校验
+│     ├─ module-actions.js  #   init / status / decide / outline-ingest / outline-approve
+│     ├─ slice-actions.js   #   slice-start / design-ingest / design-confirm / scope-add / check / report / accept
+│     ├─ store.js           #   module.json 读写（带版本号、先写临时文件再改名）
+│     ├─ module-doc.js      #   生成给人看的 module.md
+│     ├─ ids.js             #   S / D 编号规则和已用编号
+│     ├─ leak.js            #   编号泄漏检查
+│     ├─ patch-order.js     #   patch 文件段排序
+│     ├─ snapshot-git.js    #   私有快照库（只读工作区）
+│     ├─ git.js             #   只读 git 命令封装
+│     ├─ run-command.js     #   编译 / 测试命令和日志
+│     ├─ report.js          #   阶段报告和用语检查
+│     ├─ taskbook.js        #   Designer / Tasker / Reviewer 任务书
+│     ├─ board.js           #   团队任务板
+│     ├─ dispatch-check.js  #   派发前检查（工具、模型、团队模式）
+│     ├─ budget.js          #   预算和停下记录
+│     ├─ focus.js           #   侧重文件和按路径选侧重
+│     └─ fs-utils.js        #   路径和原子写入小工具
 ├─ skills/
-│  ├─ slice-pipeline/       # workflow 脚本、回退模板、旧位置跳转
-│  └─ 另外五个模块 Skill
+│  ├─ slice-module/         # 模块流程 Skill
+│  ├─ slice-review/         # 单独审查 Skill
+│  └─ slice-diagrams/       # 制图 Skill
 └─ docs/
    ├─ INDEX.md
    ├─ global-agents-entry.md
-   └─ planning/ patch-delivery/ workspace-recovery/ review/ diagrams/ shared/
+   ├─ module/               # Lead 流程、动作参考、Designer 指南
+   ├─ patch-delivery/       # 代码放置与 include 顺序
+   ├─ review/               # 单独审查指南
+   ├─ diagrams/             # 制图规范
+   └─ shared/               # 语言规范、派发协作、外部 CLI 排错
 ```
-
-`skills/slice-pipeline/review-standard.md` 是旧别名跳转，实际规范在 `docs/review/review-standard.md`。
 
 ## 版本要点
 
-- **0.13**：Lead 回到「只分发」形态。① 工具参数按声明类型归一（Claude 等按 schema 逐个解码的协议会把 `type:'json'` 参数当字符串，部分模型还会二次编码或把整数/布尔写成字符串；注册时 `toCanonicalDefinition` 统一无损归一，归一不了的仍按原校验报错）。② design 由 designer 同轮产出 `research` + `brief`，宿主落 `design.json`/`plan.json`，回包只给 `designRef`/路径/切片清单（不内联 plan）。③ `render-*` 把任务书写进 `<outDir>/prompts/`，回包只给 `taskBookPath`/`sha12`/`dispatchMessage`（不内联全文）；tasker 交 payload 文件、reviewer 交 `reviewPath`，回收一律用 `implPath`/`findingsPath`/`codeReview.reviewPath`；本片讨论用 `discussion` 参数交给宿主合并。④ design 另产出 `notYetSpecified`（迷雾）与 `outOfScope`（不做 + 理由），后者按任务分段写进 `<outDir>/../out-of-scope.md` 供后续任务复用；brief 必须显式声明 `outOfScope`，宽改按 expand–contract 三段切片。⑤ render 结果带 `dispatchHint`：拼好该角色的 provider/model/`reasoning_effort`（三者必须成组传）并附宿主探测结论 `modelSelectionExposed`（`false` 整组省略、按 profile 默认跑并如实报档位；`null` 先试成组）。⑥ 逐阶段派发后立即结束回合、等完成通知；非 External design/review 另带 `convergenceReminder`，Lead 按 `convergenceReminderMinutes`（默认 20，0–60 分钟，0 关闭）启动后台计时，到点检查并用 `send_message` 注入收敛要求，完成取消，External/tasker 不启用；派发协议（含「禁止用 `wait_agent` 等子代理」）见 `docs/shared/agent-dispatch.md`。⑦ 非 External `agentDispatchMode` 默认 `subagent`：`plan-only` / `slice` 与未渲染 direct design/review 在启动 engine 前拒绝，缺工具不再降级；仅显式配置 `workflow` 保留旧批处理，render-only / `dryRun` / 结果回收不视为 Workflow Agent，External 规则不变。⑧ Lead 方案前增加代码勘察门禁：先给 `file:line`、接口、调用方、验证命令与未证实假设，再给方案；可派 research-only 子代理但 Lead 必须抽查关键源码，不重复全面调研也不凭猜测定计划。
-- **0.12**：Designer/Reviewer 可切到本机 Claude Code（SDK one-shot）；`renderDesign→external_agent_run→codeDesign`、`renderReview→external_agent_run→codeReview`；BetterSidebar `Claude` 进度 tab（默认自动打开）；外部执行严格只读、失败不降级；patch 新增行禁止切片 id/标题/序号（`slice-leak` 硬门禁）。
-- **0.11**：审查规范按读者拆分；`renderReview` 生成审查包、薄文档只含 1–3 节；review prompt 不再泄漏 brief/research；render 路径写 `payload.json` 并只回 `reviewPath`；design 去掉制图规范并加输出预算。
-- **0.10**：Lead 侧 `subagent` 审查；`reasoningEfforts` 可配置。
-- **0.9**：`design.json` 与 `designRef` 溯源，brief 必须引用 research。
-- **0.5–0.8**：两段式审查、审查包、每片讨论门禁、白话化、性能权重、增量复审。
-
-## 说明
-
-- host 侧依赖 `@deepseek-ai/schemastery`，注册 `slice_pipeline_run`；后台模式还需要 `@deepseek-ai/dsh-jobs` 与 `@deepseek-ai/dsh-tool-jobs`（缺失只影响后台模式）；`external_agent_run` 需要 `jobs` 服务；BetterSidebar 进度 tab 需要已安装 `dsh-better-sidebar`（缺失时只是没有 tab，外部执行仍可用）。
-- 浏览器侧通过 DSH module loader 使用 `react` 与 DSH client services。
-- 插件不改变 DSH `workflow` 工具的执行方式；它负责 Skill 打包、配置界面与配置注入。
+- **0.14.0**：改成模块流程。① 工具从 `slice_pipeline_run` 换成 `slice_module`，按 `action` 区分模块级和 Slice 级动作；状态只在模块目录的 `module.json` 里，跨会话有效。② 六个 Skill 收成三个：`slice-module`、`slice-review`、`slice-diagrams`。③ 任务书和指纹由插件生成，Lead 只转发三行派发消息；子智能体不调用工具。④ 每个 Slice 由插件拍基线快照、生成 patch、做编号检查并运行编译测试；审查按侧重分档，修复轮由 🔴 和必须修的问题触发，预算到上限就停下。⑤ 设置页新增模块根目录、审查分档、侧重规则、预算、快照提醒、P4 白名单、用语词表；删掉旧的阶段、修订轮数和执行方式设置。⑥ 一个 Slice 的改动可以整份退回（`revert`）；设计确认和检查时会提示同一个工作区里其他模块改过的同一批文件；Git 之外还能用 P4 工作区（模块 CL、多工作区、外部编译证据）。⑦ 默认使用子智能体团队，团队模式没开时插件自动打开。
+- **0.13**：Lead 只负责分发；设计与切片说明由 designer 同轮产出，任务书和结果都走文件路径。
+- **0.12**：Designer / Reviewer 可切到本机 Claude Code；外部执行严格只读、失败不降级。

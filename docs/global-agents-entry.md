@@ -13,19 +13,21 @@
 ## 3. 按任务加载 Skill
 | 任务 | Skill |
 | :--- | :--- |
-| 方案制定或代码设计（先用 brainstorming）、长线或多 Slice 规划、写 Slice brief | `slice-planning` |
-| 写代码、产出或修复 patch、写薄文档 | `slice-patch-delivery` |
-| 在原仓库验证前记录基线、验证后回退 | `slice-workspace-recovery` |
-| 代码、Diff、设计或计划审查，派发审查 | `slice-review` |
+| 开发或修 Bug（模块定型、阶段大纲、逐个 Slice 从设计到验收，用 `slice_module` 工具） | `slice-module` |
+| 不走模块流程，单独审查代码、Diff 或设计 | `slice-review` |
 | 设计、计划或分析文档配图 | `slice-diagrams` |
-| 按 Slice 运行 workflow（先出计划、做第 N 片） | `slice-pipeline` |
 
 ## 4. 默认偏好
-- 默认交付 raw patch 加薄文档，不直接改用户工作区；用户明确要求时才落盘；不覆盖、不丢弃用户已有的改动。
-- 如实报告验证情况：没有编译或运行就写“未验证”，不得声称已通过。
-- 先勘察后讨论：Lead 给方案/计划/工作量前必须引用关键 `file:line`、调用方与验证命令；缺证据只说未勘察，不猜测。可派 research-only 子代理，但 Lead 要抽查关键源码；不重复全面调研也要核验事实。
-- 方案经用户确认后再实施；下一片只由用户触发（planReview/briefReview 已归档，评审按需人工派发）。
-- 闭环时立即同步主计划和索引；compact 之前先把工作状态落盘。
-- 派发子代理（`subagent`）后本轮即收尾，完成通知会开新回合：`wait_agent` 只用于等用户插话，**不要**用它等子代理；补信息或修轮用 `send_message` 发任务书路径与 `sha12`，不复述全文。非 External `agentDispatchMode` 默认 `subagent`，禁止批处理/未渲染 direct design/review，缺工具不降级；仅显式 `workflow` 放行。design/review 按 `convergenceReminder` 后台计时，到点由 Lead 检查并注入收敛消息（`convergenceReminderMinutes` 默认 20，0–60 可配，0 关闭），完成取消。
-- 模型：遵循用户点名和插件角色表。Opus（`claude-opus-5-5`，max）只审查、不写代码；GPT 审查用 xhigh；不得静默换模型或降档。
+- 改动留在用户的工作区，提交（`git commit` / `p4 submit`）只由用户做；不丢、不覆盖用户已有的改动。
+- 如实报告验证情况：没有编译或运行就写“未验证”；编译和测试以插件跑出的结果为准，Agent 自述不算证据。
+- 先勘察后讨论：Lead 给方案、计划或工作量前必须引用关键 `file:line`、调用方与验证命令；缺证据只说未勘察，不猜测。可派 research-only 子代理，但 Lead 要抽查关键源码。
+- 派发子代理后本轮即结束，完成通知会开新回合：`wait_agent` 只用于等用户插话，不要用它等子代理；补信息或修复用 `send_message` 发任务书路径和指纹，不复述全文。开发默认使用子智能体团队，团队模式没开时由插件自动打开；缺工具、模型参数不可选或自动打开失败时停下说明，不降级。Designer、Reviewer 派出后按 `convergenceReminderMinutes`（默认 20 分钟）到点问进展。
+- 模型：遵循用户点名和插件角色表。Opus（`claude-opus-5-5`）只审查、不写代码；审查的模型和推理档位按插件的审查分档（`reviewTiers`），不得静默换模型或降档。
 - 结构图用 Mermaid：围栏首行必须是图类型关键字，不用 `graph`、`%%{init}%%` 或 frontmatter。禁止 ASCII 画框，ASCII 只用于 UI 草图和清单。
+
+## 5. 默认开发流程（用户准则）
+- 开发和修 Bug 都走 `slice-module`：先讨论把模块定型 → Designer 出阶段大纲、用户批准 → 一个 Slice 一个 Slice 地做。
+- 每个 Slice 由用户触发，顺序固定：Designer 按当前代码写设计稿 → 与用户讨论确认（不替用户拍板）→ Tasker 实现 → 插件检查（patch、编号、编译测试）→ Reviewer 审查 → 有 🔴 或必须修的问题就修复 → 插件出报告 → 用户验收、提交。
+- Lead 只讨论、记录决定、派发和看检查结果，不直接改代码；状态以模块目录里的 `module.json` 为准。
+- 契约要变、预算用完、修满轮次仍有问题、高风险改动时，停下问用户。
+- 不得擅自增删步骤或跳步；流程之外的事只在用户明确同意时做。其他事务按任务本身需要执行。

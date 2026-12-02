@@ -1,15 +1,13 @@
 import { MODULE_DEFS, MODULE_KEYS } from '../../lib/config.js'
 
 export const DESKTOP_CONFIG = {
-  stages: { plan: ['design'], slice: ['brief', 'implement', 'codeReview', 'fix'] },
   roles: {
     default: 'deepseek-official/deepseek-v4.1-flash',
     designer: 'paper-openai/gpt-6.1-sol',
     task: 'deepseek-official/deepseek-v4.1-flash',
     reviewer: 'paper-anthropic/claude-opus-5-5'
   },
-  reviewStandard: 'review-standard.md',
-  maxFixRounds: 3
+  reviewStandard: 'review-standard.md'
 }
 
 export const ROLES = {
