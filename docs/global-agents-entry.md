@@ -7,7 +7,7 @@
 
 ## 2. 工具调用
 - 调用 pwsh、bash 或文件工具时，不携带 `sandbox_permissions` 和 `justification`：既不出现，也不填 `null`。
-- 检索代码结构和符号时优先用 codegraph CLI，grep 只用于字面量文本。命令细则见 `slice-review`。
+- 检索代码和符号优先用 codegraph（MCP `codegraph_explore` 或 CLI），grep 只用于字面量文本。细则见 `slice-review`。
 - 已知资源按 Skill 注入的确切路径读取。读不到就报告该路径，禁止 `find /` 或扫描盘符。
 
 ## 3. 按任务加载 Skill

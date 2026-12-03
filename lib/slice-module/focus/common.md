@@ -14,7 +14,7 @@
 
 ## 2. 代码检索约定
 
-代码检索默认用 codegraph。它已经通过 npm 全局安装，在命令行里可以直接调用 `codegraph`；优先用命令行，不必再走 MCP。
+代码检索默认用 codegraph，两个入口按用途分工：要「一次拿到相关符号源码 + 调用链 + 影响面」用 MCP 工具 `codegraph_explore`（须显式传 `projectPath`）；`query`/`node`/`callers`/`callees`/`impact` 等细分查询用 CLI（已通过 npm 全局安装，命令行可直接调用 `codegraph`）。工具表里没有 MCP 工具时一律用 CLI。
 
 ### 2.1 检索优先级
 
@@ -38,7 +38,7 @@ codegraph files                                       # 项目文件清单
 
 最常用的是四条：`query` 定位位置、`node` 看源码和调用关系、`callers` 和 `callees`、`impact` 看影响面。
 
-路径参数的口径：不同版本对 `-p` 的支持不一样（有的版本直接报 `unknown option '-p'`）。统一用先进入项目根目录的方式；只有确认当前版本支持时才用 `-p`。
+路径参数的口径（实测 1.6.0）：`-p/--path` 在 `query`/`node`/`explore`/`callers`/`impact`/`files` 上都能用；`-j/--json` 只有 `query`/`callers`/`impact`/`affected`/`files` 能用，`node` 和 `explore` 加 `-j` 会报 `unknown option '-j'`。老版本若报 `unknown option '-p'`，就先进入项目根目录再执行。
 
 不要用 `codegraph status` 判断索引状态：大仓库会超时，直接跑一条 `query` 试一下更快。
 

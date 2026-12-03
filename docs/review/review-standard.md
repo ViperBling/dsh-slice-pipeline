@@ -11,14 +11,14 @@
 
 ## 2. codegraph 代码检索约定（唯一权威）
 
-代码检索默认使用 codegraph。codegraph 已通过 npm 全局安装，bash 里可直接调用 `codegraph` 命令，优先用 CLI，不必再走 MCP；MCP `codegraph_*` 作为备选。本节约定跨项目、跨会话生效。
+代码检索默认使用 codegraph，两个入口按用途分工：要「一次拿到相关符号源码 + 调用链 + 影响面」用 MCP 工具 `codegraph_explore`（须显式传 `projectPath`）；`query`/`node`/`callers`/`callees`/`impact`/`affected` 等细分查询和索引维护用 CLI（codegraph 已通过 npm 全局安装，bash 里可直接调用 `codegraph` 命令）。工具表里没有 MCP 工具时一律用 CLI。本节约定跨项目、跨会话生效。
 
 ### 2.1 检索优先级
 
 - 结构化查询——符号定位、定义查找、调用/被调关系、影响面分析、代码上下文、文件清单等——一律先用 codegraph，不要先用 grep/read。
 - 仅字面量文本搜索（字符串内容、注释、日志消息），或已打开具体文件后需要就近查看时，才使用 grep/ripgrep/read。
 - 审查与设计核验必须对照实际源代码逐符号核验：先 `codegraph query "<名称>" -p <项目路径> -j` 定位准确 `file:line`（JSON 的 `startLine`/`endLine`），再 `read` 就近核对；禁止跳过索引直接 grep 应付核验。
-- 子代理同样适用：派发审查/子任务时，在任务描述里带一句「代码检索必须使用 codegraph CLI（query/explore/node），grep 仅用于字面量文本」，防止子代理回退到 grep。
+- 子代理同样适用：派发审查/子任务时，在任务描述里带一句「代码检索必须使用 codegraph（MCP `codegraph_explore` 或 CLI 的 query/explore/node/callers/callees/impact；工具表里没有 MCP 时用 CLI），grep 仅用于字面量文本」，防止子代理回退到 grep。
 
 ### 2.2 常用命令（先 cd 到项目根，再执行）
 
@@ -39,7 +39,7 @@ codegraph index <path>                                 # 全量重建索引
 
 最常用四条：`query`（定位 file:line）、`node`（源码+调用关系）、`callers`/`callees`、`impact`（影响面）。
 
-**路径参数口径（实测）**：不同 codegraph 版本对 `-p/--path` 的支持并不一致（部分版本 `query` 直接报 `unknown option '-p'`）。统一用 `cd <项目根>` 的形式；只有确认当前版本支持时才用 `-p`。
+**路径参数口径（实测 1.6.0）**：`-p/--path` 在 `query`/`node`/`explore`/`callers`/`impact`/`files` 上都可用，跨项目或不在项目目录里时首选它。`-j/--json` 在 `query`/`callers`/`impact`/`affected`/`files` 上可用，但 `node` 和 `explore` 传 `-j` 会报 `unknown option '-j'`——这两个不要加 `-j`。老版本若报 `unknown option '-p'`，退回 `cd <项目根>` 的写法。
 
 **不要跑 `codegraph status`**：大仓（索引 2 GB 级）实测超过 120 s 超时，而 `query` 单次数秒。需要确认索引可用，直接跑一条 `query` 试。
 
