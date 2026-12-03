@@ -520,24 +520,71 @@ test('an unsupported saved CLI is refused before any runner or job starts', asyn
   }
 })
 
-test('a history sidecar written before the second CLI existed still reads as claude', async () => {
+/** Write one archived event stream plus its sidecar, for the history list. */
+async function writeArchive({ root, sessionDir, jobId, sessionId, meta, events }) {
+  const target = join(sessionDir, 'slice-pipeline', 'claude-events')
+  await mkdir(target, { recursive: true })
+  await writeFile(join(target, jobId + '.ndjson'), events.map((event) => JSON.stringify(event) + '\n').join(''))
+  await writeFile(join(target, jobId + '.json'), JSON.stringify({ jobId, sessionId, startedAt: 1, ...meta }))
+  return target
+}
+
+test('a history sidecar without a CLI is identified from its own event stream', async () => {
   const { root } = await tempOut()
   try {
     const sessionDir = join(root, 'sessions', 'p', 'legacy-cli')
-    const target = join(sessionDir, 'slice-pipeline', 'claude-events')
-    await mkdir(target, { recursive: true })
-    await writeFile(join(target, 'job-legacy.ndjson'), '{}\n')
-    await writeFile(join(target, 'job-legacy.json'), JSON.stringify({ jobId: 'job-legacy', startedAt: 1, sessionId: 'legacy-cli' }))
+    // Pre-upgrade Claude archives have no `cli` in the sidecar but do have the
+    // Claude start event, so they keep reading as Claude.
+    await writeArchive({
+      root, sessionDir, jobId: 'job-legacy', sessionId: 'legacy-cli',
+      meta: {},
+      events: [
+        { v: 1, t: 'phase', phase: 'starting', label: '启动 Claude', model: 'sonnet' },
+        { v: 1, t: 'done', status: 'completed' }
+      ]
+    })
+    // An archive that names AntiGravity can only be AntiGravity.
+    await writeArchive({
+      root, sessionDir, jobId: 'job-agy', sessionId: 'legacy-cli',
+      meta: {},
+      events: [{ v: 1, t: 'phase', phase: 'starting', label: '启动 AntiGravity', model: 'gemini-4-neon' }]
+    })
+    // An archive with no evidence at all keeps no `cli` instead of being
+    // written off as Claude.
+    await writeArchive({
+      root, sessionDir, jobId: 'job-unknown', sessionId: 'legacy-cli',
+      meta: {},
+      events: [{ v: 1, t: 'text', text: 'no executor named here' }]
+    })
     const { listExternalEventFiles } = await import('../lib/external-agent.js')
     const listed = listExternalEventFiles({ home: root, sessionId: 'legacy-cli', sessionDir })
-    assert.equal(listed.length, 1)
-    assert.equal(listed[0].cli, 'claude')
+    const byId = new Map(listed.map((entry) => [entry.jobId, entry]))
+    assert.equal(byId.get('job-legacy').cli, 'claude')
+    assert.equal(byId.get('job-agy').cli, 'antigravity')
+    assert.equal('cli' in byId.get('job-unknown'), false)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
 })
 
-test('the global effort setting reaches Claude only, never the anti-gravity runner', async () => {
+test('the sidecar CLI wins over the event stream when both are present', async () => {
+  const { root } = await tempOut()
+  try {
+    const sessionDir = join(root, 'sessions', 'p', 'mixed-cli')
+    await writeArchive({
+      root, sessionDir, jobId: 'job-mixed', sessionId: 'mixed-cli',
+      meta: { cli: 'antigravity' },
+      events: [{ v: 1, t: 'phase', phase: 'starting', label: '启动 Claude' }]
+    })
+    const { listExternalEventFiles } = await import('../lib/external-agent.js')
+    const listed = listExternalEventFiles({ home: root, sessionId: 'mixed-cli', sessionDir })
+    assert.equal(listed[0].cli, 'antigravity')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('the effort setting reaches both CLIs and a per-call value wins over it', async () => {
   const { root, outDir } = await tempOut()
   try {
     const { createHash } = await import('node:crypto')
@@ -546,31 +593,96 @@ test('the global effort setting reaches Claude only, never the anti-gravity runn
     const seen = []
     const config = externalConfig()
     config.externalAgents.effortLevel = 'high'
+    const resultOf = (cli) => ({
+      structuredOutput: { cli },
+      usage: null,
+      costUsd: null,
+      model: cli === 'antigravity' ? 'gemini-4-neon' : 'sonnet',
+      durationMs: 1,
+      ...(cli === 'antigravity' ? { thoughtLevel: 'high' } : {})
+    })
     const tool = createExternalAgentTool({
-      getConfig: () => ({ ...config, externalAgents: { ...config.externalAgents, designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon-high' } } }),
+      getConfig: () => ({
+        ...config,
+        externalAgents: {
+          ...config.externalAgents,
+          designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon-high' },
+          reviewer: { enabled: true, cli: 'claude', model: '' }
+        }
+      }),
       jobs: fakeJobs(),
       dshHome: root,
       runnerFactory: async (options) => {
         seen.push({ cli: 'claude', effort: options.effort })
-        return { structuredOutput: {}, usage: null, costUsd: null, model: null, durationMs: 1 }
+        return resultOf('claude')
       },
       runnerFactories: {
         antigravity: () => async (options) => {
           seen.push({ cli: 'antigravity', effort: options.effort })
-          return { structuredOutput: {}, usage: null, costUsd: null, model: null, durationMs: 1 }
+          return resultOf('antigravity')
         }
       }
     })
     const base = { prompt, promptSha12: sha12, schema: { type: 'object' }, cwd: root, outDir }
-    // designer runs anti-gravity: the global setting must not be forwarded.
+    // The global setting reaches both executors.
     await tool.execute({ ...base, role: 'designer' }, { agent: { id: 'a' } })
-    assert.deepEqual(seen.at(-1), { cli: 'antigravity', effort: '' })
-    // An explicit per-call value still reaches the runner, which refuses it there.
-    await tool.execute({ ...base, role: 'designer', effortLevel: 'max' }, { agent: { id: 'a' } })
-    assert.deepEqual(seen.at(-1), { cli: 'antigravity', effort: 'max' })
-    // reviewer still runs Claude and keeps the old behaviour.
+    assert.deepEqual(seen.at(-1), { cli: 'antigravity', effort: 'high' })
     await tool.execute({ ...base, role: 'reviewer' }, { agent: { id: 'a' } })
     assert.deepEqual(seen.at(-1), { cli: 'claude', effort: 'high' })
+    // A per-call value wins over the global one, for both executors.
+    await tool.execute({ ...base, role: 'designer', effortLevel: 'low' }, { agent: { id: 'a' } })
+    assert.deepEqual(seen.at(-1), { cli: 'antigravity', effort: 'low' })
+    await tool.execute({ ...base, role: 'reviewer', effortLevel: 'xhigh' }, { agent: { id: 'a' } })
+    assert.deepEqual(seen.at(-1), { cli: 'claude', effort: 'xhigh' })
+    // An empty setting travels as an empty string, never as a missing value.
+    config.externalAgents.effortLevel = ''
+    await tool.execute({ ...base, role: 'designer' }, { agent: { id: 'a' } })
+    assert.deepEqual(seen.at(-1), { cli: 'antigravity', effort: '' })
+    // The reported thought level travels with the tool result.
+    const withThought = await tool.execute({ ...base, role: 'designer' }, { agent: { id: 'a' } })
+    assert.equal(withThought.thoughtLevel, 'high')
+    const claudeResult = await tool.execute({ ...base, role: 'reviewer' }, { agent: { id: 'a' } })
+    assert.equal('thoughtLevel' in claudeResult, false, 'a Claude result keeps its old shape')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('an unsupported AntiGravity depth fails on its own and never falls back to Claude', async () => {
+  const { root, outDir } = await tempOut()
+  try {
+    const { createHash } = await import('node:crypto')
+    const { createAntiGravityRunner } = await import('../lib/antigravity-cli.js')
+    const prompt = 'P'
+    const sha12 = createHash('sha256').update(prompt).digest('hex').slice(0, 12)
+    const calls = []
+    let binaryResolved = 0
+    const tool = createExternalAgentTool({
+      getConfig: () => externalConfig({
+        effortLevel: 'max',
+        designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon' }
+      }),
+      jobs: fakeJobs(),
+      dshHome: root,
+      runnerFactory: async () => {
+        calls.push('claude')
+        return { structuredOutput: {}, usage: null, costUsd: null, model: null, durationMs: 1 }
+      },
+      runnerFactories: {
+        antigravity: () => createAntiGravityRunner({
+          resolveBinary: () => { binaryResolved += 1; return null }
+        })
+      }
+    })
+    await assert.rejects(
+      () => tool.execute({
+        role: 'designer', prompt, promptSha12: sha12, schema: { type: 'object' }, cwd: root, outDir
+      }, { agent: { id: 'agent-effort' } }),
+      /不会自动降档/
+    )
+    assert.deepEqual(calls, [], 'the Claude runner is never used as a fallback')
+    assert.equal(binaryResolved, 0, 'the CLI binary is never looked up for a refused setting')
+    assert.deepEqual(await readdir(join(outDir, 'external')), [], 'a refused run writes no result file')
   } finally {
     await rm(root, { recursive: true, force: true })
   }

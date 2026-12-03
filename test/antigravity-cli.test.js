@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import {
-  ANTI_GRAVITY_MODEL_TIMEOUT_MS, DEFAULT_ANTI_GRAVITY_MODEL_LABEL,
-  compileAntiGravitySchema, decideAntiGravityPermission,
-  execAntiGravityModelList, parseAntiGravityModelList, readAntiGravityModelOptions, readAntiGravitySettingsStatus,
-  resolveAntiGravityBinary, resolveAntiGravityConfigPath, terminateProcessTree, validateAntiGravityResult
+  ANTI_GRAVITY_MODEL_TIMEOUT_MS, ANTI_GRAVITY_THOUGHT_LEVELS, DEFAULT_ANTI_GRAVITY_MODEL_LABEL,
+  classifyAntiGravityDenial, compileAntiGravitySchema, decideAntiGravityPermission,
+  describeAntiGravityDenial, execAntiGravityModelList, parseAntiGravityModelList,
+  parseAntiGravityStructuredResult, readAntiGravityModelOptions, readAntiGravitySettingsStatus,
+  resolveAntiGravityBinary, resolveAntiGravityConfigPath, resolveAntiGravitySessionTarget,
+  terminateProcessTree, validateAntiGravityResult, verifyReadOnlyCommand
 } from '../lib/antigravity-cli.js'
 
 /** The executable name the adapter looks for on this platform. */
@@ -35,6 +37,21 @@ async function makeRunnable(path) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Wait until the predicate holds, with a bound.
+ * A stand-in process on a loaded machine needs an unpredictable amount of time
+ * to start; waiting for the state the case is about is what keeps the case
+ * honest instead of making it depend on how busy the machine is.
+ */
+async function waitUntil(predicate, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return true
+    await sleep(25)
+  }
+  return predicate()
 }
 
 test('binary discovery finds the CLI on PATH and ignores missing or non-file entries', async () => {
@@ -279,6 +296,31 @@ test('the model probe runs a CLI installed under a path containing spaces', { sk
   }
 })
 
+/**
+ * Kill whatever one stand-in started, even after a failed assertion.
+ * A stand-in on a loaded machine may start after the case already gave up, so
+ * its pid file is awaited here: a failed case must not leave a timer process
+ * behind.
+ */
+async function killLeftovers(startedFile) {
+  await waitUntil(() => existsSync(startedFile), 5000)
+  let leftover = []
+  try {
+    leftover = readFileSync(startedFile, 'utf8').split(' ').map(Number)
+  } catch {
+    leftover = []
+  }
+  for (const pid of leftover) {
+    if (pid > 0 && isRunning(pid)) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+}
+
 function isRunning(pid) {
   try {
     process.kill(pid, 0)
@@ -308,13 +350,14 @@ test('the model probe timeout ends the whole process tree before it rejects', as
     ].join('\n'))
     let failure = null
     try {
-      await execAntiGravityModelList({ binary: process.execPath, args: [script], timeoutMs: 1500 })
+      await execAntiGravityModelList({ binary: process.execPath, args: [script], timeoutMs: 4000 })
     } catch (error) {
       failure = error
     }
     assert.match(String(failure?.message ?? ''), /timed out/)
-    // Read and check synchronously the instant the promise settles: the call
-    // must not hand back while a descendant is still alive.
+    // Read and check the instant the process tree is gone: the call must not
+    // hand back while a descendant is still alive.
+    assert.ok(await waitUntil(() => existsSync(startedFile)), 'the stand-in never started its child')
     grandchildPid = Number(readFileSync(startedFile, 'utf8'))
     assert.ok(grandchildPid > 0, 'the stand-in never started its child')
     assert.equal(isRunning(grandchildPid), false, 'the CLI child was still alive when the timeout rejected')
@@ -370,27 +413,16 @@ test('a timeout that cannot end the probe tree reports the failed cleanup', { sk
     assert.equal(failure?.code, 'anti-gravity-model-cleanup-failed')
     assert.notEqual(String(failure?.message), 'AntiGravity model list timed out')
     assert.match(String(failure?.message), /could not be ended \(terminate-command-failed\)/)
+    // The refused tree kill leaves both processes running, so the pids are read
+    // as soon as the stand-in has written them.
+    assert.ok(await waitUntil(() => existsSync(startedFile)), 'the stand-in never started')
     const pids = readFileSync(startedFile, 'utf8').split(' ').map(Number)
     assert.equal(isRunning(pids[0]), true, 'the probe process should still be running when cleanup failed')
     assert.equal(isRunning(pids[1]), true, 'the descendant should still be running when cleanup failed')
   } finally {
     restore()
-    // Read the pids again so a failed assertion above cannot leave them behind.
-    let leftover = []
-    try {
-      leftover = readFileSync(startedFile, 'utf8').split(' ').map(Number)
-    } catch {
-      leftover = []
-    }
-    for (const pid of leftover) {
-      if (pid > 0 && isRunning(pid)) {
-        try {
-          process.kill(pid, 'SIGKILL')
-        } catch {
-          // Already gone.
-        }
-      }
-    }
+    // A failed assertion above must not leave the stand-in or its children behind.
+    await killLeftovers(startedFile)
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -422,26 +454,14 @@ test('a probe whose parent exits first is not reported as a clean timeout', { sk
     }
     assert.equal(failure?.code, 'anti-gravity-model-cleanup-failed')
     assert.match(String(failure?.message), /could not be ended \(terminate-command-failed\)/)
+    assert.ok(await waitUntil(() => existsSync(startedFile)), 'the stand-in never started')
     const pids = readFileSync(startedFile, 'utf8').split(' ').map(Number)
-    assert.equal(isRunning(pids[0]), false, 'the probe process should have exited by itself')
+    assert.ok(await waitUntil(() => !isRunning(pids[0])), 'the probe process should have exited by itself')
     assert.equal(isRunning(pids[1]), true, 'the descendant should still be running when cleanup failed')
   } finally {
     restore()
-    let leftover = []
-    try {
-      leftover = readFileSync(startedFile, 'utf8').split(' ').map(Number)
-    } catch {
-      leftover = []
-    }
-    for (const pid of leftover) {
-      if (pid > 0 && isRunning(pid)) {
-        try {
-          process.kill(pid, 'SIGKILL')
-        } catch {
-          // Already gone.
-        }
-      }
-    }
+    // A failed assertion above must not leave the stand-in or its children behind.
+    await killLeftovers(startedFile)
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -487,26 +507,14 @@ test('a pipe that closes later does not clear a refused tree kill', { skip: WIND
     }
     assert.equal(failure?.code, 'anti-gravity-model-cleanup-failed')
     assert.match(String(failure?.message), /could not be ended \(terminate-command-failed\)/)
+    assert.ok(await waitUntil(() => existsSync(startedFile)), 'the stand-in never started')
     const pids = readFileSync(startedFile, 'utf8').split(' ').map(Number)
     assert.equal(isRunning(pids[1]), true, 'the pipe holder should still be alive when cleanup is decided')
     assert.equal(isRunning(pids[2]), true, 'the descendant that never held the pipe should still be alive')
   } finally {
     restore()
-    let leftover = []
-    try {
-      leftover = readFileSync(startedFile, 'utf8').split(' ').map(Number)
-    } catch {
-      leftover = []
-    }
-    for (const pid of leftover) {
-      if (pid > 0 && isRunning(pid)) {
-        try {
-          process.kill(pid, 'SIGKILL')
-        } catch {
-          // Already gone.
-        }
-      }
-    }
+    // A failed assertion above must not leave the stand-in or its children behind.
+    await killLeftovers(startedFile)
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -526,13 +534,29 @@ test('permission decisions never trust a command name and never grant a lasting 
   assert.deepEqual(read, { behavior: 'allow', optionId: 'allow-once', reason: 'read' })
   const think = decideAntiGravityPermission({ kind: 'think' }, PERMISSION_OPTIONS)
   assert.equal(think.optionId, 'allow-once')
-  // A shell call is refused whatever it points at, including a plain status query.
-  for (const command of ['git status --porcelain', 'rg -n x', 'codegraph query a', 'C:\tools\rg.exe -n x']) {
+  // A proven read-only command is allowed, but only once.
+  for (const command of ['git status --porcelain', 'rg -n foo lib', 'codegraph query foo', 'Get-ChildItem -Recurse -File']) {
+    const decision = decideAntiGravityPermission({ kind: 'execute', rawInput: { command } }, PERMISSION_OPTIONS)
+    assert.equal(decision.behavior, 'allow', command)
+    assert.equal(decision.optionId, 'allow-once', command)
+    assert.equal(decision.reason, 'execute:read-only', command)
+  }
+  // Everything unproven is refused with the precise reason.
+  const unproven = [
+    ['git status && rm -rf .', 'execute:chaining'],
+    ['rg foo > out.txt', 'execute:redirection'],
+    ['C:' + String.fromCharCode(92) + 'tools' + String.fromCharCode(92) + 'rg.exe -n x', 'execute:disallowed-command'],
+    ['cmd /c dir', 'execute:disallowed-command'],
+    ['rg --pre cat foo', 'execute:disallowed-option']
+  ]
+  for (const [command, reason] of unproven) {
     const decision = decideAntiGravityPermission({ kind: 'execute', rawInput: { command } }, PERMISSION_OPTIONS)
     assert.equal(decision.behavior, 'deny', command)
     assert.equal(decision.optionId, 'reject-once', command)
-    assert.equal(decision.reason, 'execute:unverifiable', command)
+    assert.equal(decision.reason, reason, command)
   }
+  // An execute call without any command cannot be proven, so it is refused.
+  assert.equal(decideAntiGravityPermission({ kind: 'execute', rawInput: {} }, PERMISSION_OPTIONS).reason, 'execute:missing-command')
   // A read tool that carries a command is a shell call in disguise.
   assert.equal(decideAntiGravityPermission({ kind: 'read', rawInput: { command: 'cat a.md' } }, PERMISSION_OPTIONS).reason, 'read:command')
   for (const kind of ['edit', 'delete', 'move', 'fetch', 'switch_mode', 'other', '', undefined]) {
@@ -544,6 +568,188 @@ test('permission decisions never trust a command name and never grant a lasting 
     [{ optionId: 'allow-always', name: 'Allow always', kind: 'allow_always' }]
   )
   assert.deepEqual(noAllowOnce, { behavior: 'deny', optionId: '', reason: 'no-allow-option' })
+  // An offered remembered approval never becomes the chosen one.
+  const remembered = decideAntiGravityPermission({ kind: 'execute', rawInput: { command: 'git status' } }, PERMISSION_OPTIONS)
+  assert.equal(remembered.optionId, 'allow-once')
+})
+
+test('read-only command verification allows the documented read commands', () => {
+  const allowed = [
+    'Get-ChildItem -Recurse -File',
+    'gci -Path src -Filter *.ts',
+    'dir /s /b',
+    'ls -la',
+    'Get-Content a.md -TotalCount 20',
+    'cat -n a.md',
+    'type a.md',
+    'Select-String -Pattern foo -Path a.md',
+    'rg -n "foo|bar" lib',
+    'rg --glob=*.md foo',
+    'rg -ni -C3 foo',
+    'grep -rn foo lib',
+    'grep --include=*.ts -n foo lib',
+    'findstr /s /c:foo x',
+    'codegraph query foo',
+    'codegraph callers foo -j',
+    'git status --porcelain',
+    'git -C repo log --oneline -20',
+    'git --no-pager diff --stat',
+    'git ls-files -z',
+    'git rev-parse HEAD',
+    'Get-ChildItem -Recurse | Select-Object -First 10',
+    'Get-Content a.md | Measure-Object -Line',
+    'Get-ChildItem | Sort-Object -Property Name',
+    'rg foo lib | Select-String bar',
+    'rg "foo$" lib'
+  ]
+  for (const command of allowed) {
+    assert.deepEqual(verifyReadOnlyCommand(command), { ok: true, reason: 'execute:read-only' }, command)
+  }
+})
+
+test('read-only command verification refuses chaining, redirection, expansion and unknown programs', () => {
+  const refused = [
+    [undefined, 'execute:missing-command'],
+    [42, 'execute:missing-command'],
+    ['', 'execute:missing-command'],
+    ['   ', 'execute:missing-command'],
+    ['git status && rm -rf .', 'execute:chaining'],
+    ['rg foo ; rm x', 'execute:chaining'],
+    ['rg foo & whoami', 'execute:chaining'],
+    ['rg foo\r\nrm x', 'execute:chaining'],
+    ['rg foo > out.txt', 'execute:redirection'],
+    ['rg foo 2>&1', 'execute:redirection'],
+    ['cat < a.md', 'execute:redirection'],
+    ['rg $(whoami)', 'execute:unverifiable'],
+    ['rg ' + String.fromCharCode(96) + 'whoami' + String.fromCharCode(96), 'execute:unverifiable'],
+    ['rg "${HOME}" lib', 'execute:unverifiable'],
+    ['Get-ChildItem | Where-Object { $_.Name }', 'execute:unverifiable'],
+    ['rg "unclosed', 'execute:unparseable'],
+    ['rg a | | rg b', 'execute:unparseable'],
+    ['rg a | cat | cat | cat | cat', 'execute:disallowed-pipe'],
+    ['rg foo | Out-File x', 'execute:disallowed-pipe'],
+    ['rg foo | Tee-Object x', 'execute:disallowed-pipe'],
+    ['powershell -c dir', 'execute:disallowed-command'],
+    ['pwsh -Command dir', 'execute:disallowed-command'],
+    ['cmd /c dir', 'execute:disallowed-command'],
+    ['bash -c dir', 'execute:disallowed-command'],
+    ['node -e 1', 'execute:disallowed-command'],
+    ['python -c 1', 'execute:disallowed-command'],
+    ['rm -rf .', 'execute:disallowed-command'],
+    ['./git status', 'execute:disallowed-command'],
+    ['"git" status', 'execute:disallowed-command'],
+    ['codegraph init', 'execute:disallowed-command'],
+    ['codegraph sync', 'execute:disallowed-command'],
+    ['git -c core.pager=evil log', 'execute:disallowed-option'],
+    ['git --exec-path=/tmp log', 'execute:disallowed-option'],
+    ['git --work-tree=/tmp status', 'execute:disallowed-option'],
+    ['git diff --output=x', 'execute:disallowed-option'],
+    ['git log --exec=evil', 'execute:disallowed-option'],
+    ['rg --pre cat foo', 'execute:disallowed-option'],
+    ['rg --pre=cat foo', 'execute:disallowed-option'],
+    ['rg --generate foo', 'execute:disallowed-option'],
+    ['rg --totally-unknown foo', 'execute:disallowed-option'],
+    ['grep --totally-unknown foo', 'execute:disallowed-option'],
+    ['Get-ChildItem -OutVariable x', 'execute:disallowed-option'],
+    ['Get-Content a.md -Wait', 'execute:disallowed-option'],
+    ['rg -A', 'execute:missing-option-value'],
+    ['git -C', 'execute:missing-option-value']
+  ]
+  for (const [command, reason] of refused) {
+    const verdict = verifyReadOnlyCommand(command)
+    assert.equal(verdict.ok, false, String(command))
+    assert.equal(verdict.reason, reason, String(command))
+  }
+})
+
+test('a denial reason is attributed to the tool category it really belongs to', () => {
+  for (const reason of ['kind-edit', 'kind-delete', 'kind-move']) {
+    assert.equal(classifyAntiGravityDenial(reason), 'write', reason)
+    assert.match(describeAntiGravityDenial(reason), /^写入类工具拒绝/)
+  }
+  for (const reason of ['execute:chaining', 'execute:read-only', 'read:command', 'search:command']) {
+    assert.equal(classifyAntiGravityDenial(reason), 'command', reason)
+    assert.match(describeAntiGravityDenial(reason), /^只读命令拒绝/)
+  }
+  for (const reason of ['kind-fetch', 'kind-switch_mode', 'kind-other', 'kind-unknown', 'no-allow-option', undefined]) {
+    assert.equal(classifyAntiGravityDenial(reason), 'other', String(reason))
+    assert.match(describeAntiGravityDenial(reason), /^非只读工具拒绝/)
+  }
+})
+
+test('the session target splits a full model id and lets an explicit effort win', () => {
+  assert.deepEqual(ANTI_GRAVITY_THOUGHT_LEVELS, ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(resolveAntiGravitySessionTarget({}), {
+    ok: true, baseModel: '', suffixTier: '', thoughtLevel: '', source: 'native', overriddenSuffix: ''
+  })
+  // A model without a depth suffix is a model, not a family: nothing is guessed.
+  assert.deepEqual(resolveAntiGravitySessionTarget({ model: 'gemini-4-neon' }), {
+    ok: true, baseModel: 'gemini-4-neon', suffixTier: '', thoughtLevel: '', source: 'native', overriddenSuffix: ''
+  })
+  assert.deepEqual(resolveAntiGravitySessionTarget({ model: 'gemini-pro-orchestrator' }), {
+    ok: true, baseModel: 'gemini-pro-orchestrator', suffixTier: '', thoughtLevel: '', source: 'native', overriddenSuffix: ''
+  })
+  // Every supported depth splits off the model id.
+  for (const tier of ANTI_GRAVITY_THOUGHT_LEVELS) {
+    assert.deepEqual(resolveAntiGravitySessionTarget({ model: 'gemini-4-neon-' + tier }), {
+      ok: true, baseModel: 'gemini-4-neon', suffixTier: tier, thoughtLevel: tier, source: 'model-suffix', overriddenSuffix: ''
+    })
+  }
+  // A literal id the session publishes is never split, even if it ends in a word
+  // that also names a depth.
+  assert.deepEqual(resolveAntiGravitySessionTarget({
+    model: 'gemini-4-neon-high', advertisedModels: ['gemini-4-neon-high']
+  }), {
+    ok: true, baseModel: 'gemini-4-neon-high', suffixTier: '', thoughtLevel: '', source: 'native', overriddenSuffix: ''
+  })
+  // An explicit effort wins over the suffix and the override is reported.
+  assert.deepEqual(resolveAntiGravitySessionTarget({ model: 'gemini-4-neon-low', effort: 'xhigh' }), {
+    ok: true, baseModel: 'gemini-4-neon', suffixTier: 'low', thoughtLevel: 'xhigh', source: 'effort', overriddenSuffix: 'low'
+  })
+  assert.deepEqual(resolveAntiGravitySessionTarget({ effort: 'medium' }), {
+    ok: true, baseModel: '', suffixTier: '', thoughtLevel: 'medium', source: 'effort', overriddenSuffix: ''
+  })
+  // A depth the ACP surface does not publish is refused instead of downgraded.
+  for (const effort of ['max', 'ultra', 'MAX']) {
+    const refused = resolveAntiGravitySessionTarget({ effort })
+    assert.equal(refused.ok, false, effort)
+    assert.equal(refused.problem, 'unsupported-effort', effort)
+    assert.match(refused.message, /不会自动降档/)
+  }
+  const suffixMax = resolveAntiGravitySessionTarget({ model: 'gemini-4-neon-max' })
+  assert.equal(suffixMax.ok, false)
+  assert.equal(suffixMax.problem, 'unsupported-thought-level')
+  // An unknown suffix is not a depth, so the whole id stays the model.
+  assert.deepEqual(resolveAntiGravitySessionTarget({ model: 'gemini-4-neon-ultra' }), {
+    ok: true, baseModel: 'gemini-4-neon-ultra', suffixTier: '', thoughtLevel: '', source: 'native', overriddenSuffix: ''
+  })
+})
+
+test('a structured result is recovered from the last intact message', () => {
+  const result = { verdict: 'pass', findings: [] }
+  const body = JSON.stringify(result, null, 2)
+  // Plain text is the result itself.
+  assert.deepEqual(parseAntiGravityStructuredResult(body), { ok: true, value: result })
+  // A fenced block after an explanation wins over the explanation.
+  const fenced = 'I could not run that { not json.\n\n' + '`'.repeat(3) + 'json\n' + body + '\n' + '`'.repeat(3) + '\n'
+  assert.deepEqual(parseAntiGravityStructuredResult(fenced), { ok: true, value: result })
+  // A later untagged block is still found when no JSON-tagged one exists.
+  const untagged = 'intro { broken\n\n' + '`'.repeat(3) + '\n' + body + '\n' + '`'.repeat(3) + '\n'
+  assert.deepEqual(parseAntiGravityStructuredResult(untagged), { ok: true, value: result })
+  // An unbalanced brace in the explanation does not hide a complete object.
+  assert.deepEqual(parseAntiGravityStructuredResult('first { oops\n' + body), { ok: true, value: result })
+  // A brace inside a JSON string neither ends nor unbalances the scan.
+  const bracesInString = JSON.stringify({ detail: 'a { b } c', verdict: 'pass', findings: [] }, null, 2)
+  assert.deepEqual(parseAntiGravityStructuredResult('note\n' + bracesInString), {
+    ok: true, value: { detail: 'a { b } c', verdict: 'pass', findings: [] }
+  })
+  // The design body may itself contain a JSON code fence: the last block wins.
+  const design = { verdict: 'pass', findings: [], designMd: '正文\n\n' + '`'.repeat(3) + 'json\n{"inner":true}\n' + '`'.repeat(3) + '\n' }
+  const withDesign = 'chatter\n\n' + '`'.repeat(3) + 'json\n' + JSON.stringify(design, null, 2) + '\n' + '`'.repeat(3) + '\n'
+  assert.deepEqual(parseAntiGravityStructuredResult(withDesign), { ok: true, value: design })
+  // Nothing usable is reported instead of guessed at.
+  assert.deepEqual(parseAntiGravityStructuredResult(''), { ok: false, reason: 'empty' })
+  assert.deepEqual(parseAntiGravityStructuredResult('no json here'), { ok: false, reason: 'unparsable' })
 })
 
 test('an async result validator is refused before the task starts', async () => {

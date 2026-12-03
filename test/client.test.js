@@ -7,6 +7,19 @@ import { loadClientHarness } from './helpers/client-harness.js'
 
 const settle = () => new Promise((resolve) => setImmediate(resolve))
 
+function findNode(node, prop, value) {
+  if (!node || typeof node !== 'object') return undefined
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findNode(child, prop, value)
+      if (found !== undefined) return found
+    }
+    return undefined
+  }
+  if (node.props && node.props[prop] === value) return node
+  return findNode(node.children, prop, value)
+}
+
 function collectByProp(node, prop, out = []) {
   if (!node || typeof node !== 'object') return out
   if (Array.isArray(node)) {
@@ -442,9 +455,220 @@ test('an untouched empty-list model input does not rewrite the saved value', asy
 })
 
 test('progress and history name the executor instead of relying on the user label', async () => {
-  const { cliBadge } = (await loadClientHarness()).exports.helpers
+  const { cliBadge, normalizeCli, UNKNOWN_CLI_LABEL } = (await loadClientHarness()).exports.helpers
   assert.equal(cliBadge('antigravity'), 'AntiGravity')
   assert.equal(cliBadge('claude'), 'Claude')
-  assert.equal(cliBadge(undefined), 'Claude', 'old records without a CLI read as Claude')
-  assert.equal(cliBadge('something-else'), 'Claude')
+  // A record with no CLI is unknown, not Claude: guessing hid the real executor.
+  assert.equal(cliBadge(undefined), UNKNOWN_CLI_LABEL)
+  assert.equal(cliBadge('something-else'), UNKNOWN_CLI_LABEL)
+  assert.equal(UNKNOWN_CLI_LABEL, '外部 Agent')
+  assert.equal(normalizeCli('antigravity'), 'antigravity')
+  assert.equal(normalizeCli('claude'), 'claude')
+  for (const value of ['', undefined, null, 'AntiGravity', 'claude-code', 42]) assert.equal(normalizeCli(value), '', String(value))
+})
+
+test('the CLI is taken from the run itself, never from the user-supplied label', async () => {
+  const { extractCliFromEvents, resolveJobCli } = (await loadClientHarness()).exports.helpers
+  const agyStream = [
+    JSON.stringify({ v: 1, t: 'phase', phase: 'starting', label: '启动 AntiGravity', cli: 'antigravity', model: 'gemini-4-neon' }),
+    JSON.stringify({ v: 1, t: 'text', text: 'hi' })
+  ].join('\n')
+  const claudeStream = JSON.stringify({ v: 1, t: 'phase', phase: 'starting', label: '启动 Claude', cli: 'claude' })
+  assert.equal(extractCliFromEvents(agyStream), 'antigravity')
+  assert.equal(extractCliFromEvents(claudeStream), 'claude')
+  // A label the user can edit is not evidence.
+  assert.equal(extractCliFromEvents(JSON.stringify({ v: 1, t: 'phase', label: 'AntiGravity 设计' })), '')
+  assert.equal(extractCliFromEvents('not json'), '')
+  assert.equal(extractCliFromEvents(undefined), '')
+  // The old archives only carry the fixed start label, which still identifies them.
+  assert.equal(extractCliFromEvents(JSON.stringify({ v: 1, t: 'phase', label: '启动 AntiGravity' })), 'antigravity')
+  // Sources are consulted in a fixed order: row, timeline, stream, archive.
+  assert.equal(resolveJobCli({ row: { cli: 'claude' }, timelineCli: 'antigravity' }), 'claude')
+  assert.equal(resolveJobCli({ timelineCli: 'antigravity', observedText: claudeStream }), 'antigravity')
+  assert.equal(resolveJobCli({ observedText: agyStream, archiveEntry: { cli: 'claude' } }), 'antigravity')
+  assert.equal(resolveJobCli({ archiveEntry: { cli: 'claude' } }), 'claude')
+  assert.equal(resolveJobCli({}), '', 'nothing known stays unknown')
+})
+
+test('the progress tab shows the CLI the run really used in the title and meta line', async () => {
+  const harness = await loadClientHarness()
+  const stream = [
+    JSON.stringify({ v: 1, t: 'phase', phase: 'starting', label: '启动 AntiGravity', cli: 'antigravity', model: 'gemini-4-neon', thoughtLevel: 'xhigh' }),
+    JSON.stringify({ v: 1, t: 'text', text: 'working' })
+  ].join('\n') + '\n'
+  // The live rows reach the panel without the plugin's custom `cli` field.
+  const mounted = harness.mountProgressTab({
+    sessionId: 's1',
+    rows: [{ id: 'job-1', kind: 'claude', label: 'AntiGravity designer', status: 'running', startedAt: Date.now(), output: { total: stream.length } }],
+    observed: { 'job-1': { text: stream } }
+  })
+  const text = mounted.text()
+  assert.ok(text.includes('AntiGravity · AntiGravity designer'), text)
+  assert.ok(text.includes('gemini-4-neon · xhigh'), 'the confirmed depth is shown next to the model')
+  assert.equal(text.includes('Claude'), false, 'a run recorded as AntiGravity never reads as Claude')
+})
+
+test('the progress tab shows the unknown CLI instead of guessing Claude', async () => {
+  const harness = await loadClientHarness()
+  const mounted = harness.mountProgressTab({
+    sessionId: 's1',
+    rows: [{ id: 'job-2', kind: 'claude', label: 'designer', status: 'running', startedAt: Date.now(), output: { total: 10 } }],
+    observed: {}
+  })
+  const text = mounted.text()
+  assert.ok(text.includes('外部 Agent · designer'), text)
+  assert.equal(text.includes('Claude'), false)
+})
+
+test('a Claude run without a thought level keeps its meta line unchanged', async () => {
+  const harness = await loadClientHarness()
+  const stream = [
+    JSON.stringify({ v: 1, t: 'phase', phase: 'starting', label: '启动 Claude', cli: 'claude', model: 'sonnet' })
+  ].join('\n') + '\n'
+  const mounted = harness.mountProgressTab({
+    sessionId: 's1',
+    rows: [{ id: 'job-3', kind: 'claude', label: 'reviewer', cli: 'claude', status: 'running', startedAt: Date.now(), output: { total: stream.length } }],
+    observed: { 'job-3': { text: stream } }
+  })
+  const text = mounted.text()
+  assert.ok(text.includes('Claude · reviewer'), text)
+  assert.ok(text.includes('sonnet · Claude'), text)
+  assert.equal(text.includes(' ·  · '), false, 'an absent depth never leaves an empty separator')
+})
+
+test('the progress tab keeps a refusal reason on the failed tool row', async () => {
+  const harness = await loadClientHarness()
+  const stream = [
+    JSON.stringify({ v: 1, t: 'phase', phase: 'starting', label: '启动 AntiGravity', cli: 'antigravity', model: 'gemini-4-neon' }),
+    JSON.stringify({
+      v: 1, t: 'tool', id: 'shell-1', name: 'Run git log', target: 'git log --output=x', status: 'end',
+      ok: false, detail: 'execute:disallowed-option', denialCategory: 'command', denialMessage: '只读命令拒绝（execute:disallowed-option）'
+    }),
+    JSON.stringify({ v: 1, t: 'done', status: 'failed', detail: 'refused' })
+  ].join('\n') + '\n'
+  const mounted = harness.mountProgressTab({
+    sessionId: 's1',
+    rows: [{ id: 'job-4', kind: 'claude', label: 'designer', status: 'failed', startedAt: Date.now(), output: { total: stream.length } }],
+    observed: { 'job-4': { text: stream } }
+  })
+  const text = mounted.text()
+  assert.ok(text.includes('只读命令拒绝（execute:disallowed-option）'), text)
+  assert.ok(text.includes('git log --output=x'), 'the target survives an end event without one')
+})
+
+const EFFORT_FAMILIES = [
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon', defaultModelId: '', tiers: [
+    { id: 'low', label: 'Low', value: 'gemini-4-neon-low' },
+    { id: 'high', label: 'High', value: 'gemini-4-neon-high' }
+  ] },
+  { id: 'gemini-pro-orchestrator', label: 'Orchestrator', defaultModelId: 'gemini-pro-orchestrator', tiers: [] }
+]
+const EFFORT_DISCOVERY = {
+  ...DISCOVERY,
+  antigravity: { ...DISCOVERY.antigravity, families: EFFORT_FAMILIES }
+}
+
+test('the settings page says which AntiGravity depth will really run', async () => {
+  const { describeAntiGravityEffort } = (await loadClientHarness()).exports.helpers
+  // A depth the ACP surface does not publish is an error, not a quiet downgrade.
+  const maxEffort = describeAntiGravityEffort('gemini-4-neon', 'max')
+  assert.equal(maxEffort.supported, false)
+  assert.equal(maxEffort.effective, 'max')
+  assert.match(maxEffort.note, /不会降档|直接拒绝/)
+  const unknown = describeAntiGravityEffort('gemini-4-neon', 'turbo')
+  assert.equal(unknown.supported, false)
+  // An explicit effort wins and the suffix it replaced is named.
+  const override = describeAntiGravityEffort('gemini-4-neon-low', 'xhigh')
+  assert.equal(override.supported, true)
+  assert.equal(override.effective, 'xhigh')
+  assert.equal(override.source, 'effort')
+  assert.equal(override.overriddenSuffix, 'low')
+  assert.match(override.note, /覆盖模型后缀“low”/)
+  // A suffix alone decides the depth.
+  const suffix = describeAntiGravityEffort('gemini-4-neon-high', '')
+  assert.equal(suffix.source, 'model-suffix')
+  assert.equal(suffix.effective, 'high')
+  assert.match(suffix.note, /来自模型后缀/)
+  // An unsupported suffix is reported as such.
+  assert.equal(describeAntiGravityEffort('gemini-4-neon-max', '').supported, false)
+  // Nothing configured keeps whatever the session already runs with.
+  const nativeDefault = describeAntiGravityEffort('gemini-pro-orchestrator', '')
+  assert.equal(nativeDefault.source, 'native')
+  assert.match(nativeDefault.note, /ACP 原生当前档位/)
+})
+
+test('the live setup of a base model with a global depth is described as that depth', async () => {
+  const { describeAntiGravityEffort } = (await loadClientHarness()).exports.helpers
+  const live = describeAntiGravityEffort('gemini-4-neon', 'xhigh')
+  assert.equal(live.supported, true)
+  assert.equal(live.effective, 'xhigh')
+  assert.equal(live.source, 'effort')
+  assert.equal(live.overriddenSuffix, '')
+  assert.match(live.note, /实际推理档位：xhigh（来自全局 effortLevel）/)
+  const harness = await loadClientHarness()
+  const mounted = harness.mount({
+    externalAgents: {
+      effortLevel: 'xhigh',
+      designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon' },
+      reviewer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon' }
+    }
+  })
+  const effortNodes = collectByProp(mounted.tree, 'data-effort-source')
+  assert.deepEqual(effortNodes, ['effort', 'effort'], 'both AntiGravity cards show the depth source')
+  assert.equal(mounted.byField('externalAgents.effortLevel').props.value, 'xhigh')
+})
+
+test('the browser suffix split matches the host mapping exactly', async () => {
+  const { antiGravityModelSuffix, ANTI_GRAVITY_THOUGHT_LEVELS } = (await loadClientHarness()).exports.helpers
+  const { splitTierSuffix } = await import('../lib/antigravity-model-map.js')
+  const samples = [
+    '', 'gemini-4-neon', 'gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high',
+    'gemini-4-neon-xhigh', 'gemini-4-neon-max', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-neon',
+    'gemini-4-neon-ultra', 'x-low', 'low', '-high'
+  ]
+  for (const sample of samples) {
+    const host = splitTierSuffix(sample)
+    const browser = antiGravityModelSuffix(sample)
+    assert.equal(browser.base, host === null ? sample : host.base, sample)
+    assert.equal(browser.tier, host === null ? '' : host.tier, sample)
+  }
+  assert.deepEqual(ANTI_GRAVITY_THOUGHT_LEVELS, ['low', 'medium', 'high', 'xhigh'])
+})
+
+test('the global effort control is labelled for both CLIs and keeps an unknown saved value', async () => {
+  const harness = await loadClientHarness()
+  const mounted = harness.mount({ externalAgents: { effortLevel: 'turbo' } })
+  const field = mounted.byField('externalAgents.effortLevel')
+  assert.ok(field, 'the effort control renders')
+  assert.equal(field.props.value, 'turbo', 'an unknown saved value is not silently cleared')
+  const options = field.children.map((option) => option.props.value)
+  assert.deepEqual(options, ['', 'low', 'medium', 'high', 'xhigh', 'max', 'turbo'])
+  assert.ok(mounted.text().includes('外部 CLI 推理档位（effortLevel；Claude 与 AntiGravity 通用）'))
+  field.props.onChange({ target: { value: 'xhigh' } })
+  await settle()
+  assert.deepEqual(mounted.mutations.at(-1), [{ op: 'set', path: ['externalAgents', 'effortLevel'], value: 'xhigh' }])
+})
+
+test('an AntiGravity card shows the effective depth and an error for an unsupported one', async () => {
+  const harness = await loadClientHarness()
+  const shown = harness.mount({
+    externalAgents: {
+      effortLevel: 'xhigh',
+      designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon-low' }
+    }
+  })
+  const text = shown.text()
+  assert.ok(text.includes('实际推理档位：xhigh（来自全局 effortLevel，已覆盖模型后缀“low”）'), text)
+  assert.ok(text.includes('拆分'), 'the card explains the split at run time')
+
+  const unsupported = harness.mount({
+    externalAgents: {
+      effortLevel: 'max',
+      designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon' }
+    }
+  })
+  assert.deepEqual(collectByProp(unsupported.tree, 'data-effort-source'), ['effort'])
+  const errorNode = findNode(unsupported.tree, 'data-effort-source', 'effort')
+  assert.equal(errorNode.props.style.color, 'var(--dsw-alias-state-error-primary)')
+  assert.match(unsupported.text(), /不会降档|直接拒绝/)
 })

@@ -33,7 +33,7 @@ test('root keeps roles, the module-flow settings and the convergence reminder; r
     'reviewTiers.standard.route', 'reviewTiers.standard.effort',
     'reviewTiers.light.route', 'reviewTiers.light.effort',
     'focusDir', 'focusRules', 'p4CodeExtensions', 'plainWords',
-    'externalAgents.timeoutMinutes', 'externalAgents.firstResponseTimeoutMinutes',
+    'externalAgents.timeoutMinutes', 'externalAgents.firstResponseTimeoutMinutes', 'externalAgents.effortLevel',
     'externalAgents.designer.enabled', 'externalAgents.designer.cli', 'externalAgents.designer.model',
     'externalAgents.reviewer.enabled', 'externalAgents.reviewer.cli', 'externalAgents.reviewer.model'
   ])
@@ -257,7 +257,7 @@ test('apply wires the native TUI settings seam with plain config', async () => {
   await settle()
   assert.equal(section.ns, 'dsh-slice-pipeline')
   assert.equal(section.title, 'Slice Pipeline')
-  assert.equal(section.fields.length, 34)
+  assert.equal(section.fields.length, 35)
   const designer = section.fields.find((field) => field.path.join('.') === 'roles.designer')
   assert.deepEqual(designer.options, [{ value: 'provider/model', label: 'Provider / Model · max' }])
   const focusRules = section.fields.find((field) => field.path.join('.') === 'focusRules')
@@ -307,4 +307,63 @@ test('without a discovery payload the section still renders and keeps every save
     { value: '', label: '（未检测到模型清单）' },
     { value: 'gemini-4-neon-high', label: 'gemini-4-neon-high（当前保存值，未检测到）' }
   ])
+})
+
+test('the global effort field is one existing setting offered to both CLIs', () => {
+  const section = buildTuiSection([], readConfig({}), DISCOVERY)
+  const field = section.fields.find((item) => item.path.join('.') === 'externalAgents.effortLevel')
+  assert.ok(field, 'the effort field renders')
+  assert.equal(field.kind, 'select')
+  assert.equal(field.label, '外部 CLI 推理档位（effortLevel；Claude 与 AntiGravity 通用）')
+  assert.deepEqual(field.options.map((option) => option.value), ['', 'low', 'medium', 'high', 'xhigh', 'max'])
+  assert.match(field.options.at(-1).label, /仅 Claude；AntiGravity 将拒绝/)
+  assert.match(field.hint, /Claude/)
+  assert.match(field.hint, /thought_level/)
+  assert.match(field.hint, /不会降档/)
+  // A saved value outside the known depths stays selectable instead of being cleared.
+  const saved = buildTuiSection([], readConfig({ externalAgents: { effortLevel: 'turbo' } }), DISCOVERY)
+  const savedField = saved.fields.find((item) => item.path.join('.') === 'externalAgents.effortLevel')
+  assert.equal(savedField.options.at(-1).value, 'turbo')
+  assert.match(savedField.options.at(-1).label, /当前保存值/)
+})
+
+test('an AntiGravity role hint shows the depth that will really run', () => {
+  const hintFor = (external, effortLevel) => {
+    const config = readConfig({ externalAgents: { effortLevel, designer: { enabled: true, cli: 'antigravity', ...external } } })
+    return buildTuiSection([], config, DISCOVERY).fields
+      .find((item) => item.path.join('.') === 'externalAgents.designer.model').hint
+  }
+  // Nothing configured: the session keeps its own depth.
+  assert.match(hintFor({ model: 'gemini-pro-orchestrator' }, ''), /沿用 ACP 原生当前档位/)
+  // A model suffix decides the depth.
+  assert.match(hintFor({ model: 'gemini-4-neon-high' }, ''), /推理档位：high（来自模型后缀）/)
+  // An explicit effort wins and the overridden suffix is named.
+  const overridden = hintFor({ model: 'gemini-4-neon-low' }, 'xhigh')
+  assert.match(overridden, /推理档位：xhigh（来自全局 effortLevel，已覆盖模型后缀“low”）/)
+  // An unsupported depth is a warning, never a quiet downgrade.
+  assert.match(hintFor({ model: 'gemini-4-neon' }, 'max'), /不支持该档位.*直接拒绝且不降档/s)
+  assert.match(hintFor({ model: 'gemini-4-neon-max' }, ''), /不被 AntiGravity 支持.*直接拒绝且不降档/s)
+})
+
+test('the live setup of a base model with a global depth shows that exact depth', () => {
+  const config = readConfig({
+    externalAgents: {
+      effortLevel: 'xhigh',
+      designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon' },
+      reviewer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon' }
+    }
+  })
+  const section = buildTuiSection([], config, DISCOVERY)
+  const field = (path) => section.fields.find((item) => item.path.join('.') === path)
+  assert.equal(field('externalAgents.effortLevel').options.find((option) => option.value === 'xhigh').label, 'xhigh')
+  for (const role of ['designer', 'reviewer']) {
+    assert.match(field('externalAgents.' + role + '.model').hint, /推理档位：xhigh（来自全局 effortLevel）/, role)
+  }
+})
+
+test('a Claude role hint keeps its original wording', () => {
+  const config = readConfig({ externalAgents: { reviewer: { enabled: true, cli: 'claude', model: 'sonnet' } } })
+  const hint = buildTuiSection([], config, DISCOVERY).fields
+    .find((item) => item.path.join('.') === 'externalAgents.reviewer.model').hint
+  assert.equal(hint, '切换 CLI 不会改写模型；清单里没有的已保存值会原样保留，执行时按原值传递。')
 })
