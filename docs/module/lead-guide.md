@@ -153,7 +153,7 @@ flowchart TB
 - `externalAgents.designer` 与 `externalAgents.reviewer` 各自有 `enabled`、`cli`、`model`；改一个角色不会动另一个角色。
 - `cli` 只能取 `claude` 或 `antigravity`。切换 CLI 只改 `cli`，不清空 `model`；模型不属于新 CLI 时在设置页标出来，执行时按原值传递并明确失败。
 - AntiGravity 的模型按模型族分组，档位只列该族真实存在的那些；保存值是 `agy models` 里的完整模型 id，例如 `Gemini 4 Neon` + `High` 存成 `gemini-4-neon-high`。不存在的组合要重新选，插件不会替你换模型或换档位。
-- AntiGravity 的推理深度只看这个完整模型 id，不再另传推理档位；`externalAgents.effortLevel` 只对 Claude 生效，不会因为 Claude 的档位设置让 AntiGravity 失败。会话没公布模型选择项或清单里没有保存的模型时，任务在启动前明确失败，不会忽略模型、也不会换 CLI。
+- AntiGravity 在 ACP 会话里分别设置基础模型与 `thought_level`：完整模型 id 的档位后缀会拆开，`externalAgents.effortLevel` 非空时显式覆盖后缀，留空则用后缀或 ACP 原生档位。当前只接受 `low/medium/high/xhigh`，`max` 或未知档位会明确失败，不降档。模型与档位都要等回执确认，缺选择项、没有请求值或回执不一致都不会发任务，也不会换 CLI。
 - 发现不到 CLI、模型清单为空或路由失败时，保存值原样保留；这时不要以为配置被改写了。
 - 执行严格只读，失败只报错：不会静默改走另一个 CLI，也不会退回 DSH 子智能体。`external_agent_run` 仍只执行当前角色保存的那个 CLI。
 

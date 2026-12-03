@@ -206,12 +206,12 @@ Designer 与 Reviewer 各自选择本机 CLI，互不影响：
 
 - 两个 CLI 都由插件自动发现，不需要手填可执行文件路径；设置页同时显示安装状态和发现不到的原因。
 - AntiGravity 的模型来自 `agy models` 第一列的真实模型 id；设置页按模型族分组，档位只列该族真的有的那些，例如 `Gemini 4 Neon` + `High` 保存为 `gemini-4-neon-high`。不存在的组合会明确提示，不会换成别的模型。
-- AntiGravity 的推理深度只由这个完整模型 id 表达，会话不再协商额外的推理档位；`externalAgents.effortLevel` 只作用于 Claude，切到 AntiGravity 时不会转发过去，也不会因为 Claude 的档位设置让 AntiGravity 失败。
-- 保存的模型暂时不在清单里、清单为空或发现失败时，界面保留原字符串并标出来，执行时按原值传递。
-- 如果 AntiGravity 会话没有公布模型选择项，或公布的清单里没有保存的那个模型，任务在启动前就明确失败，既不忽略模型，也不会自动换通道。
-- 执行严格只读：AntiGravity 走 `agy acp --stdio`，插件在工具执行前逐个允许或拒绝，而且只选一次性的“允许这一次”，不会给出永久授权。读文件和搜索类工具放行；写、删、改、切换模式、未知工具以及所有 shell 命令一律拒绝——插件无法证明同名脚本或命令的真实来源，所以不用命令名当只读依据。Claude 仍用工具白名单加只读 bash 规则。
-- AntiGravity 的模型要等会话回执确认与保存的模型 id 完全一致才发任务；空模型不写配置，按会话自己报告的模型执行。会话没有公布模型选择项、回执没应用或值不一致，都在发任务前直接失败。
-- 进度 tab、任务视图和历史列表按事件里记录的实际 CLI 标出 Claude 或 AntiGravity，旧记录没有这个字段时按 Claude 显示。
+- AntiGravity 在 ACP 会话里把基础模型与 `thought_level` 分开设置：`gemini-4-neon-xhigh` 会拆成 `gemini-4-neon` + `xhigh`。`externalAgents.effortLevel` 对 Claude 和 AntiGravity 都生效，非空时显式覆盖模型后缀；AntiGravity 当前只接受 `low/medium/high/xhigh`，`max` 或未知档位会明确拒绝，不会降档。
+- 保存的模型暂时不在清单里、清单为空或发现失败时，界面保留原字符串并标出来，不擅自改写；执行时再按 ACP 实际公布的基础模型和档位分别校验。
+- 如果 AntiGravity 会话没有公布模型或 `thought_level` 选择项，或没有请求的模型/档位，任务在启动前就明确失败，既不忽略配置，也不会自动换通道。
+- 执行严格只读：AntiGravity 走 `agy acp --stdio`，插件在工具执行前逐个允许或拒绝，而且只选一次性的“允许这一次”，不会给出永久授权。读文件和搜索类工具放行；shell 只放行经过分词和逐程序、逐选项校验的只读白名单命令，重定向、串联、未知程序、写入及无法证明只读的命令一律拒绝。Claude 仍用工具白名单加只读 bash 规则。
+- 模型与推理档位要分别等 ACP 回执确认确实应用后才发任务；回执缺字段、模型漂移或档位不一致都在发任务前直接失败。空模型和空档位不改配置，按会话原生值执行。
+- 进度 tab、任务视图和历史列表按事件里记录的实际 CLI 标出 Claude 或 AntiGravity；无法识别时显示“外部 Agent”，不再默认写成 Claude。
 - 结果是 JSON 对象并再用调用方 schema 校验（host 侧 `ajv`）；失败只报错，不会改走另一个 CLI，也不会退回 DSH 子智能体。
 
 ## 版本要点

@@ -411,6 +411,8 @@ test('the reviewer task book names the three files, the rules and the result sha
   assert.ok(prompt.includes('只读'))
   assert.ok(prompt.includes('触发路径'))
   assert.ok(prompt.includes('checklist'))
+  assert.ok(prompt.includes('只要某条 checklist 答了 issue'))
+  assert.ok(prompt.includes('checkItem'))
   assert.ok(prompt.includes('id-leak'))
   assert.ok(prompt.includes('"resultPath":"C:/module/S01/results/S01-R2-review.json"'))
   assert.ok(prompt.includes('本任务书末尾「任务书指纹」那一行的值'))
@@ -629,6 +631,8 @@ test('the reviewer output schema accepts every checkItem the business rules allo
     incremental: false
   })
   assert.ok(prompt.includes('"checkItem": null'), prompt)
+  assert.ok(prompt.includes('只要某条 checklist 答了 issue'), prompt)
+  assert.ok(prompt.includes('不能空结果结束'), prompt)
   // A finding that names no checklist entry at all is still a legal answer.
   assert.equal(validate({ ...example, findings: [{ ...finding(null), checkItem: undefined }] }), true)
 })
