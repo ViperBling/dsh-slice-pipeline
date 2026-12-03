@@ -299,3 +299,59 @@ test('does not auto-open the Claude tab when autoOpen is disabled', async () => 
   exports.apply(ctx)
   assert.equal(opened, 0)
 })
+
+test('the progress panel and the tab name the executor from the run itself', async () => {
+  const { exports } = await loadClientHarness()
+  const ndjson = [
+    { v: 1, t: 'phase', phase: 'starting', label: '启动 AntiGravity', cli: 'antigravity' },
+    { v: 1, t: 'text', text: '看一下实现' },
+    { v: 1, t: 'done', status: 'completed', detail: 'ok', structured: { summary: 's' } }
+  ].map((event) => JSON.stringify(event)).join('\n') + '\n'
+  const tree = claudeTab(exports, ndjson)
+  const text = textOf(tree)
+  assert.ok(text.includes('AntiGravity'), 'the panel shows the executor the run reported')
+  assert.ok(text.includes('Claude reviewer') || text.includes('外部任务'), 'the user label stays visible')
+  assert.equal(text.includes('Claude · Claude reviewer'), false)
+})
+
+test('the startup placeholder names the executor the run reported', async () => {
+  const { exports } = await loadClientHarness()
+  const tabs = []
+  const job = {
+    id: 'claude-9', kind: 'claude', label: 'reviewer', status: 'running',
+    startedAt: Date.now() - 500, cli: 'antigravity'
+  }
+  const ndjson = JSON.stringify({ v: 1, t: 'phase', phase: 'starting', label: '启动 AntiGravity', cli: 'antigravity' }) + '\n'
+  const snapshot = { rows: { s1: [job] }, observed: { 'claude-9': { text: ndjson } } }
+  const jobs = {
+    state: { getSnapshot: () => snapshot, subscribe: () => () => {} },
+    watchRows: () => () => {}, observe: () => () => {}, kill: async () => true
+  }
+  const sidebar = {
+    registerTab(descriptor) { tabs.push(descriptor); return () => {} },
+    getSnapshot: () => ({ sessionId: 's1' }), subscribeState: () => () => {}, openTab() {}
+  }
+  const form = {
+    getSnapshot: () => ({ status: 'ready', revision: 1, value: {} }),
+    subscribe: () => () => {}, mutate: async () => true
+  }
+  const ctx = {
+    configForms: { get: () => form },
+    slots: { inject() {}, register() { return () => {} } },
+    remote: { session: { modelCatalog: async () => ({ groups: [] }) }, $on: () => () => {} },
+    on: () => () => {},
+    get(name) {
+      if (name === 'jobs') return jobs
+      if (name === 'betterSidebar') return sidebar
+      return undefined
+    },
+    inject(services, callback) {
+      callback({ betterSidebar: sidebar, jobs, effect(fn) { fn(); return () => {} } })
+    }
+  }
+  exports.apply(ctx)
+  const tree = tabs[0].component({ ctx, scope: { sessionId: 's1' }, visible: true })
+  const text = textOf(tree)
+  assert.ok(text.includes('启动 AntiGravity…'), text.includes('启动 Claude…') ? 'still showing Claude' : 'placeholder missing')
+  assert.equal(text.includes('启动 Claude…'), false, 'the placeholder follows the recorded CLI')
+})

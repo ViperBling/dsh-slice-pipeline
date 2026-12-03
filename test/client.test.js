@@ -247,3 +247,204 @@ test('legacy content note matches the TUI hint exactly', async () => {
   const { describeStoredPath } = (await loadClientHarness()).exports.helpers
   assert.equal(describeStoredPath({}, '# h').note, LEGACY_CONTENT_HINT)
 })
+
+const DISCOVERY_CANARY = 'canary-token-9f3a'
+const FAMILIES = [
+  {
+    id: 'gemini-4-neon',
+    label: 'Gemini 4 Neon',
+    defaultModelId: '',
+    tiers: [
+      { id: 'low', label: 'Low', value: 'gemini-4-neon-low' },
+      { id: 'high', label: 'High', value: 'gemini-4-neon-high' }
+    ]
+  },
+  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', defaultModelId: '', tiers: [{ id: 'low', label: 'Low', value: 'gemini-4-carbon-low' }] },
+  { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', defaultModelId: 'gemini-pro-orchestrator', tiers: [] },
+  { id: 'alpha', label: 'Alpha', defaultModelId: 'alpha', tiers: [{ id: 'low', label: 'Low', value: 'alpha-low' }] }
+]
+const DISCOVERY = {
+  claude: {
+    installed: true,
+    options: [{ value: '', label: 'Claude CLI 默认' }, { value: 'sonnet', label: 'sonnet → claude-sonnet-5-5' }],
+    current: { model: 'sonnet', envModel: '', aliases: { sonnet: '', opus: '', haiku: '' } },
+    problems: [],
+    token: DISCOVERY_CANARY
+  },
+  antigravity: {
+    installed: false,
+    options: [
+      { value: '', label: 'AntiGravity 默认模型' },
+      { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', oauth: DISCOVERY_CANARY }
+    ],
+    current: { model: '', secret: DISCOVERY_CANARY },
+    problems: ['config-missing'],
+    families: FAMILIES,
+    env: { AGY_TOKEN: DISCOVERY_CANARY }
+  }
+}
+
+test('each role writes only its own CLI, and a CLI change never touches the model', async () => {
+  const m = (await loadClientHarness()).mount({
+    externalAgents: {
+      designer: { enabled: true, cli: 'claude', model: 'sonnet' },
+      reviewer: { enabled: false, cli: 'antigravity', model: 'gemini-4-neon-high' }
+    }
+  })
+  assert.equal(m.byField('externalAgents.designer.cli').props.value, 'claude')
+  assert.equal(m.byField('externalAgents.reviewer.cli').props.value, 'antigravity')
+  m.byField('externalAgents.designer.cli').props.onChange({ target: { value: 'antigravity' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['externalAgents', 'designer', 'cli'], value: 'antigravity' }])
+  m.byField('externalAgents.reviewer.cli').props.onChange({ target: { value: 'claude' } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['externalAgents', 'reviewer', 'cli'], value: 'claude' }])
+  m.byField('externalAgents.reviewer.enabled').props.onChange({ target: { checked: true } })
+  await settle()
+  assert.deepEqual(m.mutations.at(-1), [{ op: 'set', path: ['externalAgents', 'reviewer', 'enabled'], value: true }])
+  // Only CLI/enabled fields were written: the model strings were never cleared.
+  for (const ops of m.mutations) {
+    for (const op of ops) assert.equal(op.path.includes('model'), false, JSON.stringify(op))
+  }
+})
+
+test('both CLIs always stay selectable, and an uninstalled one is only marked', async () => {
+  const { externalCliChoices, describeExternalChannel } = (await loadClientHarness()).exports.helpers
+  assert.deepEqual(externalCliChoices(DISCOVERY), [
+    { value: 'claude', label: 'Claude Code（已安装）' },
+    { value: 'antigravity', label: 'AntiGravity（未安装）' }
+  ])
+  assert.match(describeExternalChannel(DISCOVERY, 'antigravity'), /未安装；未找到 CLI 配置文件/)
+  assert.match(describeExternalChannel(DISCOVERY, 'claude'), /已安装/)
+  assert.match(describeExternalChannel(null, 'claude'), /发现结果不可用/)
+})
+
+test('a saved model survives an empty or unknown model list', async () => {
+  const { buildClaudeModelChoices, buildAntiGravityModelState } = (await loadClientHarness()).exports.helpers
+  assert.deepEqual(buildClaudeModelChoices(DISCOVERY, 'gone-model').at(-1), {
+    value: 'gone-model', label: 'gone-model（当前保存值，未检测到）'
+  })
+  const detected = buildAntiGravityModelState(DISCOVERY, 'gemini-4-neon-high')
+  assert.equal(detected.detected, true)
+  assert.equal(detected.familyId, 'gemini-4-neon')
+  assert.equal(detected.tierId, 'high')
+  const unknown = buildAntiGravityModelState(DISCOVERY, 'gemini-4-gone-high')
+  assert.equal(unknown.detected, false)
+  assert.equal(unknown.familyId, '__saved__')
+  assert.match(unknown.notice, /gemini-4-gone-high/)
+  assert.equal(unknown.familyChoices.at(-1).label, 'gemini-4-gone-high（当前保存值，未检测到）')
+  const empty = buildAntiGravityModelState({ antigravity: { installed: true, options: [], families: [], problems: [] } }, 'x-high')
+  assert.equal(empty.available, false)
+  assert.equal(empty.detected, false)
+})
+
+test('the settings mapping matches the host mapping for the same family and depth', async () => {
+  const { selectAntiGravityModelValue, antiGravityTierChoices, buildAntiGravityModelState } = (await loadClientHarness()).exports.helpers
+  const { mapAntiGravityModelSelection } = await import('../lib/antigravity-model-map.js')
+  const state = buildAntiGravityModelState(DISCOVERY, '')
+  for (const family of FAMILIES) {
+    const tiers = antiGravityTierChoices(state, family.id)
+    for (const tier of ['', ...tiers.choices.map((choice) => choice.value)]) {
+      const client = selectAntiGravityModelValue(FAMILIES, family.id, tier)
+      const host = mapAntiGravityModelSelection(FAMILIES, { familyId: family.id, tier })
+      assert.equal(client.ok, host.ok, family.id + '/' + tier)
+      if (host.ok === true) assert.equal(client.value, host.value, family.id + '/' + tier)
+      else assert.equal(client.message, host.message, family.id + '/' + tier)
+    }
+  }
+  assert.deepEqual(selectAntiGravityModelValue(FAMILIES, 'gemini-4-neon', 'high'), { ok: true, value: 'gemini-4-neon-high' })
+  assert.equal(selectAntiGravityModelValue(FAMILIES, 'gemini-4-carbon', 'xhigh').ok, false)
+  assert.deepEqual(selectAntiGravityModelValue(FAMILIES, 'gemini-pro-orchestrator', ''), { ok: true, value: 'gemini-pro-orchestrator' })
+  assert.equal(selectAntiGravityModelValue(FAMILIES, '', '').value, '')
+})
+
+test('credentials or extra fields in the discovery payload never reach the interface text', async () => {
+  const helpers = (await loadClientHarness()).exports.helpers
+  const rendered = JSON.stringify([
+    helpers.externalCliChoices(DISCOVERY),
+    helpers.describeExternalChannel(DISCOVERY, 'claude'),
+    helpers.describeExternalChannel(DISCOVERY, 'antigravity'),
+    helpers.buildClaudeModelChoices(DISCOVERY, 'sonnet'),
+    helpers.buildAntiGravityModelState(DISCOVERY, 'gemini-4-neon-high').familyChoices,
+    helpers.buildAntiGravityModelState(DISCOVERY, 'gone-high').familyChoices
+  ])
+  assert.equal(rendered.includes(DISCOVERY_CANARY), false)
+  assert.equal(rendered.includes('oauth'), false)
+  assert.equal(rendered.includes('AGY_TOKEN'), false)
+})
+
+test('switching model family keeps the depth the target really has and never replaces it silently', async () => {
+  const { nextAntiGravitySelection } = (await loadClientHarness()).exports.helpers
+  // The target family has the same depth: the selection follows it.
+  assert.deepEqual(nextAntiGravitySelection(FAMILIES, 'high', 'gemini-4-neon'), {
+    write: 'gemini-4-neon-high', tier: 'high', message: ''
+  })
+  // The target family does not have that depth: nothing is written.
+  const missing = nextAntiGravitySelection(FAMILIES, 'high', 'gemini-4-carbon')
+  assert.equal(missing.write, null)
+  assert.equal(missing.tier, null, 'the depth has to be chosen again')
+  assert.match(missing.message, /没有“high”档位/)
+  // A family without depth is only itself, so its own model id is written.
+  assert.deepEqual(nextAntiGravitySelection(FAMILIES, 'high', 'gemini-pro-orchestrator'), {
+    write: 'gemini-pro-orchestrator', tier: '', message: ''
+  })
+  // The "saved value, not detected" placeholder never writes anything.
+  assert.deepEqual(nextAntiGravitySelection(FAMILIES, 'high', '__saved__'), { write: null, tier: null, message: '' })
+})
+
+test('an explicitly chosen "no depth" follows the target family when it has a base model', async () => {
+  const { nextAntiGravitySelection } = (await loadClientHarness()).exports.helpers
+  // The user picked "no depth" and the target family really lists that model.
+  assert.deepEqual(nextAntiGravitySelection(FAMILIES, '', 'alpha'), { write: 'alpha', tier: '', message: '' })
+  // The target family has no such model: nothing is written and a depth is asked for.
+  const asked = nextAntiGravitySelection(FAMILIES, '', 'gemini-4-carbon')
+  assert.equal(asked.write, null)
+  assert.equal(asked.tier, null)
+  assert.match(asked.message, /没有不带档位的模型/)
+  // A family switch where no depth is chosen yet never writes anything.
+  const pending = nextAntiGravitySelection(FAMILIES, null, 'gemini-4-neon')
+  assert.equal(pending.write, null)
+  assert.equal(pending.tier, null)
+  assert.match(pending.message, /请先为该模型族选择推理档位/)
+})
+
+test('a committed model edit stops the draft from replaying later', async () => {
+  const { consumeModelDraft, pendingModelWrite } = (await loadClientHarness()).exports.helpers
+  const drafts = { designer: 'draft-a', reviewer: 'keep-me' }
+  const afterCommit = consumeModelDraft(drafts, 'designer')
+  assert.deepEqual(afterCommit, { reviewer: 'keep-me' })
+  // After the commit the field follows the new saved value instead of the draft.
+  assert.equal(pendingModelWrite('updated-b', afterCommit.designer), null)
+  assert.deepEqual(consumeModelDraft({}, 'designer'), {})
+  const untouched = { designer: 'other' }
+  assert.equal(consumeModelDraft(untouched, 'reviewer'), untouched)
+})
+
+test('a hand-edited model field saves only a real change', async () => {
+  const { pendingModelWrite } = (await loadClientHarness()).exports.helpers
+  assert.equal(pendingModelWrite(' neon-high ', undefined), null, 'an untouched field never writes')
+  assert.equal(pendingModelWrite(' neon-high ', ' neon-high '), null, 'no edit means no write')
+  assert.equal(pendingModelWrite('neon-high', ' neon-high '), null, 'the same value is not rewritten')
+  assert.equal(pendingModelWrite('neon-high', ' gemini-4-neon-high '), 'gemini-4-neon-high')
+  assert.equal(pendingModelWrite('', 'gemini-4-neon-high'), 'gemini-4-neon-high')
+})
+
+test('an untouched empty-list model input does not rewrite the saved value', async () => {
+  const m = (await loadClientHarness()).mount({
+    externalAgents: { designer: { enabled: true, cli: 'antigravity', model: ' neon-high ' } }
+  })
+  const field = m.byField('externalAgents.designer.model')
+  assert.ok(field, 'the hand-edit control renders while no list is available')
+  assert.equal(typeof field.props.onChange, 'function', 'the control is editable')
+  field.props.onBlur({ target: { value: ' neon-high ' } })
+  await settle()
+  assert.deepEqual(m.mutations, [], 'blurring without a change writes nothing')
+})
+
+test('progress and history name the executor instead of relying on the user label', async () => {
+  const { cliBadge } = (await loadClientHarness()).exports.helpers
+  assert.equal(cliBadge('antigravity'), 'AntiGravity')
+  assert.equal(cliBadge('claude'), 'Claude')
+  assert.equal(cliBadge(undefined), 'Claude', 'old records without a CLI read as Claude')
+  assert.equal(cliBadge('something-else'), 'Claude')
+})

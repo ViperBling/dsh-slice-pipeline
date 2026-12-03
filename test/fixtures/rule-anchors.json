@@ -19,6 +19,7 @@
   {"anchor": "wait_agent", "files": ["shared/agent-dispatch.md", "global-agents-entry.md"]},
   {"anchor": "禁止作为首行", "files": ["diagrams/standard.md"]},
   {"anchor": "先勘察后讨论", "files": ["module/designer-guide.md", "global-agents-entry.md"]},
+  {"anchor": "快照会把仓库里认出来的模块目录整段排除在外", "files": ["module/actions.md"]},
   {"anchor": "退回和后来的改动冲突时 ok: false、needsUser: true，工作区和 module.json 都不动", "files": ["module/actions.md"]},
   {"anchor": "退回后不能重新开工", "files": ["module/actions.md"]}
 ]

@@ -99,7 +99,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 | `convergenceReminderMinutes` | 20 | 派出 Designer / Reviewer 后多少分钟没交回就提醒 Lead 问一句；0 关闭 |
 | `reviewStandard` | `docs/review/review-standard.md` | 单独审查时给审查者的指南 |
 | `modules.<模块>.enabled` | true | 是否加载对应 Skill |
-| `externalAgents.*` | 关闭 | 本机 Claude Code 外部通道；这一版模块流程不走外部通道 |
+| `externalAgents.<角色>.*` | 关闭 | 两个外部角色各自保存 `enabled` / `cli`（`claude` 或 `antigravity`）/ `model`；开了的那个角色在切片流程里改走本机 CLI |
 
 ### 设置入口
 
@@ -155,7 +155,10 @@ dsh-slice-pipeline/
 │  ├─ skills.js             # Skill 发现与加载
 │  ├─ tui.js                # dsh-tui 设置分区
 │  ├─ review-package.js     # patch 解析小工具（stripCr、diffHeaderPath、parsePatchStats）
-│  ├─ external-agent.js     # external_agent_run 工具 + 进度事件
+│  ├─ external-agent.js     # external_agent_run 工具 + 进度事件 + 按角色选执行器
+│  ├─ external-cli-discovery.js  # 双 CLI 自动发现、故障隔离与白名单投影
+│  ├─ antigravity-cli.js    # AntiGravity 发现、模型清单与只读 ACP runner
+│  ├─ antigravity-model-map.js    # 模型族 / 推理档位归纳（host、tui、设置页共用）
 │  ├─ claude-sdk.js         # Claude Agent SDK 惰性安装与只读 one-shot runner
 │  ├─ tool-schema.js        # 参数 / 输出 schema 方言转换
 │  └─ slice-module/         # 模块工具本体
@@ -191,8 +194,29 @@ dsh-slice-pipeline/
    └─ shared/               # 语言规范、派发协作、外部 CLI 排错
 ```
 
+## 外部 Agent 通道
+
+Designer 与 Reviewer 各自选择本机 CLI，互不影响：
+
+| 项 | 取值 | 说明 |
+| :--- | :--- | :--- |
+| `externalAgents.<角色>.enabled` | true / false | 该角色是否允许直接调用 `external_agent_run` |
+| `externalAgents.<角色>.cli` | `claude` / `antigravity` | 只影响该角色；切换不清空模型 |
+| `externalAgents.<角色>.model` | 模型 id | 留空 = 用该 CLI 的原生默认模型 |
+
+- 两个 CLI 都由插件自动发现，不需要手填可执行文件路径；设置页同时显示安装状态和发现不到的原因。
+- AntiGravity 的模型来自 `agy models` 第一列的真实模型 id；设置页按模型族分组，档位只列该族真的有的那些，例如 `Gemini 4 Neon` + `High` 保存为 `gemini-4-neon-high`。不存在的组合会明确提示，不会换成别的模型。
+- AntiGravity 的推理深度只由这个完整模型 id 表达，会话不再协商额外的推理档位；`externalAgents.effortLevel` 只作用于 Claude，切到 AntiGravity 时不会转发过去，也不会因为 Claude 的档位设置让 AntiGravity 失败。
+- 保存的模型暂时不在清单里、清单为空或发现失败时，界面保留原字符串并标出来，执行时按原值传递。
+- 如果 AntiGravity 会话没有公布模型选择项，或公布的清单里没有保存的那个模型，任务在启动前就明确失败，既不忽略模型，也不会自动换通道。
+- 执行严格只读：AntiGravity 走 `agy acp --stdio`，插件在工具执行前逐个允许或拒绝，而且只选一次性的“允许这一次”，不会给出永久授权。读文件和搜索类工具放行；写、删、改、切换模式、未知工具以及所有 shell 命令一律拒绝——插件无法证明同名脚本或命令的真实来源，所以不用命令名当只读依据。Claude 仍用工具白名单加只读 bash 规则。
+- AntiGravity 的模型要等会话回执确认与保存的模型 id 完全一致才发任务；空模型不写配置，按会话自己报告的模型执行。会话没有公布模型选择项、回执没应用或值不一致，都在发任务前直接失败。
+- 进度 tab、任务视图和历史列表按事件里记录的实际 CLI 标出 Claude 或 AntiGravity，旧记录没有这个字段时按 Claude 显示。
+- 结果是 JSON 对象并再用调用方 schema 校验（host 侧 `ajv`）；失败只报错，不会改走另一个 CLI，也不会退回 DSH 子智能体。
+
 ## 版本要点
 
 - **0.14.0**：改成模块流程。① 工具从 `slice_pipeline_run` 换成 `slice_module`，按 `action` 区分模块级和 Slice 级动作；状态只在模块目录的 `module.json` 里，跨会话有效。② 六个 Skill 收成三个：`slice-module`、`slice-review`、`slice-diagrams`。③ 任务书和指纹由插件生成，Lead 只转发三行派发消息；子智能体不调用工具。④ 每个 Slice 由插件拍基线快照、生成 patch、做编号检查并运行编译测试；审查按侧重分档，修复轮由 🔴 和必须修的问题触发，预算到上限就停下。⑤ 设置页新增模块根目录、审查分档、侧重规则、预算、快照提醒、P4 白名单、用语词表；删掉旧的阶段、修订轮数和执行方式设置。⑥ 一个 Slice 的改动可以整份退回（`revert`）；设计确认和检查时会提示同一个工作区里其他模块改过的同一批文件；Git 之外还能用 P4 工作区（模块 CL、多工作区、外部编译证据）。⑦ 默认使用子智能体团队，团队模式没开时插件自动打开。
+- **0.14.0 外部通道（同版本内补齐）**：Designer 与 Reviewer 可各自选择 Claude Code 或 AntiGravity；新增双 CLI 自动发现路由 `/plugins/dsh-slice-pipeline/external-cli-discovery`，按模型族与推理档位归纳 AntiGravity 模型，AntiGravity 走 `agy acp --stdio` 的只读执行器并在 host 侧用 `ajv` 校验结构化结果；进度、结果文件和历史记录标出实际 CLI。切片流程也已接通：Designer 与 Reviewer 各自按角色设置走外部 CLI，`slice-start` / `review-render` 直接给出可原样转交的 `external_agent_run` 参数，结果由 `design-ingest` / `review-ingest` 收件；每次派发有独立目录、任务书指纹和宿主写的收件凭据，失败只报错不换路；Tasker、修复和下一段仍走内置子智能体。
 - **0.13**：Lead 只负责分发；设计与切片说明由 designer 同轮产出，任务书和结果都走文件路径。
 - **0.12**：Designer / Reviewer 可切到本机 Claude Code；外部执行严格只读、失败不降级。

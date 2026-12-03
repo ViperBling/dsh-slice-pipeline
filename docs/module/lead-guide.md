@@ -146,7 +146,29 @@ flowchart TB
 | `convergenceReminderMinutes` | 20 | 派出 Designer / Reviewer 后多少分钟没交回就提醒 Lead 问一句；0 关闭 |
 | `reviewStandard` | `docs/review/review-standard.md` | 单独审查时给审查者的指南路径 |
 | `modules.<模块>.enabled` | true | 是否加载对应 Skill |
-| `externalAgents.*` | 关闭 | 本机 Claude Code 外部通道；这一版模块流程不走外部通道 |
+| `externalAgents.<角色>.*` | 关闭 | 两个外部角色各自保存 `enabled` / `cli`（`claude` 或 `antigravity`）/ `model`；开了的那个角色在切片流程里改走本机 CLI |
+
+## 8.1 外部 CLI 的两个角色
+
+- `externalAgents.designer` 与 `externalAgents.reviewer` 各自有 `enabled`、`cli`、`model`；改一个角色不会动另一个角色。
+- `cli` 只能取 `claude` 或 `antigravity`。切换 CLI 只改 `cli`，不清空 `model`；模型不属于新 CLI 时在设置页标出来，执行时按原值传递并明确失败。
+- AntiGravity 的模型按模型族分组，档位只列该族真实存在的那些；保存值是 `agy models` 里的完整模型 id，例如 `Gemini 4 Neon` + `High` 存成 `gemini-4-neon-high`。不存在的组合要重新选，插件不会替你换模型或换档位。
+- AntiGravity 的推理深度只看这个完整模型 id，不再另传推理档位；`externalAgents.effortLevel` 只对 Claude 生效，不会因为 Claude 的档位设置让 AntiGravity 失败。会话没公布模型选择项或清单里没有保存的模型时，任务在启动前明确失败，不会忽略模型、也不会换 CLI。
+- 发现不到 CLI、模型清单为空或路由失败时，保存值原样保留；这时不要以为配置被改写了。
+- 执行严格只读，失败只报错：不会静默改走另一个 CLI，也不会退回 DSH 子智能体。`external_agent_run` 仍只执行当前角色保存的那个 CLI。
+
+### 外面的角色怎么跑一个 Slice
+
+Designer 或 Reviewer 开着外部 CLI 时，Lead 的步骤还是那几步，只是中间换了一个工具。
+
+1. `slice-start`（设计）和 `review-render`（审查）返回 `externalDispatch`，里面有 `cli` 和一份 `args`。把 `args` 原样交给 `external_agent_run`，一个字都不要改：里面的任务书路径、指纹、角色、Schema、工作目录和 `sliceDispatch` 都是插件登记过的，改了会在启动前被拒。
+2. 长任务用进度面板看，必要时取消；执行失败、超时或结果不对，都是**停下来由你决定什么时候重派**，不会自己换路。
+3. 成功返回的 `resultPath` 是唯一能收件的东西：设计传给 `design-ingest`，审查传给 `review-ingest`。不要自己拼路径、不要把别处的文件复制进派发目录——插件要核对这次派发的编号、任务书指纹、宿主写的收件凭据和文件内容，而且必须是那个返回文件本身（同一个目录同一个文件名，复制件、子目录副本和链接都不算），缺一条都不收，也不会推进状态或完成任务。收件要在发起这次派发的同一个会话里做；换了会话就重新派发。
+4. 收件成功后，插件以你的身份把这次派发对应的团队任务标完成；外部角色不用认领任务，也收不到任务编号。任务板当场没标上时返回里会写原因：再调一次 `design-ingest` / `review-ingest`（或 `status`）只补办这个任务的完成，结果不会重收，结论也不会重算。
+5. 要重派就明确再调一次派发动作：设计重新 `slice-start`，审查调 `review-render`（`reviewing` 里未收件的轮次会沿用原段、原轮次和原材料，只换新的派发编号和任务书）。每重派一次都占原派发预算，旧编号立刻作废。设置改过之后也一样，重新派发一次即可，插件不会拿旧参数追着新设置跑。
+6. 审查重派把预算用完时，Slice 停在预算停下，并标明这一轮**没有收到结果**；用户同意加次数后用 `resolve`，状态回到 `reviewing`，原来的问题、计数和审查记录都不动，接着调 `review-render`。
+
+内置路径不变：没开外部 CLI 的角色照旧用任务书加 `send_message`；Tasker 的实现、修复和下一段始终在内置子智能体里跑，审查发现的问题仍发给同一个 Tasker。
 
 ## 9. 换会话怎么接上
 

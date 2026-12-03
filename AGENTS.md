@@ -36,7 +36,7 @@
 | `lib/tool-schema.js` | 面向作者的 schema 方言 → 宿主规范 JSON Schema；注册时按声明类型归一模型送来的参数（`coerceArguments`） |
 | `lib/client.js` | 浏览器设置页与进度 tab（`MODULES`、角色键、旧别名在浏览器侧各有一份副本） |
 | `lib/tui.js` | dsh-tui 设置分区 |
-| `lib/slice-module/` | 模块工具本体：`tool.js`（动作表与参数）、`module-actions.js`（模块级动作）、`slice-actions.js`（Slice 流程动作）、`store.js`（`module.json` 读写）、`module-doc.js`（`module.md`）、`ids.js`、`leak.js`、`patch-order.js`、`snapshot-git.js`、`git.js`、`run-command.js`、`report.js`、`taskbook.js`、`board.js`、`dispatch-check.js`、`budget.js`、`focus.js`、`fs-utils.js`、`focus/`（侧重文件） |
+| `lib/slice-module/` | 模块工具本体：`tool.js`（动作表与参数）、`module-actions.js`（模块级动作）、`slice-actions.js`（Slice 流程动作）、`review-actions.js`（审查与续办）、`external-dispatch.js`（外部派发的目录、运行前核对与收件凭据）、`store.js`（`module.json` 读写）、`module-doc.js`（`module.md`）、`ids.js`、`leak.js`、`patch-order.js`、`snapshot-git.js`、`git.js`、`run-command.js`、`report.js`、`taskbook.js`、`board.js`、`dispatch-check.js`、`budget.js`、`focus.js`、`fs-utils.js`、`focus/`（侧重文件） |
 | `docs/` | 注入给 Skill 的规范；`docs/INDEX.md` 是索引，`docs/global-agents-entry.md` 是全局入口模板，`docs/module/` 是流程、动作和 Designer 指南 |
 | `skills/` | 3 个 Skill：`slice-module`、`slice-review`、`slice-diagrams` |
 
@@ -48,7 +48,8 @@
 - 插件不提交、不 `stash`、不 `checkout --`、不 `reset`；改动留在工作区，由用户提交。
 - 任务书写成文件并附加指纹（任务书正文 SHA-256 的前 12 位）；返回给 Lead 的只有路径和三行派发消息，不内联全文。
 - **默认使用子智能体团队**：团队模式没开时，派发类动作以 Lead（根会话）身份调用 `agentTeams.setEnabled(agent, true)` 自动打开，并在文字里写明；只有自动打开失败（调用方不是根会话、拿不到服务、调用报错）才停下提示用户。`status` 不自动打开，只在文字里提示。缺 `subagent` / `send_message` / 团队服务、模型参数不可选时停下说明，不降级。
-- 外部 Agent 严格只读：工具白名单只有 `Read`/`Grep`/`Glob`/`LS`/`NotebookRead`/`TodoWrite`，`Edit`/`Write` 被禁，bash 仅白名单命令；`settingSources: []`，不加载项目 `CLAUDE.md` / hooks。外部失败只报错，**不静默退回 DSH 路由**；这一版设计和审查不走外部通道（外部 Reviewer 开着会被拒绝）。
+- 外部 Agent 严格只读：工具白名单只有 `Read`/`Grep`/`Glob`/`LS`/`NotebookRead`/`TodoWrite`，`Edit`/`Write` 被禁，bash 仅白名单命令；`settingSources: []`，不加载项目 `CLAUDE.md` / hooks。外部失败只报错，**不静默退回 DSH 路由**。
+- 切片流程外部化：Designer 与 Reviewer 各自按角色设置可走 Claude Code 或 AntiGravity；`slice-start` / `review-render` 返回 `externalDispatch.args`，由 Lead 原样交给 `external_agent_run`；收件只认宿主写在派发目录里的收件凭据加 `design-ingest` / `review-ingest` 的核对（派发编号、会话、角色、CLI、模型、任务书指纹、当前段与轮次），缺任一份或指纹不符都不收。派发记录在 `slice.designDispatch` 与 `slice.reviews[].dispatch`；Tasker、修复和下一段始终内置，外部角色不认领团队任务（收件后由插件以 Lead 身份标完成）。
 - 编号泄漏：patch 新增行、新增文件名里禁止出现模块用过的 S / D 编号和 Slice 标题（`slice-leak`）。测试文件只豁免**字符串字面量里的 fixture 值**：测试名、注释、标识符照旧拦下；读不出 patch 的文件头时按生产文件扫描（fail-closed）。确有必要时由用户用 `decide` 加例外。
 - 配置里的文档字段是**路径**不是内容；内容型取值会回退到默认文件并给 warning。
 - 工具参数要能被任何模型协议调用：Claude（Anthropic Messages）按 schema 逐个解码，`type:'json'` 参数会以字符串到达；DeepSeek / GPT 等 OpenAI 风格送对象；部分模型会二次编码对象或把整数 / 布尔写成字符串。新增工具一律经 `toCanonicalDefinition` 注册（它包一层 `coerceArguments`），工具内部仍保留严格校验。

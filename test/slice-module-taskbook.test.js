@@ -5,8 +5,10 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  designerPrompt, dispatchHint, dispatchMessage, fixPrompt, reviewerPrompt, sha12, taskerPrompt, writeTaskBook
+  designerPrompt, dispatchHint, dispatchMessage, externalReviewerPrompt, externalSchemaOf, fixPrompt, reviewerPrompt,
+  sha12, taskerPrompt, writeTaskBook
 } from '../lib/slice-module/taskbook.js'
+import { compileAntiGravitySchema } from '../lib/antigravity-cli.js'
 import { codeExtensionsOf } from '../lib/slice-module/p4-rules.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
@@ -563,4 +565,70 @@ test('a Git workspace with an empty code extension list still gets a real scope 
   await writeFile(designPath, `${JSON.stringify({ ...design, scope: ['src/'] }, null, 2)}\n`, 'utf8')
   const ingested = await tool.execute({ action: 'design-ingest', moduleDir, sliceId: 'S01' }, exec)
   assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+})
+
+test('the implementation task book reads the design that was really accepted', () => {
+  const module = sampleModule()
+  const accepted = 'C:/work/module/S01/external-dispatch/dsp-1/design-dsp-1/design.md'
+  const prompt = taskerPrompt({
+    module,
+    slice: { ...module.slices[0], status: 'implementing', design: { ...module.slices[0].design, md: accepted } },
+    moduleDir: 'C:/work/module',
+    sliceDir: 'C:/work/module/S01',
+    implTaskId: 'task-1',
+    userQuote: '按设计做',
+    resultPath: 'C:/work/module/S01/results/S01-impl.json'
+  })
+  assert.ok(prompt.includes('`' + accepted + '`'), prompt)
+  assert.equal(prompt.includes('`C:/work/module/S01/design.md`'), false)
+  // A record from before the design path was kept still falls back to the fixed file.
+  const legacy = taskerPrompt({
+    module,
+    slice: { ...module.slices[0], status: 'implementing' },
+    moduleDir: 'C:/work/module',
+    sliceDir: 'C:/work/module/S01',
+    implTaskId: 'task-1',
+    userQuote: '按设计做',
+    resultPath: 'C:/work/module/S01/results/S01-impl.json'
+  })
+  assert.ok(legacy.includes('`C:/work/module/S01/design.md`'), legacy)
+})
+
+test('the reviewer output schema accepts every checkItem the business rules allow', async () => {
+  const validate = await compileAntiGravitySchema(externalSchemaOf('reviewer'))
+  const finding = (checkItem) => ({
+    severity: 'red',
+    category: 'bug',
+    file: 'lib/x.js',
+    line: 42,
+    issue: '现象',
+    impact: '影响',
+    fix: '建议',
+    evidence: '命令输出',
+    triggerPath: '传空值就崩',
+    checkItem
+  })
+  const example = {
+    checklist: [{ item: '第 1 个问题', answer: 'safe', note: '' }],
+    previous: [{ id: 'S01-R1-1', status: 'resolved', evidence: '改好了' }],
+    findings: [finding(null), finding(3), finding('第 1 个问题')],
+    unverifiable: []
+  }
+  assert.equal(validate(example), true, JSON.stringify(validate.errors))
+  // The task book shows exactly this shape, so the example cannot be stricter than the real check.
+  const prompt = externalReviewerPrompt({
+    module: sampleModule(),
+    slice: sampleModule().slices[0],
+    partId: 'S01',
+    round: 1,
+    commonPath: 'C:/plugin/docs/shared/review.md',
+    focusPath: 'C:/plugin/docs/focus/plugin-dev.md',
+    packagePath: 'C:/work/module/S01/reviews/S01-R1.md',
+    scope: ['lib/'],
+    reason: '只审这一轮新改的内容',
+    incremental: false
+  })
+  assert.ok(prompt.includes('"checkItem": null'), prompt)
+  // A finding that names no checklist entry at all is still a legal answer.
+  assert.equal(validate({ ...example, findings: [{ ...finding(null), checkItem: undefined }] }), true)
 })

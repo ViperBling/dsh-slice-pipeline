@@ -91,6 +91,7 @@ test('readClaudeModelOptions lists native aliases and resolved model ids', async
       }
     }))
     const catalog = readClaudeModelOptions({ CLAUDE_CONFIG_DIR: dir })
+    assert.equal(catalog.status, 'ready')
     const values = catalog.options.map((option) => option.value)
     assert.ok(values.includes(''))
     assert.ok(values.includes('sonnet'))
@@ -98,6 +99,24 @@ test('readClaudeModelOptions lists native aliases and resolved model ids', async
     assert.ok(values.includes('claude-opus-5-5'))
     assert.equal(catalog.options.some((option) => option.label.includes('must-not-leak')), false)
     assert.equal(catalog.current.aliases.opus, 'claude-opus-5-5')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Claude settings state separates a missing file from a broken one', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'claude-status-'))
+  try {
+    const missing = readClaudeModelOptions({ CLAUDE_CONFIG_DIR: dir })
+    assert.equal(missing.status, 'missing')
+    assert.deepEqual(missing.options.map((option) => option.value), [''])
+    assert.deepEqual(missing.current.aliases, { sonnet: '', opus: '', haiku: '' })
+    await writeFile(join(dir, 'settings.json'), '{ broken')
+    const invalid = readClaudeModelOptions({ CLAUDE_CONFIG_DIR: dir })
+    assert.equal(invalid.status, 'invalid')
+    assert.deepEqual(invalid.current, { model: '', envModel: '', aliases: { sonnet: '', opus: '', haiku: '' } })
+    await writeFile(join(dir, 'settings.json'), '["not", "an", "object"]')
+    assert.equal(readClaudeModelOptions({ CLAUDE_CONFIG_DIR: dir }).status, 'invalid')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

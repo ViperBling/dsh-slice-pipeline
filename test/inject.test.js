@@ -57,7 +57,7 @@ test('config summary lists every user-editable setting', () => {
   assert.ok(summary.includes('- 快照库提醒：超过 500 MB'))
   assert.ok(summary.includes('- P4 代码文件扩展名：.cs .shader .hlsl .cginc .compute .asmdef .asmref'))
   assert.ok(summary.includes('- 用语检查词表：20 个词'))
-  assert.ok(summary.includes('- 外部 Agent：designer 关、reviewer 关（这一版开着会停下）'))
+  assert.ok(summary.includes('- 外部 Agent：designer 关（claude）、reviewer 关（claude）（关着就走内置子智能体）'))
   assert.ok(summary.includes('- 催促提醒：20 分钟'))
 })
 
@@ -86,8 +86,19 @@ test('config summary reflects edited settings', () => {
   assert.ok(summary.includes('- 快照库提醒：不提醒'))
   assert.ok(summary.includes('- P4 代码文件扩展名：.lua'))
   assert.ok(summary.includes('- 用语检查词表：2 个词'))
-  assert.ok(summary.includes('- 外部 Agent：designer 开、reviewer 关（这一版开着会停下）'))
+  assert.ok(summary.includes('- 外部 Agent：designer 开（claude）、reviewer 关（claude）（开着的那一步走本机 CLI，结果由插件收件）'))
   assert.ok(summary.includes('- 催促提醒：关闭'))
+})
+
+test('config summary names the CLI each external role is saved to', () => {
+  const summary = renderConfigSummary(readConfig({
+    externalAgents: {
+      designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon-high' },
+      reviewer: { enabled: false, cli: 'claude' }
+    }
+  })).join('\n')
+  assert.ok(summary.includes('- 外部 Agent：designer 开（antigravity）、reviewer 关（claude）（开着的那一步走本机 CLI，结果由插件收件）'))
+  assert.equal(summary.includes('claude（claude）'), false)
 })
 
 test('config summary reports a malformed module root', () => {

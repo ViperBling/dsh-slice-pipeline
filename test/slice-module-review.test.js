@@ -353,7 +353,7 @@ test('the review refuses to start when the work tree changed after the check', a
   )
 })
 
-test('the review stops when external reviewer routing is switched on', async (t) => {
+test('the review stops when the external reviewer tool is not visible', async (t) => {
   const world = await setupWorld(t)
   const tool = makeTool({
     teams: world.teams,
@@ -373,7 +373,7 @@ test('the review stops when external reviewer routing is switched on', async (t)
   const rendered = await tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
   assert.equal(rendered.ok, false)
   assert.equal(rendered.needsUser, true)
-  assert.match(rendered.reason, /还不支持外部 Reviewer/)
+  assert.match(rendered.reason, /缺少工具 external_agent_run/)
   assert.equal((await readModule(world.moduleDir)).slices[0].status, 'checked')
 })
 
