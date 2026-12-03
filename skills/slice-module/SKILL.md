@@ -44,6 +44,14 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 - 补信息、修复轮都用 `send_message` 发给同一个子智能体；修复轮不要重新 `subagent` 同名。
 - Designer 和 Reviewer 派出后，按 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）到点用 `send_message` 问一下进展。
 
+## 外部 CLI 的两个角色
+
+- `externalAgents.designer` 或 `externalAgents.reviewer` 开着外部 CLI 时，那一步不派 `subagent`：`slice-start` / `review-render` 会返回 `externalDispatch.cli` 和一份 `args`，把 `args` 原样交给 `external_agent_run`。
+- 成功返回的 `resultPath` 是唯一能收件的东西：设计交给 `design-ingest`，审查交给 `review-ingest`。不要自己拼路径、不要复制文件、不要改任务书；目录外、别轮、已收件、没有宿主凭据的结果都不收。
+- 外部角色不认领任务：插件收件成功后以你的身份把这次派发对应的团队任务标完成。
+- 失败、超时、取消、设置改了或结果无效都只报错，不会自动换 CLI，也不会退回内置子智能体；什么时候重派由人决定，重派会换新派发编号并让旧编号作废。
+- Tasker 的实现、修复和下一段始终走内置子智能体；外部审查发现的问题也发给同一个 Tasker。
+
 ## 什么时候停下问用户
 
 - 契约要变（接口、行为或非目标），或审查发现必须改契约。

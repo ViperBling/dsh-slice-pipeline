@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
-  Config, ROLE_KEYS, DEFAULT_ROUTE, DEFAULT_REVIEW_STANDARD_PATH,
+  Config, ROLE_KEYS, DEFAULT_ROUTE, EXTERNAL_CLI_KEYS, DEFAULT_REVIEW_STANDARD_PATH,
   DEFAULT_CONVERGENCE_REMINDER_MINUTES, DEFAULT_AI_OUT_ROOT, REVIEW_TIER_KEYS, DEFAULT_REVIEW_TIERS,
   FOCUS_RULE_PATTERN, DEFAULT_FOCUS_RULES, DEFAULT_BUDGET, DEFAULT_SNAPSHOT_WARN_MB,
   DEFAULT_P4_CODE_EXTENSIONS, DEFAULT_PLAIN_WORDS, LEGACY_REVIEW_STANDARD_ALIASES, INDEX_PATH,
@@ -181,6 +181,17 @@ test('exported role, route and document constants match the contract', () => {
   assert.equal(DEFAULT_SNAPSHOT_WARN_MB, 500)
   assert.deepEqual(DEFAULT_P4_CODE_EXTENSIONS, ['.cs', '.shader', '.hlsl', '.cginc', '.compute', '.asmdef', '.asmref'])
   assert.equal(DEFAULT_PLAIN_WORDS.length, 20)
+})
+
+test('external role settings accept both CLIs and keep their old defaults', () => {
+  assert.deepEqual(EXTERNAL_CLI_KEYS, ['claude', 'antigravity'])
+  const defaults = readConfig(Config({}))
+  assert.deepEqual(defaults.externalAgents.designer, { enabled: false, cli: 'claude', model: '' })
+  assert.deepEqual(defaults.externalAgents.reviewer, { enabled: false, cli: 'claude', model: '' })
+  const chosen = readConfig(Config({ externalAgents: { designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon-high' } } }))
+  assert.deepEqual(chosen.externalAgents.designer, { enabled: true, cli: 'antigravity', model: 'gemini-4-neon-high' })
+  assert.deepEqual(chosen.externalAgents.reviewer, { enabled: false, cli: 'claude', model: '' })
+  assert.throws(() => Config({ externalAgents: { designer: { cli: 'gemini' } } }), /cli/)
 })
 
 test('parseFocusRule splits a glob and a focus name', () => {

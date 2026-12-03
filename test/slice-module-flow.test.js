@@ -338,7 +338,7 @@ test('a missing subagent tool or hidden model parameters stop the dispatch', asy
   })
   const externalResult = await external.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
   assert.equal(externalResult.ok, false)
-  assert.match(externalResult.reason, /还不支持外部 Designer/)
+  assert.match(externalResult.reason, /缺少工具 external_agent_run/)
 
   const module = await readModule(world.moduleDir)
   assert.equal(module.slices[0].status, 'planned')

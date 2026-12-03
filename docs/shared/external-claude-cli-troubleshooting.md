@@ -141,3 +141,23 @@ Copy-Item 'C:\Users\songtao\.claude\settings.json.bak-20261118-120924' 'C:\Users
 - `effortLevel`：映射到 Claude Agent SDK `effort`，取值 `low/medium/high/xhigh/max`；省略时用 native settings 或模型默认。
 - `showThinkingSummaries`：默认 `true`，映射到 SDK `settings.showThinkingSummaries`；这是官方 `showThinkingSummaries` 设置，不是伪造 thinking。
 - 插件设置页也可配置默认的“外部 CLI effort”和“显示 thinking summaries”。
+
+## 切片派发被拒时看什么
+
+Designer 或 Reviewer 走外部 CLI 时，`slice-start` / `review-render` 会给出一份可以直接转交的参数，`design-ingest` / `review-ingest` 负责收件。下面是常见的拒绝原因和看哪里：
+
+| 提示 | 原因 | 怎么办 |
+| :--- | :--- | :--- |
+| 任务书被改过 / 指纹不一致 | 任务书文件被编辑过，或者转交时换了 `promptSha12` | 不要手改任务书；重新调用派发动作拿一份新的 |
+| 只能执行一次 | 同一个派发编号已经跑过一次 | 要重跑就重新派发，旧编号作废 |
+| 设置改过了 / 模型不是这次派发登记的取值 | 派发之后改了角色设置或另传了模型 | 重新派发一次，不要拿旧参数追新设置 |
+| 没有宿主写的收件凭据 / 外部结果不在这次派发目录里 | 结果来自别处、手工复制或普通直接调用 | 只用这次 `external_agent_run` 成功返回的 `resultPath` |
+| 已经收过件了 | 同一次派发已经交过一份结果 | 要再交一份就先重新派发 |
+| 审查结果不完整 / 设计稿校验不通过 | 回答缺字段或条数对不上，或者外部设计稿要求拆分 | 把原因原样发回同一个外部角色让它改，但那一次派发已经用过：改完必须先重新 `review-render` 或 `slice-start` 派一次，用新参数跑完，再拿新的 `resultPath` 收件；内置角色仍可让同一个子智能体直接补交 |
+
+说明：
+
+- 这不是外部执行的硬超时。超时、取消和进程退出只报错，插件不会自动改走另一个 CLI，也不会退回 DSH 子智能体。
+- 派发失败、结果无效或指纹不对时，重派必须由人明确再调一次派发动作，每次占原派发预算。外部结果一旦执行过就不会再收第二次：无效结果、要求拆分的设计、改过 CLI 或模型的设置，都只有「重新派发」这一条恢复路径；内置角色的交付是固定文件，改完让同一个子智能体再交一次即可。
+- 审查重派把预算用完时，Slice 会停在预算停下并标明这一轮没有收到结果；用户同意加次数后用 `resolve` 恢复，不会凭空写审查结论。
+- 进度、结果文件和历史记录按事件里记录的实际 CLI 标出 Claude 或 AntiGravity；历史只在本会话可见。

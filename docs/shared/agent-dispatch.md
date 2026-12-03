@@ -28,6 +28,8 @@
 5. **修复轮**：`review-ingest` 给出修复任务书后，用 `send_message` 发给**同一个** Tasker；不要重新 `subagent` 同名。
 6. **要打断**：`interrupt_agent`；打断后要它继续做，仍用 `send_message`。
 
+这一份协议只管**内置子智能体**。Designer 或 Reviewer 开着外部 CLI 时，那一步不用 `subagent`、也不用三行消息：派发类动作会额外返回 `externalDispatch`（`cli` 和 `args`），把 `args` 原样交给 `external_agent_run`，它成功返回的 `resultPath` 才是收件用的东西（设计交给 `design-ingest`，审查交给 `review-ingest`）。外部角色不在团队任务板上认领任务，收件成功后由插件以 Lead 身份把这次派发的任务标完成；失败、取消或结果无效都只报错，重派由人明确再调一次派发动作。Tasker、修复轮和下一段始终走内置子智能体。
+
 ## 名字与生命周期
 
 - 建议命名：`designer-<sliceId 小写>`、`tasker-<sliceId 小写>`、`reviewer-<sliceId 小写>-r<轮次>`。

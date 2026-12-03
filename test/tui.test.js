@@ -33,7 +33,9 @@ test('root keeps roles, the module-flow settings and the convergence reminder; r
     'reviewTiers.standard.route', 'reviewTiers.standard.effort',
     'reviewTiers.light.route', 'reviewTiers.light.effort',
     'focusDir', 'focusRules', 'p4CodeExtensions', 'plainWords',
-    'externalAgents.timeoutMinutes', 'externalAgents.firstResponseTimeoutMinutes'
+    'externalAgents.timeoutMinutes', 'externalAgents.firstResponseTimeoutMinutes',
+    'externalAgents.designer.enabled', 'externalAgents.designer.cli', 'externalAgents.designer.model',
+    'externalAgents.reviewer.enabled', 'externalAgents.reviewer.cli', 'externalAgents.reviewer.model'
   ])
   assert.equal(section.fields.find((field) => field.path.join('.') === 'reviewStandard').group, 'review')
 })
@@ -137,6 +139,33 @@ test('root role select keeps an unknown current route visible and handles no opt
   assert.deepEqual(emptyField.options, [{ value: '', label: '（未检测到可用 provider/model）' }])
 })
 
+const DISCOVERY = {
+  claude: {
+    installed: true,
+    options: [{ value: '', label: 'Claude CLI 默认' }, { value: 'sonnet', label: 'sonnet → claude-sonnet-5-5' }],
+    current: { model: 'sonnet', envModel: '', aliases: { sonnet: '', opus: '', haiku: '' } },
+    problems: []
+  },
+  antigravity: {
+    installed: true,
+    options: [{ value: '', label: 'AntiGravity 默认模型' }],
+    current: { model: '' },
+    problems: [],
+    families: [
+      {
+        id: 'gemini-4-neon',
+        label: 'Gemini 4 Neon',
+        defaultModelId: '',
+        tiers: [
+          { id: 'low', label: 'Low', value: 'gemini-4-neon-low' },
+          { id: 'high', label: 'High', value: 'gemini-4-neon-high' }
+        ]
+      },
+      { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', defaultModelId: 'gemini-pro-orchestrator', tiers: [] }
+    ]
+  }
+}
+
 function makeTuiContext() {
   const listeners = {}
   const ctx = {
@@ -162,7 +191,7 @@ test('re-registers on both update events and cleans up', async () => {
       return () => { disposed++ }
     }
   }
-  const dispose = registerTuiSettings(ctx, tuiSettings, () => readConfig({}))
+  const dispose = registerTuiSettings(ctx, tuiSettings, () => readConfig({}), { discover: async () => null })
   await settle()
   assert.equal(registered.length, 1)
   listeners['loader/volatile-update'].forEach((fn) => fn())
@@ -212,18 +241,23 @@ test('apply wires the native TUI settings seam with plain config', async () => {
         }
       })
     },
-    get: () => ({
-      listProviders: () => [{ id: 'provider', name: 'Provider' }],
-      listModels: async () => [{ id: 'model', name: 'Model' }],
-      resolveModelInfo: async () => ({ reasoning: { defaultEffort: 'max' } })
-    }),
+    get(name) {
+      // The section reads discovery through the host seam; a stub keeps the
+      // test away from the real CLIs on this machine.
+      if (name === 'externalCliDiscovery') return async () => DISCOVERY
+      return {
+        listProviders: () => [{ id: 'provider', name: 'Provider' }],
+        listModels: async () => [{ id: 'model', name: 'Model' }],
+        resolveModelInfo: async () => ({ reasoning: { defaultEffort: 'max' } })
+      }
+    },
     logger: { warn() {} }
   }
   await apply(ctx, { roles: { designer: { get: () => 'provider/model' } } })
   await settle()
   assert.equal(section.ns, 'dsh-slice-pipeline')
   assert.equal(section.title, 'Slice Pipeline')
-  assert.equal(section.fields.length, 28)
+  assert.equal(section.fields.length, 34)
   const designer = section.fields.find((field) => field.path.join('.') === 'roles.designer')
   assert.deepEqual(designer.options, [{ value: 'provider/model', label: 'Provider / Model · max' }])
   const focusRules = section.fields.find((field) => field.path.join('.') === 'focusRules')
@@ -233,4 +267,44 @@ test('apply wires the native TUI settings seam with plain config', async () => {
   assert.equal(disposed, 1)
   dispose()
   assert.equal(disposed, 2)
+})
+
+test('both roles carry their own CLI and model fields, and a saved model survives an unknown list', () => {
+  const config = readConfig({
+    externalAgents: {
+      designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon-high' },
+      reviewer: { enabled: false, cli: 'claude', model: 'not-in-any-list' }
+    }
+  })
+  const section = buildTuiSection([], config, DISCOVERY)
+  const field = (path) => section.fields.find((item) => item.path.join('.') === path)
+  assert.deepEqual(field('externalAgents.designer.cli').options, [
+    { value: 'claude', label: 'Claude Code（已安装）' },
+    { value: 'antigravity', label: 'AntiGravity（已安装）' }
+  ])
+  // AntiGravity models come from the shared family/tier mapping, never a fixed list.
+  assert.deepEqual(field('externalAgents.designer.model').options, [
+    { value: '', label: 'AntiGravity 默认模型' },
+    { value: 'gemini-4-neon-low', label: 'Gemini 4 Neon · Low' },
+    { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon · High' },
+    { value: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' }
+  ])
+  assert.equal(field('externalAgents.designer.enabled').kind, 'boolean')
+  // The Claude role keeps its saved string even when the probe does not list it.
+  assert.deepEqual(field('externalAgents.reviewer.model').options, [
+    { value: '', label: 'Claude CLI 默认' },
+    { value: 'sonnet', label: 'sonnet → claude-sonnet-5-5' },
+    { value: 'not-in-any-list', label: 'not-in-any-list（当前保存值，未检测到）' }
+  ])
+})
+
+test('without a discovery payload the section still renders and keeps every saved value', () => {
+  const config = readConfig({ externalAgents: { designer: { enabled: true, cli: 'antigravity', model: 'gemini-4-neon-high' } } })
+  const section = buildTuiSection([], config, null)
+  const field = (path) => section.fields.find((item) => item.path.join('.') === path)
+  assert.deepEqual(field('externalAgents.designer.cli').options.map((option) => option.value), ['claude', 'antigravity'])
+  assert.deepEqual(field('externalAgents.designer.model').options, [
+    { value: '', label: '（未检测到模型清单）' },
+    { value: 'gemini-4-neon-high', label: 'gemini-4-neon-high（当前保存值，未检测到）' }
+  ])
 })
