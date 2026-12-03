@@ -138,9 +138,9 @@ Copy-Item 'C:\Users\songtao\.claude\settings.json.bak-20261118-120924' 'C:\Users
 }
 ```
 
-- `effortLevel`：映射到 Claude Agent SDK `effort`，取值 `low/medium/high/xhigh/max`；省略时用 native settings 或模型默认。
+- `effortLevel`：对 Claude 映射到 Agent SDK `effort`，对 AntiGravity 映射到 ACP `thought_level`。Claude 支持 `low/medium/high/xhigh/max`；AntiGravity 当前支持 `low/medium/high/xhigh`，`max` 或未知值直接失败，不降档。AntiGravity 留空时优先用模型后缀，否则保留 ACP 原生档位。
 - `showThinkingSummaries`：默认 `true`，映射到 SDK `settings.showThinkingSummaries`；这是官方 `showThinkingSummaries` 设置，不是伪造 thinking。
-- 插件设置页也可配置默认的“外部 CLI effort”和“显示 thinking summaries”。
+- 插件设置页也可配置默认的“外部 CLI 推理档位”和“显示 thinking summaries”，并展示 AntiGravity 实际生效的档位。
 
 ## 切片派发被拒时看什么
 

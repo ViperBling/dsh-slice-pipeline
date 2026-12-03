@@ -600,6 +600,11 @@ test('read-only command verification allows the documented read commands', () =>
     'Get-Content a.md | Measure-Object -Line',
     'Get-ChildItem | Sort-Object -Property Name',
     'rg foo lib | Select-String bar',
+    'rg -l foo lib | sort -u',
+    'git ls-files | sort -rn',
+    'git log --pretty=oneline',
+    'git diff --submodule=short',
+    'grep --color=never foo',
     'rg "foo$" lib'
   ]
   for (const command of allowed) {
@@ -640,9 +645,19 @@ test('read-only command verification refuses chaining, redirection, expansion an
     ['"git" status', 'execute:disallowed-command'],
     ['codegraph init', 'execute:disallowed-command'],
     ['codegraph sync', 'execute:disallowed-command'],
+    ['rg ' + String.fromCharCode(92) + "';rm -rf .;echo" + String.fromCharCode(92) + "'", 'execute:unverifiable'],
+    ['rg ' + String.fromCharCode(92) + '" ; rm -rf . ; # "', 'execute:unverifiable'],
+    ['rg “\'$(Set-Content pwned.txt hi)\'”', 'execute:unverifiable'],
+    ['rg ^" & del /q a.md & rem "', 'execute:unverifiable'],
+    ["rg ' ; rm -rf . ; # '", 'execute:unverifiable'],
+    ['rg –version', 'execute:unverifiable'],
     ['git -c core.pager=evil log', 'execute:disallowed-option'],
     ['git --exec-path=/tmp log', 'execute:disallowed-option'],
     ['git --work-tree=/tmp status', 'execute:disallowed-option'],
+    ['git diff --submodule --output=x', 'execute:disallowed-option'],
+    ['git log --pretty --output=x', 'execute:disallowed-option'],
+    ['git diff --submodule --ext-diff', 'execute:disallowed-option'],
+    ['grep --color --unknown', 'execute:disallowed-option'],
     ['git diff --output=x', 'execute:disallowed-option'],
     ['git log --exec=evil', 'execute:disallowed-option'],
     ['rg --pre cat foo', 'execute:disallowed-option'],
@@ -750,6 +765,21 @@ test('a structured result is recovered from the last intact message', () => {
   // Nothing usable is reported instead of guessed at.
   assert.deepEqual(parseAntiGravityStructuredResult(''), { ok: false, reason: 'empty' })
   assert.deepEqual(parseAntiGravityStructuredResult('no json here'), { ok: false, reason: 'unparsable' })
+})
+
+test('structured result selection keeps the root object and honors the schema', () => {
+  const expected = { designMd: 'real', design: {}, items: Array.from({ length: 40 }, (_, id) => ({ id })) }
+  const body = JSON.stringify(expected)
+  const validate = (value) => value?.designMd === 'real' && value?.design !== undefined
+  // Forty nested objects do not consume the scan budget for the root object.
+  assert.deepEqual(parseAntiGravityStructuredResult('explanation\n' + body, validate), { ok: true, value: expected })
+  // Quotes in the explanation are not JSON string state for the result.
+  assert.deepEqual(parseAntiGravityStructuredResult('an unmatched " quote\n' + body, validate), { ok: true, value: expected })
+  // A parseable example block cannot win over the later schema-valid result.
+  const example = '```json\n{"note":"example only"}\n```\n'
+  assert.deepEqual(parseAntiGravityStructuredResult(example + body, validate), { ok: true, value: expected })
+  const outer = '```json\n' + body + '\n```\n'
+  assert.deepEqual(parseAntiGravityStructuredResult(example + outer, validate), { ok: true, value: expected })
 })
 
 test('an async result validator is refused before the task starts', async () => {
