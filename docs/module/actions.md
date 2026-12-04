@@ -47,11 +47,11 @@
 
 - 什么时候调：用户说"做 S03"；设计稿过期或设计稿要求拆分时，也用它重新派 Designer。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`；需要从 Lead 会话调用（要拿任务板和团队状态）。可选 `waiveDesign`（`true` 时跳过 Designer 派发，必须同时带 `userQuote`；模块级豁免已经打开时可以不带原话。模块级豁免生效时对单片传 `false`，这一片照常派 Designer，旧的 `slice.waiver` 归档进 `waiverHistory`）。
-- 返回什么：`taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint`、`handoff`（`role` 是 `designer`，指向这次的设计任务书）、设计稿任务编号、`convergenceReminderMinutes`、`waiver`（没走豁免、照常派 Designer 时是 `null`）；依赖没交付会直接报错，团队模式、工具或模型有问题时返回 `needsUser`，P4 工作区没有允许的代码扩展名时也返回 `needsUser`（这时不派 Designer）。
+- 返回什么：`taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint`、`handoff`（`role` 是 `designer`，指向这次的设计任务书）、设计稿任务编号、`convergenceReminderMinutes`、`waiver`（没走豁免、照常派 Designer 时是 `null`）；依赖没交付会直接报错，团队模式、工具或映射实例有问题时返回 `needsUser`，P4 工作区没有允许的代码扩展名时也返回 `needsUser`（这时不派 Designer）。
 - 设计被豁免时返回什么：`waived: true`、`dispatched: false`、`waiver`（逐片原话还是引用哪条模块级豁免）、`designPaths`（`design.md` 和 `design.json` 的绝对路径）、`designTemplate`（`design.json` 的最小模板）、`designMdTemplate`（`design.md` 的最小模板），`handoff` 和任务书都是 `null`；没派子智能体、没写任务书，也不占派发次数。
 - 豁免后怎么办：把 `designTemplate` / `designMdTemplate` 填成真实范围，写到 `designPaths` 指的那两个文件，再 `design-ingest` 交回来（回执的 `role` 写 `lead`）。基线、检查和审查照常走，`design-confirm` 不能省。
 - Designer 开着外部 CLI 时：返回里还有 `externalDispatch`（`cli` 和一份 `args`），这时没有内置的派发消息和 `send_message` 提示。把 `args` 原样交给 `external_agent_run`，成功后再用返回的 `resultPath` 调 `design-ingest`。任务书写在 `<sliceDir>/external-dispatch/<派发编号>/external/` 下，路径、指纹、角色、Schema 和 `sliceDispatch` 都由插件登记，改动会在启动前被拒；同一次派发只能执行一次，重新派发会生成新编号并让旧编号作废。
-- 下一步：内置 Designer 就把 `dispatchMessage` 原样交给 `subagent`；Designer 交回后调用 `design-ingest`。豁免时没有派发消息，直接按上面的模板写两个文件再 `design-ingest`。
+- 下一步：内置 Designer 就把 `dispatchMessage` 原样交给 `dispatchHint.tool` 指定的工具实例（没配实例时才是 `subagent`）；Designer 交回后调用 `design-ingest`。豁免时没有派发消息，直接按上面的模板写两个文件再 `design-ingest`。
 
 ### `design-ingest`
 
@@ -68,7 +68,7 @@
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`、`userQuote`；可选 `decisions`（`[{ text, reason }]`，每条会得到新的 D 编号）、`highRiskConfirmed`（风险等级 high 时必须传 `true`）。
 - 返回什么：拍好的基线、`taskBookPath`、`sha12`、`handoff`（`role` 是 `tasker`，指向这次写出的实现任务书）、`implPath`（Tasker 应该写的交付文件绝对路径）、`dispatchMessage`、`dispatchHint`、实现任务编号、新 D 编号、P4 工作区的模块 CL；设计范围和其他模块改过的文件重叠时给 `otherModules` 和一行提醒。
 - 实现任务书带什么：这一片已确认的决定，以及交付规范（`docs/patch-delivery/standard.md`）、代码编写标准（`docs/coding/standard.md`，设计原则、架构简洁、性能、diff 段序和交付要求）和用语规范（`docs/shared/plain-language.md`）的绝对路径；Tasker 按这三份规范写代码和写给人看的文字。
-- 下一步：把 `dispatchMessage` 原样交给 Tasker；Tasker 交回后调用 `check`。
+- 下一步：把 `dispatchMessage` 原样交给 `dispatchHint.tool` 指定的 Tasker 工具实例（没配实例时才是 `subagent`）；Tasker 交回后调用 `check`。
 
 ### `scope-add`
 
@@ -90,9 +90,9 @@
 
 - 什么时候调：`check` 通过后，要派 Reviewer 时；第 2 轮起可传 `full: true` 强制全量复审。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`；可选 `full`（布尔）。
-- 返回什么：审查材料包路径、`taskBookPath`、`sha12`、`handoff`（`role` 是 `reviewer`，指向本轮任务书）、`codeReview`（`{ reviewPath }`，内置 Reviewer 要写的审查结果文件）、`dispatchMessage`、`dispatchHint`、`resultPath`、本轮审查的档位、`convergenceReminderMinutes`、审查范围（全量还是只看增量）和原因；`dispatchHint` 里的模型和推理档位来自插件设置里该档位的配置，留空时跟 reviewer 角色。Reviewer 开着外部 CLI 时改给 `externalDispatch`（`cli` 和 `args`）、`codeReview` 是 `null`，把 `args` 原样交给 `external_agent_run`，返回的 `resultPath` 再交给 `review-ingest`。外部审查用完整模型 id，不传内置的推理档位和分档模型。任务书里还带用户设定的审查标准绝对路径（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就在任务书里标注"缺失，请报告这个路径"，让 Reviewer 报给你），以及代码编写标准 `docs/coding/standard.md` 的绝对路径——判架构、性能和交付纪律时以它为准。
+- 返回什么：审查材料包路径、`taskBookPath`、`sha12`、`handoff`（`role` 是 `reviewer`，指向本轮任务书）、`codeReview`（`{ reviewPath }`，内置 Reviewer 要写的审查结果文件）、`dispatchMessage`、`dispatchHint`、`resultPath`、本轮审查的档位、`convergenceReminderMinutes`、审查范围（全量还是只看增量）和原因；`dispatchHint` 的工具来自 `subagentTools.reviewer`；它里面的模型和推理档位来自插件设置里该档位的配置，留空时跟 reviewer 角色。这些只是声明，实际以映射实例的 `agentOptions` 为准。Reviewer 开着外部 CLI 时改给 `externalDispatch`（`cli` 和 `args`）、`codeReview` 是 `null`，把 `args` 原样交给 `external_agent_run`，返回的 `resultPath` 再交给 `review-ingest`。外部审查用完整模型 id，不传内置的推理档位和分档模型。任务书里还带用户设定的审查标准绝对路径（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就在任务书里标注"缺失，请报告这个路径"，让 Reviewer 报给你），以及代码编写标准 `docs/coding/standard.md` 的绝对路径——判架构、性能和交付纪律时以它为准。
 - 审查停在 `reviewing`、这一轮还没收到结果时，可以再调一次 `review-render` 重派：沿用原来的段、轮次、材料包和团队任务，只换新的派发编号和任务书，返回 `redispatch: true`，每次占一次派发预算。代码或检查变了要先重新 `check`，不能跳过检查重派。
-- 下一步：内置 Reviewer 就把 `dispatchMessage` 交给 `subagent`；Reviewer 交回后调用 `review-ingest`。
+- 下一步：内置 Reviewer 就把 `dispatchMessage` 原样交给 `dispatchHint.tool` 指定的工具实例（没配实例时才是 `subagent`）；Reviewer 交回后调用 `review-ingest`。
 
 ### `review-ingest`
 

@@ -25,6 +25,8 @@ const at = (relative, root = LONG_ROOT) => toSlash(path.resolve(root, relative))
 const MODULE_BLOCK_KEYS = ['review', 'diagrams']
 const fallbackCfg = readConfig({ ...DESKTOP_CONFIG, aiOutRoot: 'D:/AIOut/modules' })
 const fallbackStates = await statesFor(fallbackCfg)
+const toolCfg = readConfig({ ...DESKTOP_CONFIG, subagentTools: { reviewer: 'subagent_reviewer' } })
+const toolStates = await statesFor(toolCfg)
 
 // Catches a wrong module-root rendering, lost safety instructions or an oversized injection.
 test('pipeline block: heading, tool line, config summary, no-scan rule, ≤3,500 bytes on a long root', () => {
@@ -154,6 +156,21 @@ test('role line follows the module role', () => {
   const block = renderModuleBlock('review', roleCfg, roleStates, { pluginRoot: LONG_ROOT })
   assert.ok(block.includes('task → deepseek-official/deepseek-v4.1-flash'))
   assert.ok(block.includes('（仅派发子代理时使用，不切换当前会话模型）'))
+})
+
+// The mapped tool instance is what pins the child session model, so the block must name it.
+test('role line names the mapped subagent tool instance', () => {
+  const block = renderModuleBlock('review', toolCfg, toolStates, { pluginRoot: LONG_ROOT })
+  assert.ok(block.includes('（仅派发子代理时使用，不切换当前会话模型）'))
+  assert.ok(block.includes('（工具实例 subagent_reviewer）'))
+})
+
+// Without a mapping the Lead falls back to a plain subagent, and the block has to say so.
+test('role line says it falls back to a plain subagent when no instance is mapped', () => {
+  const block = renderModuleBlock('review', cfg, states, { pluginRoot: LONG_ROOT })
+  assert.ok(block.includes('（仅派发子代理时使用，不切换当前会话模型）'))
+  assert.ok(block.includes('（回落普通 subagent，继承父会话模型）'))
+  assert.equal(block.includes('（工具实例 '), false)
 })
 
 test('non-ASCII roots are injected verbatim', () => {

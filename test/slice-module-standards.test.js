@@ -653,20 +653,24 @@ test('a role mapped to a pinned subagent instance names that instance and no mod
   assert.ok(hint.example.startsWith('subagent_designer({'), hint.example)
   assert.ok(hint.example.includes('prompt:'), hint.example)
   for (const rejected of REJECTED_PARAMS) assert.ok(!hint.example.includes(rejected), hint.example)
-  // The declared route still appears in the sentence after the call, for the Lead's wording only.
+  // The declared route still appears in the sentence after the call, for the Lead's wording only, and
+  // the sentence never claims the instance runs that model: the instance wins when the two differ.
+  assert.ok(hint.example.includes('这个实例的模型由 profile 里它的 `agentOptions` 决定'), hint.example)
   assert.ok(hint.example.includes('deepseek/deepseek-v4.1'), hint.example)
   assert.ok(hint.example.includes('（推理档位 `max`）'), hint.example)
+  assert.ok(hint.example.includes('两者不一致时以实例为准'), hint.example)
   assert.ok(hint.example.includes('不要再传 provider / model'), hint.example)
 
-  // A pinned instance whose role declares no route still says the model is fixed, without a pair.
+  // A pinned instance whose role declares no route names no model pair at all, only the instance.
   const unsetRoute = dispatchHint({
     config: { ...CONFIG, subagentTools: { reviewer: 'subagent_reviewer' } },
     role: 'reviewer',
     name: 'reviewer-demo'
   })
   assert.ok(unsetRoute.example.startsWith('subagent_reviewer({'), unsetRoute.example)
-  assert.ok(unsetRoute.example.includes('这个实例已经把模型钉死'), unsetRoute.example)
-  assert.ok(!unsetRoute.example.includes('已经钉死为'), unsetRoute.example)
+  assert.ok(unsetRoute.example.includes('这个实例的模型由 profile 里它的 `agentOptions` 决定'), unsetRoute.example)
+  assert.ok(!unsetRoute.example.includes('这里声明的是'), unsetRoute.example)
+  assert.ok(!unsetRoute.example.includes('以实例为准'), unsetRoute.example)
   for (const rejected of REJECTED_PARAMS) assert.ok(!unsetRoute.example.includes(rejected), unsetRoute.example)
 })
 
@@ -677,7 +681,7 @@ test('an unmapped role falls back to the plain subagent tool without model param
     const hint = dispatchHint({ config, role: 'designer', name: 'designer-demo' })
     assert.ok(hint.example.startsWith('subagent({'), hint.example)
     for (const rejected of REJECTED_PARAMS) assert.ok(!hint.example.includes(rejected), hint.example)
-    assert.ok(hint.example.includes('按 profile 默认模型跑，报告里写实际模型和档位。'), hint.example)
+    assert.ok(hint.example.includes('继承父会话模型（父会话换过模型时就跟着变），报告里写实际模型和档位。'), hint.example)
   }
 })
 

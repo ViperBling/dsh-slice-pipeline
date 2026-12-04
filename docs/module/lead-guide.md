@@ -108,7 +108,7 @@ flowchart TB
 6. 文件已经在别的模块的 CL 里。
 7. 编译失败、看起来是编辑器占用了文件。
 8. 退回某个 Slice 时有冲突。
-9. 缺工具、模型路由不可用、团队模式自动打开失败。
+9. 缺工具，或映射的实例不可见。
 10. 改了设计范围外的文件、又不是 Tasker 申请过的：可能是用户自己在改，问一下。
 11. Tasker 反驳审查问题、审查者两轮都不接受：由用户裁决。
 
@@ -118,7 +118,7 @@ flowchart TB
 - **必须修**：不论审查者标的是几级，下面三类都单列，和 🔴 一样触发修复轮：① 用户的硬要求（代码放置和 include 顺序、patch 文件段顺序）；② 过度修复（为一个边界情况加通用机制、配置项、不可达的防御，或顺手重构问题之外的代码）；③ 编号泄漏（代码、注释、测试名、日志里出现 Slice 编号或决定编号）。
 - **🟡 和 🟢**：已经因为 🔴 或必须修开了修复轮时，这一轮的 🟡 一起修；其余只写进报告，由用户决定要不要进待办。
 - **修复轮上限**：默认每个 Slice 最多 2 轮修复、最多派发 10 次，都在设置里改。修满 2 轮后还有 🔴 或必须修的问题就停下。
-- **审查档位**：按 Slice 的侧重选 high / standard / light；每档用哪个模型和推理档位在设置里配，空着就跟随 reviewer 角色。
+- **审查档位**：按 Slice 的侧重选 high / standard / light；每档声明用哪个模型和推理档位在设置里配，空着就跟随 reviewer 角色；实际跑哪个模型以 Reviewer 实例的 `agentOptions` 为准。
 - **问题结局**：修了、反驳成立、用户否决、转待办，都记进模块状态，用来以后调整检查项和档位。
 
 ## 7. 编号规则
@@ -144,7 +144,7 @@ flowchart TB
 | `roles.<角色>` | `deepseek-official/deepseek-flash` | designer / task / reviewer 各自该用的模型路由；是声明，落地靠 `subagentTools` 映射的实例 |
 | `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认 |
 | `subagentTools.<角色>` | 空 | designer / task / reviewer 各用哪个 subagent 实例派发；空 = 普通 `subagent`，子会话模型跟随父会话，报告里要如实写实际模型 |
-| `reviewTiers.<档位>.route` | 空 | 该审查档位用的模型；空 = 跟随 reviewer 角色 |
+| `reviewTiers.<档位>.route` | 空 | 该审查档位声明的模型；空 = 跟随 reviewer 角色；实际以 Reviewer 实例的 `agentOptions` 为准 |
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
 | `aiOutRoot` | 空 | 备用模块根目录；模块默认建在项目自己的仓库里（`<仓库顶层>/AIOut/<模块名>`），这里只给不在任何仓库里的模块用，`~/` 表示用户主目录 |
 | `focusDir` | 空 | 用户自己的侧重文件目录，放在这里和模块目录 `focus/` 下的同名文件优先 |

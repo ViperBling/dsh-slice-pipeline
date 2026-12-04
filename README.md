@@ -43,7 +43,7 @@ flowchart TB
 - **团队是默认工作方式**：Lead 派 Designer / Tasker / Reviewer，任务写在团队任务板上。团队模式没开时，插件在派发类动作里以 Lead 身份自动打开，并在返回文字里注明；只有自动打开失败才停下提示用户。
 - **Lead 不改代码**：Lead 只讨论、调用 `slice_module` 记录决定和状态、派发子智能体、看检查结果。代码只由 Tasker 改，设计稿和报告由子智能体写。
 - **证据由插件产生**：编译和测试命令由插件运行，记录命令、退出码和日志；Agent 自述不算证据。
-- **审查分档**：按每个 Slice 的侧重选 high / standard / light，每档的模型和推理档位在设置里配。
+- **审查分档**：按每个 Slice 的侧重选 high / standard / light，每档的模型和推理档位在设置里配；这些只是声明，真正跑哪个模型由 `subagentTools` 映射到的工具实例的 `agentOptions` 决定。
 - **预算**：每个 Slice 默认最多修 2 轮、最多派发 10 次，到上限就停下问用户。
 
 ## 安装
@@ -84,9 +84,10 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 
 | 设置 | 默认值 | 作用 |
 | :--- | :--- | :--- |
-| `roles.<角色>` | `deepseek-official/deepseek-flash` | 各角色的模型路由 |
+| `roles.<角色>` | `deepseek-official/deepseek-flash` | 各角色该用什么模型的声明；实际以映射实例的 `agentOptions` 为准 |
+| `subagentTools.<角色>` | 空 | `designer` / `task` / `reviewer` 各派往哪个子智能体工具实例；模型由实例的 `agentOptions` 决定，空 = 普通 subagent，继承父会话模型 |
 | `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认 |
-| `reviewTiers.<档位>.route` | 空 | 该审查档位用的模型；空 = 跟随 reviewer 角色 |
+| `reviewTiers.<档位>.route` | 空 | 该审查档位该用哪个模型的声明；空 = 跟随 reviewer 角色，实际以映射实例的 `agentOptions` 为准 |
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
 | `aiOutRoot` | 空 | 备用模块根目录（`~/` 表示用户主目录）；模块默认建在项目自己的仓库里，这里只给不在任何仓库里的模块用 |
 | `focusDir` | 空 | 用户自己的侧重文件目录 |
@@ -114,7 +115,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 
 ## 使用
 
-前置条件：目标 profile 启用插件；配置好模型路由；工作区是 Git 仓库或 P4 工作区（一个模块可以有 1 到 4 个）；本机有 `git`，P4 工作区还需要本机 `p4` 命令和可用的子智能体工具。
+前置条件：目标 profile 启用插件；配置好模型路由，并给各角色注册带 `agentOptions` 的子智能体实例、写进 `subagentTools`；工作区是 Git 仓库或 P4 工作区（一个模块可以有 1 到 4 个）；本机有 `git`，P4 工作区还需要本机 `p4` 命令和可用的子智能体工具。
 
 1. 用户说"开个模块"或"接着做某个模块"，加载 `slice-module`。
 2. 新会话先调 `slice_module` 的 `status` 看状态和下一步；新模块从 `init` 开始。
@@ -127,8 +128,9 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 
 1. 在新机器安装同一版本的 `dsh-slice-pipeline`。
 2. 先备份新机器上已有的 `~/.dsh/AGENTS.md`（如果有），再用本包的 `docs/global-agents-entry.md` 全文替换它（Windows：`C:\Users\<你>\.dsh\AGENTS.md`），作为全局轻量入口。
-3. 重新配置四个角色的 provider/model 和各档审查设置；模型路由与机器相关，不能照搬。
-4. 模块目录不需要集中搬：新模块默认建在各自项目里（`<仓库顶层>/AIOut/<模块名>`），老模块留在原地，调用时用 `moduleDir` 显式指过去；确实要把一批不在仓库里的老模块集中放，再在设置里填备用模块根目录 `aiOutRoot`。
+3. 重新配置四个角色的 provider/model 和各档审查设置；模型路由与机器相关，不能照搬。这里的 `roles` 与 `reviewTiers` 只是声明，真正生效的模型来自第 4 步的实例。
+4. 在新机器 profile 里注册各角色的子智能体实例（`subagent_designer` / `subagent_task` / `subagent_reviewer`，provider/model 写在实例的 `agentOptions` 里），再把实例名填进设置项 `subagentTools` 的 `designer` / `task` / `reviewer`；角色要按模型路由，就得让这个角色派发时走对应实例。
+5. 模块目录不需要集中搬：新模块默认建在各自项目里（`<仓库顶层>/AIOut/<模块名>`），老模块留在原地，调用时用 `moduleDir` 显式指过去；确实要把一批不在仓库里的老模块集中放，再在设置里填备用模块根目录 `aiOutRoot`。
 
 ## 回滚
 
