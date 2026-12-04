@@ -830,7 +830,10 @@ test('an async result validator is refused before the task starts', async () => 
   )
   const validate = await compileAntiGravitySchema({ type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } })
   assert.equal(validateAntiGravityResult(validate, { ok: true }), null)
-  assert.deepEqual(validateAntiGravityResult(validate, {}), [{ path: '(root)', rule: 'required' }])
+  // The refused field is named together with what the validator said about it.
+  assert.deepEqual(validateAntiGravityResult(validate, {}), [
+    { path: '(root)', rule: 'required', detail: '缺少必填项：ok' }
+  ])
 })
 
 test('a validator that answers with a Promise is reported instead of judged', () => {

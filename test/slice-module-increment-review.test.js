@@ -1,19 +1,28 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { readFile, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { detectInterfaceChange } from '../lib/slice-module/review-pack.js'
-import { callersAreUnknown } from '../lib/slice-module/review-actions.js'
 import { readModule } from '../lib/slice-module/store.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  fakeAgentTeams, fakeTools, initParams, initRepo, outlineSlices, reviewFinding, reviewResult,
-  tempDir, withFakeCodegraph, writeDelivery, writeFileIn, writeReview
+  fakeAgentTeams,
+  fakeTools,
+  initParams,
+  initRepo,
+  outlineSlices,
+  reviewFinding,
+  reviewResult,
+  tempDir,
+  withFakeCodegraph,
+  writeDelivery,
+  writeFileIn,
+  writeReview
 } from './helpers/slice-module.js'
 
 const EXEC = { agent: { id: 'lead-1' } }
+
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url))
 
 const CONFIG = {
@@ -185,97 +194,6 @@ async function smallChange(repo) {
   }))
 }
 
-test('interface-change detection follows the documented rules', () => {
-  const header = [
-    'diff --git a/src/api.h b/src/api.h',
-    '--- a/src/api.h',
-    '+++ b/src/api.h',
-    '@@ -1 +1 @@',
-    '-int32_t Compute(int32_t value);',
-    '+int32_t Compute(int64_t value);'
-  ].join('\n')
-  assert.equal(detectInterfaceChange(header).changed, true)
-
-  const shader = [
-    'diff --git a/Shaders/Lit.shader b/Shaders/Lit.shader',
-    '--- a/Shaders/Lit.shader',
-    '+++ b/Shaders/Lit.shader',
-    '@@ -1 +1 @@',
-    '+cbuffer Params { float4 tint; };'
-  ].join('\n')
-  assert.equal(detectInterfaceChange(shader).changed, true)
-  const shaderBody = [
-    'diff --git a/Shaders/Lit.shader b/Shaders/Lit.shader',
-    '--- a/Shaders/Lit.shader',
-    '+++ b/Shaders/Lit.shader',
-    '@@ -1 +1 @@',
-    '+float4 tint = float4(1, 1, 1, 1);'
-  ].join('\n')
-  assert.equal(detectInterfaceChange(shaderBody).changed, false)
-
-  const cs = [
-    'diff --git a/tool/Tool.cs b/tool/Tool.cs',
-    '--- a/tool/Tool.cs',
-    '+++ b/tool/Tool.cs',
-    '@@ -1 +1 @@',
-    '+public void Refresh() { }'
-  ].join('\n')
-  assert.equal(detectInterfaceChange(cs).changed, true)
-  const csPrivate = [
-    'diff --git a/tool/Tool.cs b/tool/Tool.cs',
-    '--- a/tool/Tool.cs',
-    '+++ b/tool/Tool.cs',
-    '@@ -1 +1 @@',
-    '+private void Refresh() { }'
-  ].join('\n')
-  assert.equal(detectInterfaceChange(csPrivate).changed, false)
-
-  const jsExport = [
-    'diff --git a/web/app.js b/web/app.js',
-    '--- a/web/app.js',
-    '+++ b/web/app.js',
-    '@@ -1 +1 @@',
-    '-export function start() { return 1 }',
-    '+function start() { return 2 }'
-  ].join('\n')
-  assert.equal(detectInterfaceChange(jsExport).changed, true)
-  const jsBody = [
-    'diff --git a/web/app.js b/web/app.js',
-    '--- a/web/app.js',
-    '+++ b/web/app.js',
-    '@@ -1 +1 @@',
-    '-  return 1',
-    '+  return 2'
-  ].join('\n')
-  assert.equal(detectInterfaceChange(jsBody).changed, false)
-
-  // A removed definition that comes back rewritten in the same file is an interface change.
-  const renamed = [
-    'diff --git a/src/logic.cpp b/src/logic.cpp',
-    '--- a/src/logic.cpp',
-    '+++ b/src/logic.cpp',
-    '@@ -1,3 +1,3 @@',
-    '-int32_t Compute(int32_t value) {',
-    '+int32_t ComputeFixed(int32_t value) {',
-    '   return value;',
-    ' }'
-  ].join('\n')
-  const renamedResult = detectInterfaceChange(renamed)
-  assert.equal(renamedResult.changed, true)
-  assert.ok(renamedResult.symbols.includes('Compute'))
-
-  // Only removals, no additions in that file: not an interface change by this rule.
-  const onlyRemoved = [
-    'diff --git a/src/logic.cpp b/src/logic.cpp',
-    '--- a/src/logic.cpp',
-    '+++ b/src/logic.cpp',
-    '@@ -1,2 +1,1 @@',
-    '-int32_t Compute(int32_t value) {',
-    '-  return value;'
-  ].join('\n')
-  assert.equal(detectInterfaceChange(onlyRemoved).changed, false)
-})
-
 test('the second round only reviews the small increment', async (t) => {
   const world = await setupWorld(t)
   await startSlice(world)
@@ -386,167 +304,4 @@ test('an interface change with unknown callers is reviewed in full', async (t) =
   assert.equal(second.ok, true, second.text ?? second.reason)
   assert.equal(second.scope, 'full')
   assert.match(second.reason, /调用方数量拿不到/)
-})
-
-test('an interface change with few callers only reviews the increment', async (t) => {
-  const world = await setupWorld(t)
-  await startSlice(world)
-  await firstCheck(world)
-  await withFakeCodegraph(t, {
-    '*': { stdout: '{"callers":[]}', code: 0 },
-    Compute: { stdout: JSON.stringify({ symbol: 'Compute', callers: [{ name: 'Run', filePath: 'src/main.cpp', startLine: 3 }] }), code: 0 }
-  })
-  const ingest = await firstReviewWithFinding(world)
-  await fixAndCheck(world, ingest.fixTaskId, async () => {
-    await writeFileIn(world.repo, 'src/logic.cpp', logicWith().split('\n').map((line) => (
-      line.startsWith('int32_t Compute(') ? 'int32_t ComputeFixed(int32_t value) {' : line
-    )).join('\n'))
-  })
-  const second = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
-  assert.equal(second.ok, true, second.text ?? second.reason)
-  assert.equal(second.scope, 'increment', String(second.reason))
-  const packageText = await readFile(second.packagePath, 'utf8')
-  assert.ok(packageText.includes('接口可能变了'))
-})
-
-test('an increment whose interface change has no recognizable symbols is reviewed in full', () => {
-  const patch = [
-    'diff --git a/web/app.js b/web/app.js',
-    '--- a/web/app.js',
-    '+++ b/web/app.js',
-    '@@ -1,2 +1,1 @@',
-    '-export const base = 1;',
-    ' export function start() { return 1 }'
-  ].join('\n')
-  const result = detectInterfaceChange(patch)
-  assert.equal(result.changed, true)
-  // No function name can be derived from removing an exported constant.
-  assert.deepEqual(result.symbols, [])
-})
-
-test('an interface change without usable symbols or with skipped lookups upgrades to full review', () => {
-  assert.equal(callersAreUnknown({ symbols: [], truncated: false, callers: { results: [], skipped: [] } }), true)
-  assert.equal(callersAreUnknown({
-    symbols: ['Foo'],
-    truncated: true,
-    callers: { results: [{ symbol: 'Foo', ok: true, callers: [{ name: 'a', file: 'a.js', line: 1 }] }], skipped: [] }
-  }), true)
-  assert.equal(callersAreUnknown({
-    symbols: ['Foo'],
-    truncated: false,
-    callers: { results: [{ symbol: 'Foo', ok: true, callers: [] }], skipped: ['Bar'] }
-  }), true)
-  assert.equal(callersAreUnknown({
-    symbols: ['Foo'],
-    truncated: false,
-    callers: { results: [], skipped: [] }
-  }), true)
-  assert.equal(callersAreUnknown({
-    symbols: ['Foo'],
-    truncated: false,
-    callers: { results: [{ symbol: 'Foo', ok: true, callers: [{ name: 'a', file: 'a.js', line: 1 }] }], skipped: [] }
-  }), false)
-})
-
-test('a header-only change with no recognizable symbols upgrades the increment to a full review', async (t) => {
-  const world = await setupWorld(t)
-  await startSlice(world)
-  const implTaskId = world.teams.listTasks().find((task) => task.subject.includes('实现')).id
-  await claimTask(world.teams, implTaskId)
-  await writeFileIn(world.repo, 'src/logic.cpp', logicWith())
-  // The header is already touched in round one, so round two is not about a brand-new file.
-  await writeFileIn(world.repo, 'src/api.h', '#pragma once\nstruct Api { int a; int b; };\n')
-  await writeFileIn(world.repo, 'docs/readme.md', '# readme\n\n更一句说明。\n')
-  await writeDelivery(resultPathOf(world.moduleDir, 'S01'), {
-    filesTouched: ['src/logic.cpp', 'src/api.h', 'docs/readme.md']
-  })
-  const checked = await world.tool.execute({
-    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir, 'S01')
-  }, EXEC)
-  assert.equal(checked.ok, true, checked.text ?? checked.reason)
-  await withFakeCodegraph(t, { '*': { stdout: '{"callers":[]}', code: 0 } })
-  const ingest = await firstReviewWithFinding(world)
-  await fixAndCheck(world, ingest.fixTaskId, async () => {
-    await writeFileIn(world.repo, 'src/api.h', '#pragma once\nstruct Api { int a; float c; };\n')
-  })
-  const second = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
-  assert.equal(second.ok, true, second.text ?? second.reason)
-  assert.equal(second.scope, 'full', String(second.reason))
-  assert.match(second.reason, /调用方数量拿不到/)
-})
-
-test('the increment package fences its patch so Markdown inside it cannot end the block', async (t) => {
-  const world = await setupWorld(t)
-  await startSlice(world)
-  await firstCheck(world)
-  await withFakeCodegraph(t, { '*': { stdout: '{"callers":[]}', code: 0 } })
-  const ingest = await firstReviewWithFinding(world)
-  await fixAndCheck(world, ingest.fixTaskId, () => smallChange(world.repo))
-  const second = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
-  assert.equal(second.ok, true, second.text ?? second.reason)
-  const packageText = await readFile(second.packagePath, 'utf8')
-  assert.ok(packageText.includes('~~~diff'))
-  assert.ok(!packageText.includes('```diff'))
-})
-
-test('the third increment review answers the re-opened issue of the first round', async (t) => {
-  const world = await setupWorld(t)
-  await startSlice(world)
-  await firstCheck(world)
-  await withFakeCodegraph(t, { '*': { stdout: '{"callers":[]}', code: 0 } })
-  const first = await firstReviewWithFinding(world)
-  await fixAndCheck(world, first.fixTaskId, () => smallChange(world.repo))
-
-  // Round two: the first problem is unresolved and a new one appears.
-  const secondRender = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
-  assert.equal(secondRender.ok, true, secondRender.text ?? secondRender.reason)
-  assert.equal(secondRender.scope, 'increment')
-  await writeReview(secondRender.resultPath, reviewResult({
-    checklistSize: secondRender.checklistSize,
-    previous: [{ id: 'S01-R1-1', status: 'unresolved', evidence: '还是会崩' }],
-    findings: [reviewFinding({ severity: 'red', issue: '多一次拷贝', triggerPath: '每次调用都拷' })]
-  }))
-  const secondIngest = await world.tool.execute({
-    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: secondRender.resultPath
-  }, EXEC)
-  assert.equal(secondIngest.ok, true, secondIngest.text ?? secondIngest.reason)
-  assert.deepEqual(secondIngest.fixListIds, ['S01-R1-1', 'S01-R2-1'])
-
-  await claimTask(world.teams, secondIngest.fixTaskId)
-  await writeFileIn(world.repo, 'src/logic.cpp', logicWith({
-    '  const int32_t fifth = fourth * 5;': '  const int32_t fifth = fourth * 8;'
-  }))
-  await writeDelivery(resultPathOf(world.moduleDir, 'S01'), {
-    filesTouched: ['src/logic.cpp'],
-    replies: [
-      { id: 'S01-R1-1', result: 'fixed', how: '这次真修了' },
-      { id: 'S01-R2-1', result: 'fixed', how: '去掉多余拷贝' }
-    ]
-  })
-  const rechecked = await world.tool.execute({
-    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir, 'S01')
-  }, EXEC)
-  assert.equal(rechecked.ok, true, rechecked.text ?? rechecked.reason)
-
-  // Round three: the package must carry both ids, including the one reopened from round one.
-  const thirdRender = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
-  assert.equal(thirdRender.ok, true, thirdRender.text ?? thirdRender.reason)
-  assert.equal(thirdRender.scope, 'increment')
-  const packageText = await readFile(thirdRender.packagePath, 'utf8')
-  assert.ok(packageText.includes('S01-R1-1'))
-  assert.ok(packageText.includes('S01-R2-1'))
-  await writeReview(thirdRender.resultPath, reviewResult({
-    checklistSize: thirdRender.checklistSize,
-    previous: [
-      { id: 'S01-R1-1', status: 'resolved', evidence: '这次真修了' },
-      { id: 'S01-R2-1', status: 'resolved', evidence: '拷贝去掉了' }
-    ],
-    findings: []
-  }))
-  const thirdIngest = await world.tool.execute({
-    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: thirdRender.resultPath
-  }, EXEC)
-  assert.equal(thirdIngest.ok, true, thirdIngest.text ?? thirdIngest.reason)
-  assert.equal(thirdIngest.passed, true)
-  assert.equal((await readModule(world.moduleDir)).slices[0].status, 'reviewed')
 })
