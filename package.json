@@ -10,7 +10,8 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "test": "node --test \"test/**/*.test.js\""
+    "test": "node --test --test-timeout=120000 \"test/**/*.test.js\"",
+    "test:fast": "node --test test/antigravity-cli.test.js test/antigravity-model-map.test.js test/claude-events-routes.test.js test/claude-sdk.test.js test/client-claude.test.js test/client.test.js test/config.test.js test/docs.test.js test/external-agent.test.js test/external-cli-discovery.test.js test/host-register.test.js test/inject.test.js test/model-arguments.test.js test/package.test.js test/paths.test.js test/review-package.test.js test/skills-files.test.js test/skills.test.js test/slice-module-codegraph.test.js test/slice-module-config.test.js test/slice-module-conflicts.test.js test/slice-module-focus.test.js test/slice-module-ids.test.js test/slice-module-include-order.test.js test/slice-module-issues.test.js test/slice-module-leak.test.js test/slice-module-p4.test.js test/slice-module-patch-order.test.js test/slice-module-run-command.test.js test/slice-module-snapshot-plain.test.js test/slice-module-store.test.js test/slice-module-taskbook.test.js test/slice-module-tool.test.js test/tool-schema.test.js test/tui.test.js"
   },
   "files": [
     "lib",

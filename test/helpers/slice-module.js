@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { gitEnv } from '../../lib/slice-module/git.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -27,7 +28,7 @@ export async function tempDir(t, prefix = 'slice-module-') {
  */
 export async function initRepo(dir) {
   await mkdir(dir, { recursive: true })
-  await execFileAsync('git', ['init', '-q'], { cwd: dir, windowsHide: true })
+  await execFileAsync('git', ['init', '-q'], { cwd: dir, env: gitEnv(), windowsHide: true })
   return dir
 }
 
@@ -368,13 +369,17 @@ export function fakeTools({ exposed = true, subagent = true, sendMessage = true 
 }
 
 /**
- * Run one git command and return its trimmed stdout.
- * @param dir - working directory
+ * Run one git command and return its output. `check-ignore` is the one command that rejects literal
+ * pathspecs, so the switch that the other children get is off here, the same way the snapshot code
+ * runs that command.
+ * @param dir - working tree to run in
  * @param args - git arguments
- * @returns stdout
+ * @returns the command output
  */
 export async function gitOutput(dir, args) {
-  const { stdout } = await execFileAsync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true })
+  const { stdout } = await execFileAsync('git', args, {
+    cwd: dir, env: gitEnv({ GIT_LITERAL_PATHSPECS: '0' }), encoding: 'utf8', windowsHide: true
+  })
   return stdout
 }
 
@@ -396,10 +401,10 @@ export async function writeFileIn(root, relativePath, content) {
  * @param message - commit message
  */
 export async function commitAll(dir, message) {
-  await execFileAsync('git', ['add', '-A'], { cwd: dir, windowsHide: true })
+  await execFileAsync('git', ['add', '-A'], { cwd: dir, env: gitEnv(), windowsHide: true })
   await execFileAsync('git', [
     '-c', 'user.name=slice-module-test', '-c', 'user.email=test@localhost', 'commit', '-q', '-m', message
-  ], { cwd: dir, windowsHide: true })
+  ], { cwd: dir, env: gitEnv(), windowsHide: true })
 }
 
 /**

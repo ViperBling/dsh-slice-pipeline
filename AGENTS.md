@@ -12,12 +12,18 @@
 
 | 用途 | 命令 |
 | :--- | :--- |
-| 全量测试 | `npm test`（= `node --test "test/**/*.test.js"`；全部通过；模块线测试含真实 git 操作，全量约 2 分钟） |
+| 全量测试 | `npm test`（= `node --test --test-timeout=120000 "test/**/*.test.js"`；907 个用例全部跑完；模块线测试含真实 git 操作；本机实测约 430 秒，随机器负载在 325–470 秒之间波动，验收线是 8 分钟；单条用例超过 120 秒算失败） |
+| 快测 | `npm run test:fast`（35 个文件、486 个用例，按原基线里单文件汇总耗时低于 60 秒的口径挑出，本机实测约 27.5 秒；少数用例仍需要本机 Git，用来小步自检） |
 | 单文件测试 | `node --test test/config.test.js` |
 | 模块线测试 | `node --test "test/slice-module-*.test.js"` |
 | 开发机加载插件 | `dsh plugin --profile refactor add <本目录>`，之后完整重启 Desktop / dsh-tui |
 | 确认组合层 | `dsh --profile refactor --dump-config` |
 
+- **如无必要不准跑全量测试，只跑自己模块特定的测试；全量 `npm test` 只在最后交付时跑一次。** 全量一次约 7 分钟，中途反复跑是在白烧时间。
+  - 按影响面挑命令：改 `lib/slice-module/` → `node --test "test/slice-module-*.test.js"`；改文档 → `node --test test/docs.test.js`；改 `lib/config.js` → `node --test test/config.test.js`；改 `skills/` → `node --test test/skills-files.test.js`；改 `package.json` → `node --test test/package.test.js`；影响面跨多处或拿不准时用 `npm run test:fast`（27 秒）兜底。
+  - 只有出现「单文件测试通过但全量才复现」的交叉失败嫌疑，或用户明确要求时，才跑全量，并在验证结论里写明为什么非跑不可。
+  - 交付前的那一次全量是门禁：必须真跑完并以它的结果为准，不能用单文件结果代替。
+- **为一次性验证加的测试，验完就删，不许留在仓库里。** 针对性修复时为了证明「改对了」而临时加的用例（或临时脚本），跑通后连同临时文件一起删掉，工作区里只留生产代码改动；报告里单列「临时验证用例」说明加了什么、结论是什么、已删除。只有「现有测试完全覆盖不到、删掉后将来回归毫无信号」时才保留最多 1 条最小用例，并写明为什么非留不可。默认不保留。
 - 没有 build、lint、typecheck 脚本；`engines.node >= 22.19.0`。
 - 改 `lib/` 或 `cordis.patch.yml` 后必须完整重启 DSH；改插件设置不需要重启（下一次调用工具即生效）；改 `docs/` 或 `SKILL.md` 后由下一次 Skill 加载 / 会话重读生效，不保证当前会话热更新。
 
@@ -87,4 +93,4 @@
 - 不要 `git checkout --` / `git reset` / 覆盖未提交文件，也不要顺手重排无关代码。
 - `AIOut/`、`docs/superpowers/`、`*.bak*` 被 `.gitignore` 忽略：`AIOut/` 是流水线输出目录与本地版本产物，不要提交。
 - 检索符号优先 codegraph CLI（仓库内已有 `.codegraph/`），grep 只查字面量文本。
-- 完成前跑 `npm test` 并如实写验证结论；没有运行就写「未验证」。
+- 交付前跑一次全量 `npm test` 并如实写验证结论；没有运行就写「未验证」。中途迭代只跑相关测试，不跑全量（见第 2 节的测试规则）。

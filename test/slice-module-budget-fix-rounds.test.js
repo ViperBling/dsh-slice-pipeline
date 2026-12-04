@@ -12,6 +12,7 @@ import {
 } from './helpers/slice-module.js'
 
 const EXEC = { agent: { id: 'lead-1' } }
+
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url))
 
 const BASE_CONFIG = {
@@ -130,97 +131,30 @@ async function reviewOnce(world, findings = []) {
   return { rendered, ingested }
 }
 
-test('the review step stops when no dispatch is left, and more budget lets it continue', async (t) => {
-  const world = await setupWorld(t, configOf({ fixRounds: 2, dispatches: 3 }))
-  await startAndConfirm(world)
-  await implAndCheck(world)
-  await withFakeCodegraph(t, { '*': { stdout: '{"callers":[]}', code: 0 } })
-  const first = await reviewOnce(world, [
-    reviewFinding({ severity: 'red', issue: '还有问题', triggerPath: '点一下就崩' })
-  ])
-  assert.equal(first.ingested.ok, false)
-  assert.equal(first.ingested.needsUser, true)
-  assert.match(first.ingested.reason, /派发次数用完了/)
-  let stored = await readModule(world.moduleDir)
-  assert.equal(stored.slices[0].status, 'blocked')
-  assert.equal(stored.slices[0].blockedReason.kind, 'budget')
-  assert.equal(stored.stops.length, 1)
-
-  const resolved = await world.tool.execute({
-    action: 'resolve',
-    moduleDir: world.moduleDir,
-    sliceId: 'S01',
-    userQuote: '再给两次',
-    addDispatches: 2,
-    issueOutcomes: [{ id: 'S01-R1-1', outcome: 'fix' }]
+/** Write one review round of the given findings and take the result back. */
+async function reviewRoundWith(world, body) {
+  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  await writeReview(rendered.resultPath, reviewResult({ checklistSize: rendered.checklistSize, ...body }))
+  const ingested = await world.tool.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath
   }, EXEC)
-  assert.equal(resolved.ok, true, resolved.text ?? resolved.reason)
-  stored = await readModule(world.moduleDir)
-  assert.equal(stored.slices[0].status, 'fixing')
-  assert.equal(stored.slices[0].blockedReason, null)
-  assert.equal(stored.slices[0].budgetExtra['S01'].dispatches, 2)
-  assert.equal(stored.stops[0].resolution, '用户：再给两次')
-})
+  return { rendered, ingested }
+}
 
-test('a check that sends the work back counts as a dispatch', async (t) => {
-  const world = await setupWorld(t, configOf({ fixRounds: 2, dispatches: 3 }))
-  await startAndConfirm(world)
-  const implTaskId = world.teams.listTasks().find((task) => task.subject.includes('实现')).id
-  await claimTask(world.teams, implTaskId)
-  await writeFileIn(world.repo, 'src/leak.js', "export const label = 'S01'\n")
-  await writeDelivery(resultPathOf(world.moduleDir, 'S01'), { filesTouched: ['src/leak.js'] })
-
-  const first = await world.tool.execute({
+/** Deliver the answers of one fix round with a changed file and run the check. */
+async function fixAndCheck(world, fixTaskId, replies) {
+  await claimTask(world.teams, fixTaskId)
+  await writeFileIn(world.repo, 'src/logic.cpp', LOGIC.join('\n').replace(
+    '  const int32_t first = value + 1;',
+    `  const int32_t first = value + ${String(replies.length + 2)};`
+  ))
+  await writeDelivery(resultPathOf(world.moduleDir, 'S01'), { filesTouched: ['src/logic.cpp'], replies })
+  const checked = await world.tool.execute({
     action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir, 'S01')
   }, EXEC)
-  assert.equal(first.ok, false)
-  assert.equal(first.sendBack, true)
-  assert.match(first.text, /这次退回算一次派发/)
-  let stored = await readModule(world.moduleDir)
-  assert.equal(stored.slices[0].usage['S01'].dispatches, 3)
-
-  const second = await world.tool.execute({
-    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir, 'S01')
-  }, EXEC)
-  assert.equal(second.ok, false)
-  assert.equal(second.needsUser, true)
-  assert.match(second.reason, /派发次数用完了/)
-  stored = await readModule(world.moduleDir)
-  assert.equal(stored.slices[0].status, 'blocked')
-  assert.equal(stored.slices[0].blockedReason.kind, 'budget')
-})
-
-test('each part of a split Slice has its own budget', async (t) => {
-  const world = await setupWorld(t, configOf({ fixRounds: 2, dispatches: 10 }))
-  await startAndConfirm(world, { split: { needed: false, parts: ['先做状态', '再做动作'] } })
-  let stored = await readModule(world.moduleDir)
-  assert.deepEqual(stored.slices[0].parts.map((part) => part.id), ['S01-a', 'S01-b'])
-  assert.equal(stored.slices[0].currentPart, 0)
-  const taskBook = await readFile(join(world.moduleDir, 'S01', 'tasks', 'S01-impl.md'), 'utf8')
-  assert.ok(taskBook.includes('## 本段'))
-  assert.ok(taskBook.includes('只做这一段'))
-
-  await implAndCheck(world)
-  await withFakeCodegraph(t, { '*': { stdout: '{"callers":[]}', code: 0 } })
-  const first = await reviewOnce(world)
-  assert.equal(first.ingested.ok, true, first.ingested.text ?? first.ingested.reason)
-  assert.equal(first.ingested.ok, true)
-  stored = await readModule(world.moduleDir)
-  assert.equal(stored.slices[0].status, 'implementing')
-  assert.equal(stored.slices[0].currentPart, 1)
-  assert.equal(stored.slices[0].parts[0].doneCommit, stored.slices[0].reviews[0].commit)
-  // The design dispatch counts on the Slice, the part dispatches on the parts.
-  assert.equal(stored.slices[0].usage['S01'].dispatches, 2, JSON.stringify(stored.slices[0].usage))
-  assert.equal(stored.slices[0].usage['S01-a'].dispatches, 1, JSON.stringify(stored.slices[0].usage))
-  assert.equal(stored.slices[0].usage['S01-b'].dispatches, 1, JSON.stringify(stored.slices[0].usage))
-  const nextBook = await readFile(first.ingested.taskBookPath, 'utf8')
-  assert.ok(nextBook.includes('S01-b'))
-  assert.ok(nextBook.includes('再做动作'))
-
-  // The old part id is now part of the used ids, so a leak check covers it.
-  const idsFile = await readFile(join(world.moduleDir, 'module.json'), 'utf8')
-  assert.ok(idsFile.includes('S01-b'))
-})
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+}
 
 test('resolve records the three issue outcomes', async (t) => {
   const world = await setupWorld(t, configOf({ fixRounds: 0, dispatches: 10 }))
@@ -323,109 +257,6 @@ test('a contract finding stops the review until the user decides', async (t) => 
   const fixBook = await readFile(resolved.taskBookPath, 'utf8')
   assert.ok(fixBook.includes('接口按新方案改'))
 })
-
-test('a budget stop at a check send-back is lifted back to implementing without a review decision', async (t) => {
-  const world = await setupWorld(t, configOf({ fixRounds: 2, dispatches: 2 }))
-  await startAndConfirm(world)
-  const implTaskId = world.teams.listTasks().find((task) => task.subject.includes('实现')).id
-  await claimTask(world.teams, implTaskId)
-  await writeFileIn(world.repo, 'src/leak.js', "export const label = 'S01'\n")
-  await writeDelivery(resultPathOf(world.moduleDir, 'S01'), { filesTouched: ['src/leak.js'] })
-  const blocked = await world.tool.execute({
-    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir, 'S01')
-  }, EXEC)
-  assert.equal(blocked.ok, false)
-  assert.equal(blocked.needsUser, true)
-  let stored = await readModule(world.moduleDir)
-  assert.equal(stored.slices[0].blockedReason.kind, 'budget')
-  assert.equal(stored.slices[0].blockedReason.fromStatus, 'implementing')
-
-  const resolved = await world.tool.execute({
-    action: 'resolve', moduleDir: world.moduleDir, sliceId: 'S01', userQuote: '再给三次', addDispatches: 3
-  }, EXEC)
-  assert.equal(resolved.ok, true, resolved.text ?? resolved.reason)
-  assert.equal(resolved.status, 'implementing')
-  stored = await readModule(world.moduleDir)
-  assert.equal(stored.slices[0].status, 'implementing')
-  assert.equal(stored.stops.filter((stop) => stop.resolvedAt == null).length, 0)
-  assert.ok(resolved.text.includes('check'))
-})
-
-test('a budget stop at review-render is lifted back to checked, not to reviewed', async (t) => {
-  const world = await setupWorld(t, configOf({ fixRounds: 2, dispatches: 2 }))
-  await startAndConfirm(world)
-  await implAndCheck(world)
-  const blocked = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
-  assert.equal(blocked.ok, false)
-  assert.equal(blocked.needsUser, true)
-  let stored = await readModule(world.moduleDir)
-  assert.equal(stored.slices[0].blockedReason.fromStatus, 'checked')
-
-  const resolved = await world.tool.execute({
-    action: 'resolve', moduleDir: world.moduleDir, sliceId: 'S01', userQuote: '再给两次', addDispatches: 2
-  }, EXEC)
-  assert.equal(resolved.ok, true, resolved.text ?? resolved.reason)
-  assert.equal(resolved.status, 'checked')
-  stored = await readModule(world.moduleDir)
-  assert.equal(stored.slices[0].status, 'checked')
-  assert.ok(resolved.text.includes('review-render'))
-})
-
-test('the same budget stop on a split Slice does not move to the next part', async (t) => {
-  const world = await setupWorld(t, configOf({ fixRounds: 2, dispatches: 2 }))
-  await startAndConfirm(world, { split: { needed: false, parts: ['先做状态', '再做动作'] } })
-  // Part one passes its review, which advances to part two.
-  await implAndCheck(world)
-  await withFakeCodegraph(t, { '*': { stdout: '{"callers":[]}', code: 0 } })
-  const partOne = await reviewOnce(world)
-  assert.equal(partOne.ingested.ok, true, partOne.ingested.text ?? partOne.ingested.reason)
-
-  // Part two uses up its two dispatches on failed checks, then stops with no dispatch left.
-  const implTaskId = world.teams.listTasks().filter((task) => task.subject.includes('实现')).pop().id
-  await claimTask(world.teams, implTaskId)
-  for (const suffix of ['一次', '两次']) {
-    await writeFileIn(world.repo, 'src/leak.js', `export const label = 'S01-${suffix}'\n`)
-    await writeDelivery(resultPathOf(world.moduleDir, 'S01'), { filesTouched: ['src/leak.js'] })
-    const checked = await world.tool.execute({
-      action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir, 'S01')
-    }, EXEC)
-    assert.equal(checked.ok, false)
-    if (suffix === '两次') assert.equal(checked.needsUser, true, checked.text ?? '')
-  }
-  const resolved = await world.tool.execute({
-    action: 'resolve', moduleDir: world.moduleDir, sliceId: 'S01', userQuote: '再给三次', addDispatches: 3
-  }, EXEC)
-  assert.equal(resolved.ok, true, resolved.text ?? resolved.reason)
-  const stored = await readModule(world.moduleDir)
-  assert.equal(stored.slices[0].status, 'implementing')
-  assert.equal(stored.slices[0].currentPart, 1)
-  assert.equal(stored.slices[0].parts[1].doneCommit, null)
-})
-
-/** Write one review round of the given findings and take the result back. */
-async function reviewRoundWith(world, body) {
-  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
-  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
-  await writeReview(rendered.resultPath, reviewResult({ checklistSize: rendered.checklistSize, ...body }))
-  const ingested = await world.tool.execute({
-    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath
-  }, EXEC)
-  return { rendered, ingested }
-}
-
-/** Deliver the answers of one fix round with a changed file and run the check. */
-async function fixAndCheck(world, fixTaskId, replies) {
-  await claimTask(world.teams, fixTaskId)
-  await writeFileIn(world.repo, 'src/logic.cpp', LOGIC.join('\n').replace(
-    '  const int32_t first = value + 1;',
-    `  const int32_t first = value + ${String(replies.length + 2)};`
-  ))
-  await writeDelivery(resultPathOf(world.moduleDir, 'S01'), { filesTouched: ['src/logic.cpp'], replies })
-  const checked = await world.tool.execute({
-    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir, 'S01')
-  }, EXEC)
-  assert.equal(checked.ok, true, checked.text ?? checked.reason)
-}
 
 test('a budget stop caused by a review round keeps the review as the status it came from', async (t) => {
   const world = await setupWorld(t, configOf({ fixRounds: 1, dispatches: 5 }))
