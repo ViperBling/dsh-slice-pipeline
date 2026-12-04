@@ -541,6 +541,20 @@ test('permission decisions never trust a command name and never grant a lasting 
     assert.equal(decision.optionId, 'allow-once', command)
     assert.equal(decision.reason, 'execute:read-only', command)
   }
+  // ACP permission requests may carry the command in another documented input shape.
+  const alternateInputs = [
+    { input: { command: 'codegraph callers externalArgsOf' } },
+    { arguments: { command: 'codegraph callers externalArgsOf' } },
+    { parameters: { command: 'codegraph callers externalArgsOf' } },
+    { params: { command: 'codegraph callers externalArgsOf' } },
+    { rawInput: 'codegraph callers externalArgsOf' },
+    { rawInput: '{"command":"codegraph callers externalArgsOf"}' }
+  ]
+  for (const input of alternateInputs) {
+    const decision = decideAntiGravityPermission({ kind: 'execute', ...input }, PERMISSION_OPTIONS)
+    assert.equal(decision.behavior, 'allow', JSON.stringify(input))
+    assert.equal(decision.optionId, 'allow-once', JSON.stringify(input))
+  }
   // Everything unproven is refused with the precise reason.
   const unproven = [
     ['git status && rm -rf .', 'execute:chaining'],
@@ -604,6 +618,8 @@ test('read-only command verification allows the documented read commands', () =>
     'git ls-files | sort -rn',
     'git log --pretty=oneline',
     'git diff --submodule=short',
+    'git diff -M',
+    'git log -n 5',
     'grep --color=never foo',
     'rg "foo$" lib'
   ]
@@ -651,12 +667,32 @@ test('read-only command verification refuses chaining, redirection, expansion an
     ['rg ^" & del /q a.md & rem "', 'execute:unverifiable'],
     ["rg ' ; rm -rf . ; # '", 'execute:unverifiable'],
     ['rg –version', 'execute:unverifiable'],
+    ['rg ' + String.fromCharCode(92) + '--pre=evil foo', 'execute:unverifiable'],
+    ['git diff ' + String.fromCharCode(92) + '--output=pwned.txt', 'execute:unverifiable'],
+    ['rg foo\u00A0--pre=evil\u00A0.', 'execute:unverifiable'],
+    ['git diff HEAD\u00A0--output=pwned.txt', 'execute:unverifiable'],
+    ['rg foo | sort -bottom -', 'execute:disallowed-option'],
+    ['git ls-files | sort -bottom package.json', 'execute:disallowed-option'],
+    ['rg \'"\' " && del /q a.md & rem "', 'execute:unverifiable'],
+    ['rg %COMSPEC%', 'execute:unverifiable'],
+    ['rg !', 'execute:unverifiable'],
+    ['rg a" ; Set-Content pwned.txt hi ; #"', 'execute:unverifiable'],
+    ["rg 'a --pre=evil x' package.json", 'execute:unverifiable'],
+    ["git diff 'a --output=pwned.txt --'", 'execute:unverifiable'],
+    ['type package.json | sort /o pwned.txt', 'execute:disallowed-argument'],
+    ['type package.json | sort /output pwned.txt', 'execute:disallowed-argument'],
+    ['rg foo\u200Bbar', 'execute:unverifiable'],
+    ['rg foo\uFEFFbar', 'execute:unverifiable'],
     ['git -c core.pager=evil log', 'execute:disallowed-option'],
     ['git --exec-path=/tmp log', 'execute:disallowed-option'],
     ['git --work-tree=/tmp status', 'execute:disallowed-option'],
     ['git diff --submodule --output=x', 'execute:disallowed-option'],
     ['git log --pretty --output=x', 'execute:disallowed-option'],
     ['git diff --submodule --ext-diff', 'execute:disallowed-option'],
+    ['git diff -Mn --output=pwned.txt', 'execute:disallowed-option'],
+    ['git log -Mn --output=pwned.txt', 'execute:disallowed-option'],
+    ['git show -Mn --output=pwned.txt', 'execute:disallowed-option'],
+    ['git diff -Mn --ext-diff', 'execute:disallowed-option'],
     ['grep --color --unknown', 'execute:disallowed-option'],
     ['git diff --output=x', 'execute:disallowed-option'],
     ['git log --exec=evil', 'execute:disallowed-option'],
@@ -780,6 +816,11 @@ test('structured result selection keeps the root object and honors the schema', 
   assert.deepEqual(parseAntiGravityStructuredResult(example + body, validate), { ok: true, value: expected })
   const outer = '```json\n' + body + '\n```\n'
   assert.deepEqual(parseAntiGravityStructuredResult(example + outer, validate), { ok: true, value: expected })
+  const crlfExample = '```json\r\n{"note":"example only"}\r\n```\r\n\r\n'
+  const crlfOuter = '```json\r\n' + body + '\r\n```'
+  assert.deepEqual(parseAntiGravityStructuredResult(crlfExample + crlfOuter, validate), { ok: true, value: expected })
+  const invalidOuter = 'Tool failed with { reason\n' + body + '\n(end })'
+  assert.deepEqual(parseAntiGravityStructuredResult(invalidOuter, validate), { ok: true, value: expected })
 })
 
 test('an async result validator is refused before the task starts', async () => {
