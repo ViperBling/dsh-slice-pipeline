@@ -9,6 +9,7 @@ import { mkdir, readFile, rm, writeFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readModule } from '../lib/slice-module/store.js'
+import { renderModuleDoc } from '../lib/slice-module/module-doc.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
@@ -708,4 +709,59 @@ test('a downstream slice that starts while the check runs stops the write-back',
   assert.ok(rejected.reason.includes('先和用户确认'))
   const after = await readModule(world.moduleDir)
   assert.equal(after.slices[0].status, 'delivered')
+})
+
+test('the waiver count includes the slices that were taken back, and names them', async (t) => {
+  const world = await setupWorld(t)
+  // One Slice waived with the user's own words, and the module-level waiver opened later.
+  const started = await world.tool.execute({
+    action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01', waiveDesign: true, userQuote: '这一片不用设计'
+  }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  await world.tool.execute({
+    action: 'decide', moduleDir: world.moduleDir, text: '整个模块免设计', reason: '用户要求',
+    userQuote: '整个模块都不用设计', waiveDesign: true
+  }, EXEC)
+
+  const active = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.equal(active.waiver.waivedCount, 1)
+  assert.equal(active.waiver.moduleWaiverState, 'active')
+  assert.deepEqual(active.waiver.waivedSlices.map((item) => item.sliceId), ['S01'])
+  assert.ok(active.text.includes('设计豁免：本模块已豁免 1 片'), active.text)
+
+  // Taking the module-level waiver back keeps the record readable but changes the state it reports.
+  await world.tool.execute({
+    action: 'decide', moduleDir: world.moduleDir, text: '恢复设计', reason: '用户改主意',
+    userQuote: '还是要设计', waiveDesign: false
+  }, EXEC)
+  const revoked = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.equal(revoked.waiver.moduleWaiverState, 'revoked')
+  // The revoked object stays on the answer so the earlier decision can still be audited.
+  assert.equal(revoked.waiver.moduleWaiver?.id, 'W01')
+  assert.equal(revoked.waiver.waivedCount, 1)
+
+  // A waived Slice that was taken back stays in the count and is named as taken back: the record is
+  // part of the audit trail, and a number that quietly shrank would contradict the Slice line below it.
+  const stored = await readModule(world.moduleDir)
+  stored.slices[0].status = 'reverted'
+  await writeFile(join(world.moduleDir, 'module.json'), `${JSON.stringify(stored, null, 2)}\n`, 'utf8')
+  const afterRevert = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.equal(afterRevert.waiver.waivedCount, 1)
+  assert.equal(afterRevert.waiver.revertedCount, 1)
+  assert.deepEqual(afterRevert.waiver.waivedSlices.map((item) => ({ id: item.sliceId, reverted: item.reverted })), [
+    { id: 'S01', reverted: true }
+  ])
+  assert.ok(afterRevert.text.includes('设计豁免：本模块已豁免 1 片（其中已退回 1 片：S01；'), afterRevert.text)
+  const onDisk = JSON.parse(await readFile(join(world.moduleDir, 'module.json'), 'utf8'))
+  assert.equal(onDisk.slices[0].waiver.byUser, true)
+  // `status`, `module.md`, the report and `close` read the same statistic, so they print the same line.
+  assert.ok(renderModuleDoc(onDisk).includes('设计豁免：本模块已豁免 1 片（其中已退回 1 片：S01；'))
+})
+
+test('a module that never opened a waiver reports none', async (t) => {
+  const world = await setupWorld(t)
+  const status = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.equal(status.waiver.moduleWaiverState, 'none')
+  assert.equal(status.waiver.moduleWaiver, null)
+  assert.equal(status.waiver.waivedCount, 0)
 })

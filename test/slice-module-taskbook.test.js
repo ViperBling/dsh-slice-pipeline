@@ -5,8 +5,8 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  designerPrompt, dispatchHint, dispatchMessage, externalReviewerPrompt, externalSchemaOf, fixPrompt, reviewerPrompt,
-  sha12, taskerPrompt, writeTaskBook
+  designerPrompt, dispatchHint, dispatchMessage, externalDesignerPrompt, externalReviewerPrompt, externalSchemaOf,
+  fixPrompt, reviewerPrompt, sha12, taskerPrompt, writeTaskBook
 } from '../lib/slice-module/taskbook.js'
 import { compileAntiGravitySchema } from '../lib/antigravity-cli.js'
 import { codeExtensionsOf } from '../lib/slice-module/p4-rules.js'
@@ -152,6 +152,8 @@ test('the dispatch message is exactly three lines pointing at the file', () => {
   assert.ok(lines[0].includes('C:/m/task.md'))
   assert.ok(lines[1].includes('abc123abc123'))
   assert.ok(lines[2].includes('不要凭它猜任务'))
+  // The third line is where the child is told its answer has to be the receipt the plugin verifies.
+  assert.ok(lines[2].includes('末尾 JSON 回执格式'))
 })
 
 test('the dispatch hint splits the model route and omits parameters that are not set', () => {
@@ -166,6 +168,11 @@ test('the dispatch hint splits the model route and omits parameters that are not
   assert.ok(hint.example.includes("reasoning_effort: 'high'"))
   assert.ok(hint.example.startsWith('subagent({'))
   assert.ok(!hint.example.includes('null'))
+  // The hint carries the receipt contract, so the Lead does not have to remember the field list.
+  assert.equal(hint.receiptContract.role, 'tasker')
+  assert.deepEqual(hint.receiptContract.required, ['status', 'role', 'artifactPath', 'artifactSha12', 'summary'])
+  assert.ok(hint.example.includes('回执要求：子智能体最后只回复一个合法 JSON 对象'))
+  assert.ok(hint.example.includes('artifactSha12'))
 
   // A route with a provider/model pair but no reasoning effort leaves that one key out.
   const noEffort = dispatchHint({
@@ -234,6 +241,11 @@ test('the designer task book names the task, both output files and the rules', (
   // The reply echoes the task book fingerprint instead of asking the Designer to hash a file.
   assert.ok(prompt.includes('本任务书末尾「任务书指纹」那一行的值'))
   assert.ok(!prompt.includes('把文件全文按 UTF-8 算 SHA-256'))
+  // The closing section is the receipt the plugin verifies, and the design.md pair is part of it.
+  assert.ok(prompt.includes('## 10. 最后只回复'))
+  assert.ok(prompt.includes('"artifactPath":"C:/module/S01/design.json"'))
+  assert.ok(prompt.includes('"designMdSha12"'))
+  assert.ok(prompt.includes('散文只写在 summary 字段里'))
 })
 
 test('the tasker task book carries every confirmed decision, the quote and the delivery path', () => {
@@ -276,7 +288,12 @@ test('the tasker task book carries every confirmed decision, the quote and the d
   assert.ok(prompt.includes('contractQuestions'))
   assert.ok(prompt.includes('S01'))
   assert.ok(prompt.includes('状态文件'))
-  assert.ok(prompt.includes('"resultPath":"C:/module/S01/results/results.json"'))
+  // The reply is the receipt: the artifact path plus its own fingerprint, not the old `resultPath` echo.
+  assert.ok(prompt.includes('"artifactPath":"C:/module/S01/results/results.json"'))
+  assert.ok(prompt.includes('"role":"tasker"'))
+  assert.ok(prompt.includes('"taskBookSha12"'))
+  assert.equal(prompt.includes('"resultPath"'), false)
+  assert.ok(prompt.includes('## 11. 最后只回复'))
   assert.ok(!prompt.includes('D02：用任务板'))
   // The number recorded at this confirmation is also in the forbidden list of section 8.
   const forbiddenLine = prompt.split('\n').find((line) => line.startsWith('- 编号：'))
@@ -414,7 +431,11 @@ test('the reviewer task book names the three files, the rules and the result sha
   assert.ok(prompt.includes('只要某条 checklist 答了 issue'))
   assert.ok(prompt.includes('checkItem'))
   assert.ok(prompt.includes('id-leak'))
-  assert.ok(prompt.includes('"resultPath":"C:/module/S01/results/S01-R2-review.json"'))
+  assert.ok(prompt.includes('"artifactPath":"C:/module/S01/results/S01-R2-review.json"'))
+  assert.ok(prompt.includes('"role":"reviewer"'))
+  assert.ok(prompt.includes('"findings":[{"severity":"red"'))
+  assert.ok(prompt.includes('各级数量必须与结果文件的 findings 完全一致'))
+  assert.ok(prompt.includes('## 7. 最后只回复'))
   assert.ok(prompt.includes('本任务书末尾「任务书指纹」那一行的值'))
 })
 
@@ -447,10 +468,111 @@ test('the fix task book points at the issue list and asks for one reply per issu
   assert.ok(prompt.includes('## 5. 代码里禁止出现的编号'))
   assert.ok(prompt.includes('问题编号（段编号加 R、轮次和序号）同样不能写进代码'))
   assert.ok(prompt.includes('replies` 要覆盖清单里的每个编号'))
-  assert.ok(prompt.includes('"resultPath":"C:/module/S01/results/S01-fix-R1.json"'))
+  // A fix round answers with the same receipt shape as an implementation round.
+  assert.ok(prompt.includes('"artifactPath":"C:/module/S01/results/S01-fix-R1.json"'))
+  assert.ok(prompt.includes('"role":"tasker"'))
+  assert.ok(prompt.includes('## 9. 最后只回复'))
   // The declared exceptions and asset requests are whole-Slice lists, like filesTouched.
   assert.ok(prompt.includes('本 Slice 到目前为止改过的全部文件'))
   assert.ok(prompt.includes('`includeExceptions` 和 `assetRequests` 也一样'))
+})
+
+test('every built-in task book ends with a receipt the plugin can parse and verify', () => {
+  const module = sampleModule()
+  const slice = module.slices[0]
+  const designer = designerPrompt({
+    module, slice, pluginRoot: 'C:/plugin', sliceDir: 'C:/module/S01', designTaskId: 'task-3'
+  })
+  const tasker = taskerPrompt({
+    module,
+    slice: { ...slice, status: 'implementing', snapshots: { base: 'abc', baseStatus: [] } },
+    moduleDir: 'C:/module',
+    sliceDir: 'C:/module/S01',
+    implTaskId: 'task-4',
+    userQuote: '按设计做',
+    resultPath: 'C:/module/S01/results/S01-impl.json'
+  })
+  const reviewer = reviewerPrompt({
+    module,
+    slice,
+    partId: 'S01',
+    round: 1,
+    reviewTaskId: 'task-9',
+    commonPath: 'C:/plugin/docs/shared/review.md',
+    focusPath: 'C:/plugin/docs/focus/plugin-dev.md',
+    packagePath: 'C:/module/S01/S01-R1-package.md',
+    resultPath: 'C:/module/S01/results/S01-R1-review.json',
+    scope: ['lib/'],
+    reason: '第一轮'
+  })
+  const fix = fixPrompt({
+    module,
+    slice,
+    moduleDir: 'C:/module',
+    sliceDir: 'C:/module/S01',
+    fixTaskId: 'task-10',
+    round: 1,
+    issuesPath: 'C:/module/S01/S01-R1-issues.json',
+    implTaskBookPath: 'C:/module/S01/tasks/S01-impl.md',
+    resultPath: 'C:/module/S01/results/S01-fix-R1.json',
+    scope: ['lib/']
+  })
+  // The one JSON line of a task book is a template the child copies: it has to parse as it stands.
+  const receiptOf = (prompt) => {
+    const line = prompt.match(/^\{"status":"ok".*$/m)
+    assert.ok(line !== null, '任务书末尾没有回执模板')
+    return JSON.parse(line[0])
+  }
+  const receipts = { designer: receiptOf(designer), tasker: receiptOf(tasker), reviewer: receiptOf(reviewer), fix: receiptOf(fix) }
+  assert.equal(receipts.designer.role, 'designer')
+  assert.equal(receipts.tasker.role, 'tasker')
+  assert.equal(receipts.reviewer.role, 'reviewer')
+  // A fix round is the same role as an implementation round, so the same verifier accepts it.
+  assert.equal(receipts.fix.role, 'tasker')
+  assert.equal(receipts.tasker.artifactPath, 'C:/module/S01/results/S01-impl.json')
+  assert.equal(receipts.reviewer.artifactPath, 'C:/module/S01/results/S01-R1-review.json')
+  assert.equal(receipts.fix.artifactPath, 'C:/module/S01/results/S01-fix-R1.json')
+  assert.equal(receipts.designer.artifactPath, 'C:/module/S01/design.json')
+  assert.equal(receipts.designer.designPath, 'C:/module/S01/design.md')
+  for (const receipt of Object.values(receipts)) {
+    // The five required fields are there, and so is the task book fingerprint the child echoes back.
+    for (const field of ['status', 'role', 'artifactPath', 'artifactSha12', 'summary']) {
+      assert.ok(field in receipt, `回执模板缺 ${field}`)
+    }
+    assert.ok(typeof receipt.taskBookSha12 === 'string' && receipt.taskBookSha12.includes('任务书指纹'))
+    // Explanation belongs in `summary`; the reply itself stays one bare object.
+    assert.ok(!receipt.summary.startsWith('好了'))
+  }
+  // Only the Designer hands over a second file, and only the Reviewer indexes findings.
+  assert.ok(receipts.designer.designMdSha12 !== undefined)
+  assert.equal(receipts.tasker.designMdSha12, undefined)
+  assert.ok(Array.isArray(receipts.reviewer.findings))
+  assert.equal(receipts.tasker.findings, undefined)
+})
+
+test('the external task books say the host writes the result and skip the built-in receipt', () => {
+  const module = sampleModule()
+  const designer = externalDesignerPrompt({
+    module, slice: module.slices[0], pluginRoot: 'C:/plugin', sliceDir: 'C:/module/S01'
+  })
+  const reviewer = externalReviewerPrompt({
+    module,
+    slice: module.slices[0],
+    partId: 'S01',
+    round: 1,
+    commonPath: 'C:/plugin/docs/shared/review.md',
+    focusPath: 'C:/plugin/docs/focus/plugin-dev.md',
+    packagePath: 'C:/module/S01/S01-R1-package.md',
+    scope: ['lib/'],
+    reason: '第一轮'
+  })
+  for (const prompt of [designer, reviewer]) {
+    // The host publishes the file and the receipt, so an external answer never names a path receipt.
+    assert.ok(prompt.includes('外部只读通道'))
+    assert.ok(prompt.includes('不走内置角色的路径回执'))
+    assert.equal(prompt.includes('artifactSha12'), false)
+    assert.equal(prompt.includes('taskBookSha12'), false)
+  }
 })
 
 test('an empty code extension list keeps the P4 task books from naming default extensions', () => {

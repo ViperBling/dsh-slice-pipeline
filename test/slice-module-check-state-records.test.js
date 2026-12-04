@@ -593,12 +593,15 @@ test('a review result with no package count cannot be rebuilt from a broken reco
     delete stored.slices[0].reviews[0].checklistSize
   })
 
-  await assert.rejects(
-    () => world.tool.execute({
-      action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath
-    }, EXEC),
-    /不是文本/
-  )
+  const failure = await world.tool.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath
+  }, EXEC).then(() => null, (thrown) => thrown)
+  assert.ok(failure !== null, '读不出 patch 的记录不能用来判这一轮')
+  // The reader underneath already names the tool, so the action may not name it a second time: one
+  // `slice_module：` and nothing else, even though the message travelled through two layers.
+  assert.match(String(failure.message), /不是文本/)
+  assert.ok(String(failure.message).startsWith('slice_module：'), failure.message)
+  assert.equal(String(failure.message).includes('slice_module：slice_module：'), false, failure.message)
   // Nothing was taken in: the round is still waiting for a result it can be judged against.
   const after = await readModule(world.moduleDir)
   assert.equal(after.slices[0].reviews[0].ingestedAt ?? null, null)

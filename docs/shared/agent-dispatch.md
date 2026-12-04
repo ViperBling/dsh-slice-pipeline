@@ -21,7 +21,7 @@
 
 ## 派发协议
 
-1. **派发类动作返回任务书**：`slice-start`、`design-confirm`、`review-render` 返回 `taskBookPath`（任务书文件）、`sha12`（任务书正文 SHA-256 的前 12 位，用来确认子智能体读到的是同一份）、`dispatchMessage`（三行短消息），可能还有 `dispatchHint`（拼好的 provider / model / 推理档位）。
+1. **派发类动作返回任务书**：`slice-start`、`design-confirm`、`review-render` 返回 `taskBookPath`（任务书文件）、`sha12`（任务书正文 SHA-256 的前 12 位，用来确认子智能体读到的是同一份）、`dispatchMessage`（三行短消息）、`handoff`（这一步的交接记录，形状见下一节），可能还有 `dispatchHint`（拼好的 provider / model / 推理档位）。
 2. **派发**：调用 `subagent`，`prompt` **原样用 `dispatchMessage`**；不要复制任务书全文——子智能体自己会 `read` 那个文件。名字按返回提示取（如 `designer-s03`、`tasker-s03`、`reviewer-s03-r1`）。
 3. **结束回合**：派发完就把本轮收尾（一句话说明在等谁），**不要紧接着 `wait_agent`**。子智能体完成会自动开新回合，届时再调用回收结果的动作用（`design-ingest`、`check`、`review-ingest`）。
 4. **中途补信息**：`send_message({ agent, message })` 后同样结束回合。运行中的子智能体在下一步收到；空闲的会被拉起来开新回合。
@@ -29,6 +29,25 @@
 6. **要打断**：`interrupt_agent`；打断后要它继续做，仍用 `send_message`。
 
 这一份协议只管**内置子智能体**。Designer 或 Reviewer 开着外部 CLI 时，那一步不用 `subagent`、也不用三行消息：派发类动作会额外返回 `externalDispatch`（`cli` 和 `args`），把 `args` 原样交给 `external_agent_run`，它成功返回的 `resultPath` 才是收件用的东西（设计交给 `design-ingest`，审查交给 `review-ingest`）。外部角色不在团队任务板上认领任务，收件成功后由插件以 Lead 身份把这次派发的任务标完成；失败、取消或结果无效都只报错，重派由人明确再调一次派发动作。Tasker、修复轮和下一段始终走内置子智能体。
+
+## 交接字段与回执（Lead 只认路径和 `sha12`）
+
+插件在有交接的动作返回里放一份交接记录，Lead 只认里面的路径和指纹，不认子智能体的自述：
+
+| 字段 | 谁给 | 形状与用途 |
+| :--- | :--- | :--- |
+| `handoff` | 有交接的动作都带 | `{ role, artifactPath, sha12, schemaVersion: 1 }`：`role` 是这一步的交付方（`designer` 交设计稿，`tasker` 交实现或检查，`reviewer` 交审查结果，`lead` 交报告或被豁免的设计稿），`artifactPath` 是产物文件的绝对路径，`sha12` 是那个文件字节的前 12 位；设计被豁免、后台检查和没有交接的停下返回 `null` |
+| `implPath` | `design-confirm`、`review-ingest`、`resolve` 的修复轮返回，`check` 也认这个参数名 | Tasker 应该写的交付文件绝对路径；`resultPath`、`implPath`、`receipt.artifactPath` 是同一份文件的三个名字，同时传就必须指向同一个文件 |
+| `codeReview` | `review-render` 返回、`review-ingest` 认 | `{ reviewPath, sha12? }`：这一轮审查结果文件；`sha12` 可以不带，带了就要和磁盘字节一致 |
+| `findingsPath` + `findingsSha12` | `review-ingest`、`resolve` 返回，`check` 在修复轮认 | 本轮修复清单的绝对路径和它的指纹；`check` 只收正好是本轮那一份 |
+
+三条原则：
+
+1. **任务书只带路径，不内联正文**：派发消息只有三行——任务书路径、任务书指纹、照文件执行的提示；正文由子智能体自己 `read`，不要复制任务书，也不要改写。子智能体的回复同样只交路径和指纹，不把产物正文塞进消息。
+2. **子智能体只回一个裸 JSON 回执**：必填 `status`、`role`、`artifactPath`、`artifactSha12`、`summary`，可带 `questions`、`findings`、`taskBookSha12`、`designPath`、`designMdSha12`。JSON 外面不写散文，也不用代码围栏包起来；`receipt` 参数就把这段原文交回插件。
+3. **交接靠文件传递**：下一步的动作只从 `handoff`、`implPath`、`codeReview`、`findingsPath` 里取文件。说「做完了」不算数：文件要在规定目录里、指纹要和磁盘字节一致、内容要能过同一套校验，插件才收件并推进状态。
+
+`receipt` 由 `design-ingest`、`check`、`review-ingest` 接收，可以是对象，也可以把子智能体回复的原文当字符串传；传了就按完整回执核对（字段、角色、目录、指纹、摘要和产物内容是否对得上），缺一项都不收。
 
 ## 名字与生命周期
 

@@ -86,6 +86,16 @@ flowchart TB
 - Designer、Reviewer 派出后，按 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）到点用 `send_message` 问一句进展。
 - 子智能体自己写设计稿、代码、报告和审查结果；Lead 不代写，也不直接改代码。
 
+## 4.1 设计豁免（只按用户明确要求）
+
+用户明确说不必派 Designer 时，才允许跳过这一步。没有用户原话就不许跳，也不要主动提议。
+
+- **逐片豁免**：`slice-start` 带 `waiveDesign: true` 和 `userQuote`。插件不派子智能体、不写任务书、也不占派发次数，返回 `designTemplate`、`designMdTemplate`、`designPaths`，`handoff` 是 `null`。
+- **逐模块豁免**：`decide` 带 `waiveDesign: true` 和 `userQuote`，打开模块级豁免并拿到 `W01` 这样的豁免编号；之后每片的 `slice-start` 不带原话也能跳过 Designer。撤销用 `decide` 带 `waiveDesign: false` 和 `userQuote`：只对后面的 Slice 生效，已经豁免过的片保留原记录，旧的那条进 `module.waiverHistory`。模块级豁免生效期间，仍可以对某一单片的 `slice-start` 带 `waiveDesign: false` 恢复派 Designer，旧的 `slice.waiver` 归档进 `waiverHistory`。
+- **只免 Designer，不降级**：豁免跳过的只是「派 Designer」这一步。Lead 自己把模板填成真实范围（范围、验证命令、风险、待决定的问题都要写），写成 `design.md` 和 `design.json`，再照常 `design-ingest`（回执的 `role` 写 `lead`）和 `design-confirm`。基线快照、实现、检查、审查、报告一步都不能少——豁免不等于少写设计稿，更不等于跳过审查。
+- **看得见**：`status` 会写「设计豁免：本模块已豁免 N 片（其中已退回 M 片：列出退回的片；模块级豁免：有 / 已撤销 / 无）」，退回的片也算在 N 里，所以括号里把它们点名；每个 Slice 的状态行标出「已豁免 Designer（逐片原话）」或「已豁免 Designer（引用模块豁免 W01）」；`module.md` 的状态列和 `report` 末尾的「附：设计豁免」写的是同一句话，还带着用户原话和时间。
+- **和编号一样留痕**：豁免编号 `W01` 起往后排，只出现在讨论、记录和报告里，不要写进代码。
+
 ## 5. 什么时候停下问用户
 
 需要用户决定时插件会写明原因；能记成停下状态的会改成"等你决定"，下一个会话用 `status` 能看到。
@@ -175,3 +185,13 @@ Designer 或 Reviewer 开着外部 CLI 时，Lead 的步骤还是那几步，只
 1. 新会话加载 Skill 后先调 `status`：看契约版本、每个 Slice 的状态、预算用量、下一步建议、快照库大小。
 2. 上一个会话如果在一个 Slice 中途结束，`status` 会说明剩下的步骤，并把没做完的任务重建到新会话的任务板上；上一个会话的子智能体不能续用，重新派即可——新子智能体读任务书、交付文件和审查结果就能接上。
 3. 推荐每个 Slice 一个新会话；同一个会话里做两个 Slice 不禁止，但上下文会更长。
+
+## 10. 轻量通道（单次小改动不进流水线）
+
+只有用户明确说要这样改（例如"这一下不用开模块"）时才走这条通道；Lead 自己觉得"这改动很小"不算数。
+
+- **没有模块记录**：不 `init`，没有 `module.json`、没有大纲、没有基线快照、没有 `module.md`，也不在任务板上建任务链。
+- **这些动作都用不了**：`check`、`review-render`、`review-ingest`、`revert`、`report`、`accept`、`submitted` 都以模块和 Slice 为前提；要让它们做的事，只有回到模块流程才有。
+- **不计入模块统计**：这段改动不出现在任何模块的 Slice 列表、预算计数、快照库和阶段报告里，`status` 也看不到它。
+- **交付要求不降**：改动照样留在用户的工作区、由用户自己提交；Lead 仍要如实报告验证情况，没跑编译或测试就写"未验证"，并说清改了哪些文件、怎么验的。小改动也交给子智能体做，不借这条通道绕开"Lead 不直接改代码"。
+- **该回流水线的信号**：改动不止一处、要改接口或行为、要看证据或要审查、用户改口要留记录——就停下，按 `init` 建模块重新走。

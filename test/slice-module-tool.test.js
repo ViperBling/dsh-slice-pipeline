@@ -58,6 +58,16 @@ test('the canonical definition keeps the fixed parameter table', () => {
   assert.equal(canonical.parameters.properties.full.type, 'boolean')
   assert.equal(canonical.parameters.properties.leakExceptions.type, 'array')
   assert.equal(canonical.parameters.properties.leakExceptions.items.type, 'string')
+  // `receipt` is written in the author dialect as `type: 'json'`, which canonicalizes to a parameter
+  // without a declared type: any JSON is accepted. Only the description carries the field contract.
+  assert.equal(canonical.parameters.properties.receipt.type, undefined)
+  assert.match(canonical.parameters.properties.receipt.description, /status/)
+  assert.match(canonical.parameters.properties.receipt.description, /artifactSha12/)
+  assert.match(canonical.parameters.properties.receipt.description, /summary/)
+  // The optional half is named too, so a model is not told to drop fields the verifier accepts.
+  for (const optional of ['findings', 'questions', 'taskBookSha12', 'designPath', 'designMdSha12']) {
+    assert.ok(canonical.parameters.properties.receipt.description.includes(optional), optional)
+  }
   assert.equal(typeof canonical.execute, 'function')
   assert.equal(typeof canonical.output.render, 'function')
 })

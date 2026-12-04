@@ -44,6 +44,12 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 - 补信息、修复轮都用 `send_message` 发给同一个子智能体；修复轮不要重新 `subagent` 同名。
 - Designer 和 Reviewer 派出后，按 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）到点用 `send_message` 问一下进展。
 
+## 回执、豁免和轻量通道
+
+- **回执是 JSON**：子智能体最后只回一个裸 JSON 对象，必填 `status`、`role`、`artifactPath`、`artifactSha12`、`summary`，外面不写散文、不用代码围栏；`design-ingest` / `check` / `review-ingest` 用 `receipt` 参数把原文交回插件核对。交接只认动作返回的 `handoff`（`role`、`artifactPath`、`sha12`）和文件本身。
+- **豁免要用户原话**：`slice-start` 带 `waiveDesign: true` 和 `userQuote` 才跳过 Designer；`decide` 带 `waiveDesign: true` 是逐模块豁免，带 `false` 是撤销。豁免只免「派 Designer」：设计稿、`design-ingest`、`design-confirm`、基线、检查和审查照常走，不降级。
+- **轻量通道**：用户明确说单次小改动不进流水线时才用——不建模块、没有 `module.json` 和基线，`check` / `review-render` / `revert` 都用不了，也不计入模块统计；改动照样交子智能体做，验证情况如实报告。
+
 ## 外部 CLI 的两个角色
 
 - `externalAgents.designer` 或 `externalAgents.reviewer` 开着外部 CLI 时，那一步不派 `subagent`：`slice-start` / `review-render` 会返回 `externalDispatch.cli` 和一份 `args`，把 `args` 原样交给 `external_agent_run`。

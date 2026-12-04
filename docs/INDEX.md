@@ -18,14 +18,14 @@
 
 | 文档 | 给谁看 | 内容 |
 | :--- | :--- | :--- |
-| `docs/module/lead-guide.md` | 模块流程里的 Lead | 三处状态、模块级和每个 Slice 的流程、什么时候停下问用户、审查和预算、编号规则、设置项、换会话怎么接上 |
+| `docs/module/lead-guide.md` | 模块流程里的 Lead | 三处状态、模块级和每个 Slice 的流程、设计豁免、什么时候停下问用户、审查和预算、编号规则、设置项、换会话怎么接上、轻量通道 |
 | `docs/module/actions.md` | 模块流程里的 Lead | `slice_module` 每个动作的调用时机、必填参数、返回什么、下一步 |
 | `docs/module/designer-guide.md` | Designer | 先读代码再下结论、阶段大纲怎么写、垂直切片和宽改、设计稿八个小节和 `design.json` 格式 |
 | `docs/review/review-standard.md` | 单独审查时的 Reviewer | 什么时候用、codegraph 检索约定（第 2 节）、分级和必须修、每条问题怎么写、先读侧重文件 |
 | `docs/patch-delivery/standard.md` | 实现和修复的 Tasker | 代码放置与 include 顺序（用户硬要求，违反算必须修） |
 | `docs/diagrams/standard.md` | 写文档配图的人 | Mermaid 用法和结构校验，禁止 ASCII 画框 |
 | `docs/shared/plain-language.md` | 所有写给人看的文本的人 | 读者假设、术语和措辞、审查意见的三段写法、禁用词表 |
-| `docs/shared/agent-dispatch.md` | 模块流程里的 Lead | `subagent` / `send_message` / `list_agents` / `wait_agent` 的真实语义、任务书路径和指纹的派发协议、名字和生命周期 |
+| `docs/shared/agent-dispatch.md` | 模块流程里的 Lead | `subagent` / `send_message` / `list_agents` / `wait_agent` 的真实语义、派发协议、交接字段和回执契约、名字和生命周期 |
 | `docs/shared/external-claude-cli-troubleshooting.md` | 用外部 Claude Code 通道的人 | 本机 CLI 的认证、模型和 thinking 环境问题，以及回退方式 |
 | `docs/global-agents-entry.md` | 用户和维护者 | 用来替换 `~/.dsh/AGENTS.md` 的全局轻量入口模板，不由 Skill 正文加载 |
 

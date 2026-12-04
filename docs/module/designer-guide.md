@@ -79,11 +79,28 @@
 - 设计稿、`design.json` 和以后报告里的文字都按"给没参加对话的同事看"来写：先结论后依据、技术术语第一次出现解释一句、不写内部流程用语。
 - 设计稿只写进 `<sliceDir>/design.md` 和 `<sliceDir>/design.json`；不改工作区代码、不派子智能体、不调用 `slice_module`。
 - 代码里不能出现的编号（`S` 开头的 Slice 编号、`D` 开头的决定编号）在设计稿里要提醒 Tasker；设计稿本身讲流程时可以举例。
-- 交付后只回复 `{"designPath":"……","sha12":"……"}`，路径和指纹按任务的返回要求填。
+- 交付后**只回复一个裸 JSON 对象**（回执）：JSON 外面不写散文，也不用代码围栏包起来。必填 `status`、`role`、`artifactPath`、`artifactSha12`、`summary`；Designer 还要带 `designPath`、`designMdSha12`，可选带 `questions`、`taskBookSha12`：
+
+```json
+{
+  "status": "ok",
+  "role": "designer",
+  "artifactPath": "<sliceDir>/design.json",
+  "artifactSha12": "<design.json 字节的 SHA-256 前 12 位小写十六进制>",
+  "designPath": "<sliceDir>/design.md",
+  "designMdSha12": "<design.md 字节的 SHA-256 前 12 位小写十六进制>",
+  "summary": "一句话说明交付了什么；问题写进 questions，不要只写在 summary 里",
+  "questions": ["要用户拍板的问题；没有就写空数组"],
+  "taskBookSha12": "<本任务书末尾「任务书指纹」那一行的值>"
+}
+```
+
+- 回执的规矩：`status` 只能写 `ok` 或 `blocked`；`role` 写 `designer`（设计被用户豁免、由 Lead 自己填模板时写 `lead`）；`artifactPath` 和 `designPath` 是绝对路径，产物必须在这个 Slice 的目录里；两个指纹都是**文件字节**的 SHA-256 前 12 位，不是任务书指纹；`questions` 的条数必须和 `design.json` 里的 `questions` 一致。插件会拿指纹和磁盘上的字节核对，对不上就整份退回，改完重新交回。
+- 被范围、契约或代码扩展名卡住时，`status` 写 `blocked`：确实没写产物时，`artifactPath` 和 `artifactSha12` 两个键照旧留着、值写 `null`（不要删键），阻塞原因写进 `design.json` 的 `questions` 或回执自己的 `questions`；原因只在 `summary` 里写一句，别在 JSON 外面解释。如果确实写了产物，就照常带路径和指纹，不许写 `null`。
 
 ## 6. 走外部 CLI 时怎么交
 
-Designer 由外部 CLI 执行时，任务书里不再要求写文件、认领任务或回传路径，只要求回一个 JSON 对象：
+Designer 由外部 CLI 执行时，那条通道不走上一节的回执：任务书里不再要求写文件、认领任务或回传路径，只要求回一个 JSON 对象，里面就是设计稿正文本身：
 
 - `designMd`：完整的八节设计稿正文，和写进 `design.md` 的内容一致，不要只写路径或让它自己去读文件。
 - `design`：同上面那份 `design.json` 的对象本身，字段和校验规则一模一样。
