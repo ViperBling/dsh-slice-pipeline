@@ -81,7 +81,7 @@ flowchart TB
 
 `slice-start` →（派 Designer）→ `design-ingest` →（和用户讨论）→ `design-confirm` →（派 Tasker）→ `check` → `review-render` →（派 Reviewer）→ `review-ingest` →［有 🔴 或必须修：`send_message` 给同一个 Tasker → `check` → `review-render` → 再派 Reviewer → `review-ingest`］→ `report` →（用户验收）→ `accept` →（用户自己提交后）`submitted`；模块结束用 `close`。
 
-- 派发类动作返回任务书路径、指纹和一条三行的派发消息，可能还有拼好的派发参数提示。把派发消息原样交给 `subagent`，派完结束这一轮，不要用 `wait_agent` 等子智能体。
+- 派发类动作返回任务书路径、指纹和一条三行的派发消息，可能还有 `dispatchHint`：里面的 `example` 照抄，`tool` 就是要调用的那个工具（没配实例时是 `subagent`）。把派发消息原样交给它，派完结束这一轮，不要用 `wait_agent` 等子智能体。
 - 修复轮用 `send_message` 发给同一个 Tasker，不要重新派一个同名的。
 - Designer、Reviewer 派出后，按 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）到点用 `send_message` 问一句进展。
 - 子智能体自己写设计稿、代码、报告和审查结果；Lead 不代写，也不直接改代码。
@@ -141,8 +141,9 @@ flowchart TB
 
 | 设置 | 默认值 | 作用 |
 | :--- | :--- | :--- |
-| `roles.<角色>` | `deepseek-official/deepseek-flash` | designer / task / reviewer 各自的模型路由 |
+| `roles.<角色>` | `deepseek-official/deepseek-flash` | designer / task / reviewer 各自该用的模型路由；是声明，落地靠 `subagentTools` 映射的实例 |
 | `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认 |
+| `subagentTools.<角色>` | 空 | designer / task / reviewer 各用哪个 subagent 实例派发；空 = 普通 `subagent`，子会话模型跟随父会话，报告里要如实写实际模型 |
 | `reviewTiers.<档位>.route` | 空 | 该审查档位用的模型；空 = 跟随 reviewer 角色 |
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
 | `aiOutRoot` | 空 | 备用模块根目录；模块默认建在项目自己的仓库里（`<仓库顶层>/AIOut/<模块名>`），这里只给不在任何仓库里的模块用，`~/` 表示用户主目录 |

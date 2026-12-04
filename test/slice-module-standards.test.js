@@ -22,7 +22,8 @@ import { resolveDocPath } from '../lib/paths.js'
 import { renderIncrementPackage, renderReviewPackage } from '../lib/slice-module/review-pack.js'
 import { designTaskBookPathOf } from '../lib/slice-module/slice-actions.js'
 import {
-  designerPrompt, externalDesignerPrompt, externalReviewerPrompt, fixPrompt, reviewerPrompt, taskerPrompt
+  designerPrompt, dispatchHint, externalDesignerPrompt, externalReviewerPrompt, fixPrompt, reviewerPrompt,
+  taskerPrompt
 } from '../lib/slice-module/taskbook.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
@@ -637,4 +638,61 @@ test('a review standard that holds content falls back to the shipped file and wa
   const shipped = slash(join(ROOT, 'docs', 'review', 'review-standard.md'))
   assert.ok(book.includes(`- 审查标准（用户设定）：\`${shipped}\``), book)
   assert.ok(!book.includes('（缺失，请报告这个路径）'), book)
+})
+
+/** Parameters the host `subagent` tool does not take; none of them may reach a dispatch example. */
+const REJECTED_PARAMS = ['provider:', 'model:', 'reasoning_effort:']
+
+test('a role mapped to a pinned subagent instance names that instance and no model parameters', () => {
+  const hint = dispatchHint({
+    config: { ...CONFIG, subagentTools: { designer: 'subagent_designer' } },
+    role: 'designer',
+    name: 'designer-demo'
+  })
+  // The example is the tool the role is mapped to, carrying only the parameters that tool accepts.
+  assert.ok(hint.example.startsWith('subagent_designer({'), hint.example)
+  assert.ok(hint.example.includes('prompt:'), hint.example)
+  for (const rejected of REJECTED_PARAMS) assert.ok(!hint.example.includes(rejected), hint.example)
+  // The declared route still appears in the sentence after the call, for the Lead's wording only.
+  assert.ok(hint.example.includes('deepseek/deepseek-v4.1'), hint.example)
+  assert.ok(hint.example.includes('（推理档位 `max`）'), hint.example)
+  assert.ok(hint.example.includes('不要再传 provider / model'), hint.example)
+
+  // A pinned instance whose role declares no route still says the model is fixed, without a pair.
+  const unsetRoute = dispatchHint({
+    config: { ...CONFIG, subagentTools: { reviewer: 'subagent_reviewer' } },
+    role: 'reviewer',
+    name: 'reviewer-demo'
+  })
+  assert.ok(unsetRoute.example.startsWith('subagent_reviewer({'), unsetRoute.example)
+  assert.ok(unsetRoute.example.includes('这个实例已经把模型钉死'), unsetRoute.example)
+  assert.ok(!unsetRoute.example.includes('已经钉死为'), unsetRoute.example)
+  for (const rejected of REJECTED_PARAMS) assert.ok(!unsetRoute.example.includes(rejected), unsetRoute.example)
+})
+
+test('an unmapped role falls back to the plain subagent tool without model parameters', () => {
+  // Missing, empty and whitespace-only values all mean "no instance mapped".
+  for (const subagentTools of [undefined, { designer: '' }, { designer: '   ' }]) {
+    const config = subagentTools === undefined ? CONFIG : { ...CONFIG, subagentTools }
+    const hint = dispatchHint({ config, role: 'designer', name: 'designer-demo' })
+    assert.ok(hint.example.startsWith('subagent({'), hint.example)
+    for (const rejected of REJECTED_PARAMS) assert.ok(!hint.example.includes(rejected), hint.example)
+    assert.ok(hint.example.includes('按 profile 默认模型跑，报告里写实际模型和档位。'), hint.example)
+  }
+})
+
+test('the dispatch hint reports the tool the role is mapped to', () => {
+  const pinned = dispatchHint({
+    config: { ...CONFIG, subagentTools: { task: 'subagent_task' } },
+    role: 'task',
+    name: 'tasker-demo'
+  })
+  assert.equal(pinned.tool, 'subagent_task')
+  assert.ok(pinned.example.startsWith('subagent_task({'), pinned.example)
+  const plain = dispatchHint({ config: CONFIG, role: 'task', name: 'tasker-demo' })
+  assert.equal(plain.tool, 'subagent')
+  assert.ok(plain.example.startsWith('subagent({'), plain.example)
+  // The rest of the hint keeps its shape, so the callers that write the wording still work.
+  assert.equal(plain.receiptContract.role, 'tasker')
+  assert.ok(plain.receiptContract.required.includes('artifactPath'), JSON.stringify(plain.receiptContract))
 })

@@ -21,8 +21,8 @@
 
 ## 派发协议
 
-1. **派发类动作返回任务书**：`slice-start`、`design-confirm`、`review-render` 返回 `taskBookPath`（任务书文件）、`sha12`（任务书正文 SHA-256 的前 12 位，用来确认子智能体读到的是同一份）、`dispatchMessage`（三行短消息）、`handoff`（这一步的交接记录，形状见下一节），可能还有 `dispatchHint`（拼好的 provider / model / 推理档位）。
-2. **派发**：调用 `subagent`，`prompt` **原样用 `dispatchMessage`**；不要复制任务书全文——子智能体自己会 `read` 那个文件。名字按返回提示取（如 `designer-s03`、`tasker-s03`、`reviewer-s03-r1`）。
+1. **派发类动作返回任务书**：`slice-start`、`design-confirm`、`review-render` 返回 `taskBookPath`（任务书文件）、`sha12`（任务书正文 SHA-256 的前 12 位，用来确认子智能体读到的是同一份）、`dispatchMessage`（三行短消息）、`handoff`（这一步的交接记录，形状见下一节），可能还有 `dispatchHint`（该调用哪个 subagent 实例，以及这个角色声明的模型和档位，只用来说明文字）。
+2. **派发**：调用 `dispatchHint.tool` 指的那个工具（没配实例时就是 `subagent`），`prompt` **原样用 `dispatchMessage`**；不要复制任务书全文——子智能体自己会 `read` 那个文件。名字按返回提示取（如 `designer-s03`、`tasker-s03`、`reviewer-s03-r1`）。
 3. **结束回合**：派发完就把本轮收尾（一句话说明在等谁），**不要紧接着 `wait_agent`**。子智能体完成会自动开新回合，届时再调用回收结果的动作用（`design-ingest`、`check`、`review-ingest`）。
 4. **中途补信息**：`send_message({ agent, message })` 后同样结束回合。运行中的子智能体在下一步收到；空闲的会被拉起来开新回合。
 5. **修复轮**：`review-ingest` 给出修复任务书后，用 `send_message` 发给**同一个** Tasker；不要重新 `subagent` 同名。
@@ -73,8 +73,10 @@ Lead 回收后至少抽查一处关键结论的源码，再把证据分成「事
 
 ## 模型与推理档位
 
-- 角色和档位来自插件设置：`roles`（default / designer / task / reviewer）和 `reasoningEfforts`。派发照抄 `dispatchHint`，不要自己拼参数。
-- `subagent` 的 `provider` / `model` / `reasoning_effort` **必须成组传**；只给档位会被拒绝。`dispatchHint.modelSelectionExposed` 是宿主探测结论：`false` 就整组省略、按 profile 默认跑并如实报实际档位；`true` 才成组传；`null` 先试成组、报 disabled 再省略。
+- 角色和档位来自插件设置：`roles`（default / designer / task / reviewer）和 `reasoningEfforts`。派发照抄 `dispatchHint` 的 `example`，不要自己拼参数。
+- 宿主 `subagent` 工具**不接受模型参数**：子会话的模型来自**这个工具实例注册时带的 `agentOptions`**，实例没钉住模型就继承父会话的模型。传 `provider` / `model` / `reasoning_effort` 不生效，还可能整次调用被拒。
+- 插件里的 `roles.*` 是「这个角色该用什么模型」的声明，不是能塞进调用的参数；落地方式是给每个角色注册一个带 `agentOptions` 的 subagent 实例，再用设置项 `subagentTools`（designer / task / reviewer 各一项）把角色映射到那个实例名。`dispatchHint` 按角色取这张表，返回里的 `tool` 就是该调用的工具。
+- `subagentTools.<角色>` 空着就回落普通 `subagent`：这时子会话模型等于父会话的模型，报告里要如实写实际用的模型和档位，不要照抄 `roles.*`。
 - **Opus（`claude-opus-5-5`）只审查、不写代码**，也不承担修复；修复和实现用 task 角色。
 - **审查按侧重分档**：每个 Slice 按侧重选 high / standard / light，每档用哪个模型和推理档位由设置里的 `reviewTiers` 决定；`route` 空着就用 reviewer 角色，`effort` 空着就用 reviewer 角色的推理档位。不要固定用某一个模型审查，也不要静默降档。
 - 缺 `subagent` / `send_message` / `list_agents`、模型路由不可用、团队模式自动打开失败时，停下说明原因，不降级。

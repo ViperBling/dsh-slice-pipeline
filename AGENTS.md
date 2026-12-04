@@ -57,7 +57,7 @@
 - 快照库在模块目录的 `.snapshots/` 下（每个工作区一个），用 `--work-tree` 指向用户工作区、用独立索引，不改用户仓库的 `.git`。git 命令统一走 `lib/slice-module/git.js` 的 `runGit`；对用户仓库只用只读命令，唯一会改用户工作区的是 `revert`。
 - 插件不提交、不 `stash`、不 `checkout --`、不 `reset`；改动留在工作区，由用户提交。
 - 任务书写成文件并附加指纹（任务书正文 SHA-256 的前 12 位）；返回给 Lead 的只有路径和三行派发消息，不内联全文。
-- **默认使用子智能体团队**：团队模式没开时，派发类动作以 Lead（根会话）身份调用 `agentTeams.setEnabled(agent, true)` 自动打开，并在文字里写明；只有自动打开失败（调用方不是根会话、拿不到服务、调用报错）才停下提示用户。`status` 不自动打开，只在文字里提示。缺 `subagent` / `send_message` / 团队服务、模型参数不可选时停下说明，不降级。
+- **默认使用子智能体团队**：团队模式没开时，派发类动作以 Lead（根会话）身份调用 `agentTeams.setEnabled(agent, true)` 自动打开，并在文字里写明；只有自动打开失败（调用方不是根会话、拿不到服务、调用报错）才停下提示用户。`status` 不自动打开，只在文字里提示。缺 `subagent` / `send_message` / 团队服务时停下说明，不降级。角色模型靠 `subagentTools` 映射到带 `agentOptions` 的工具实例（细则见 `docs/shared/agent-dispatch.md`）；映射到的实例不可见时停下说明，没映射就回落普通 `subagent`（继承父会话模型）并在文字里写明，不拦派发。
 - 外部 Agent 严格只读：工具白名单只有 `Read`/`Grep`/`Glob`/`LS`/`NotebookRead`/`TodoWrite`，`Edit`/`Write` 被禁，bash 仅白名单命令；`settingSources: []`，不加载项目 `CLAUDE.md` / hooks。外部失败只报错，**不静默退回 DSH 路由**。
 - 切片流程外部化：Designer 与 Reviewer 各自按角色设置可走 Claude Code 或 AntiGravity；`slice-start` / `review-render` 返回 `externalDispatch.args`，由 Lead 原样交给 `external_agent_run`；收件只认宿主写在派发目录里的收件凭据加 `design-ingest` / `review-ingest` 的核对（派发编号、会话、角色、CLI、模型、任务书指纹、当前段与轮次），缺任一份或指纹不符都不收。派发记录在 `slice.designDispatch` 与 `slice.reviews[].dispatch`；Tasker、修复和下一段始终内置，外部角色不认领团队任务（收件后由插件以 Lead 身份标完成）。
 - 编号泄漏：patch 新增行、新增文件名里禁止出现模块用过的 S / D 编号和 Slice 标题（`slice-leak`）。测试文件只豁免**字符串字面量里的 fixture 值**：测试名、注释、标识符照旧拦下；读不出 patch 的文件头时按生产文件扫描（fail-closed）。确有必要时由用户用 `decide` 加例外。

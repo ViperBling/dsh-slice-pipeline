@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { mkdir, readFile, rm, writeFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkDispatch } from '../lib/slice-module/dispatch-check.js'
 import { readModule } from '../lib/slice-module/store.js'
 import { renderModuleDoc } from '../lib/slice-module/module-doc.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
@@ -143,6 +144,8 @@ test('team mode switches on by itself and the slice-start continues', async (t) 
   const result = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
   assert.equal(result.ok, true, result.text ?? result.reason)
   assert.ok(result.text.includes('已为本会话打开团队模式'))
+  // No role is mapped to an instance here, so the Lead is told the child inherits the parent model.
+  assert.ok(result.text.includes('子智能体会继承父会话模型'), result.text)
   assert.equal(world.board.enableCalls(), 1)
 
   const module = await readModule(world.moduleDir)
@@ -167,17 +170,23 @@ test('a team mode switch that fails stops the dispatch without changing anything
   assert.equal(world.teams.listTasks().length, 0)
 })
 
-test('a missing subagent tool or hidden model parameters stop the dispatch', async (t) => {
+test('a missing subagent tool or an invisible mapped subagent instance stop the dispatch', async (t) => {
   const world = await setupWorld(t)
   const withoutSubagent = makeTool({ teams: world.teams, tools: fakeTools({ subagent: false }) })
   const missing = await withoutSubagent.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
   assert.equal(missing.ok, false)
   assert.match(missing.reason, /缺少工具 subagent/)
 
-  const hidden = makeTool({ teams: world.teams, tools: fakeTools({ exposed: false }) })
-  const modelHidden = await hidden.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
-  assert.equal(modelHidden.ok, false)
-  assert.match(modelHidden.reason, /没有开放 provider \/ model \/ reasoning_effort/)
+  // A role mapped to an instance this caller cannot see stops with a sentence the Lead can act on.
+  const invisible = makeTool({
+    teams: world.teams,
+    tools: fakeTools(),
+    config: { ...CONFIG, subagentTools: { designer: 'subagent_designer' } }
+  })
+  const modelInvisible = await invisible.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(modelInvisible.ok, false)
+  assert.match(modelInvisible.reason, /映射的子智能体实例 subagent_designer 不可见/)
+  assert.match(modelInvisible.reason, /subagentTools\.designer 改成空串/)
 
   const external = makeTool({
     teams: world.teams,
@@ -190,6 +199,58 @@ test('a missing subagent tool or hidden model parameters stop the dispatch', asy
 
   const module = await readModule(world.moduleDir)
   assert.equal(module.slices[0].status, 'planned')
+})
+
+/** A host tool table that also knows one pinned subagent instance. */
+function fakeToolsWith(instance, options) {
+  const table = fakeTools(options)
+  return {
+    get(name, agent) {
+      if (name === instance) return { parameters: { type: 'object', properties: { prompt: { type: 'string' } } } }
+      return table.get(name, agent)
+    }
+  }
+}
+
+test('the dispatch check routes a role by its subagent instance instead of host model parameters', async () => {
+  const { teams } = fakeAgentTeams()
+  const pinned = { ...CONFIG, subagentTools: { designer: 'subagent_designer' } }
+
+  // Mapped and visible: the instance carries the model, so the plain `subagent` tool does not have
+  // to expose provider / model / reasoning_effort for the dispatch to go out.
+  const mapped = await checkDispatch({
+    teams, tools: fakeToolsWith('subagent_designer'), agent: EXEC.agent, config: pinned, role: 'designer'
+  })
+  assert.equal(mapped.ok, true)
+  assert.deepEqual(mapped.problems, [])
+  assert.deepEqual(mapped.notes, ['角色 designer 走 subagent_designer，模型由该实例的 agentOptions 决定'])
+
+  // Mapped but not visible to this caller: stops, and says which setting to fix.
+  const invisible = await checkDispatch({
+    teams, tools: fakeTools(), agent: EXEC.agent, config: pinned, role: 'designer'
+  })
+  assert.equal(invisible.ok, false)
+  assert.deepEqual(invisible.problems, [
+    '角色 designer 映射的子智能体实例 subagent_designer 不可见：请在 profile 里注册这个工具，或把 subagentTools.designer 改成空串'
+  ])
+  assert.deepEqual(invisible.notes, [])
+
+  // No mapping: the plain subagent tool is used and the child inherits the parent model, which is
+  // said out loud instead of being reported as a stop.
+  const fallback = await checkDispatch({
+    teams, tools: fakeTools({ exposed: false }), agent: EXEC.agent, config: CONFIG, role: 'designer'
+  })
+  assert.equal(fallback.ok, true)
+  assert.deepEqual(fallback.problems, [])
+  assert.deepEqual(fallback.notes, [
+    '角色 designer 没有配 subagentTools.designer，子智能体会继承父会话模型；要按角色路由，请给该角色注册带 agentOptions 的实例并写进 subagentTools.designer'
+  ])
+
+  // A role with no saved route has nothing to report, so the model branch stays silent.
+  const noRoute = await checkDispatch({ teams, tools: fakeTools(), agent: EXEC.agent, config: pinned, role: 'reviewer' })
+  assert.equal(noRoute.ok, true)
+  assert.deepEqual(noRoute.problems, [])
+  assert.deepEqual(noRoute.notes, [])
 })
 
 test('a high risk design needs an explicit confirmation', async (t) => {
