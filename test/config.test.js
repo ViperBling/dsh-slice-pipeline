@@ -27,7 +27,9 @@ test('defaults: every module enabled with its default role and path', () => {
 
 test('defaults of the module-flow settings', () => {
   const c = readConfig(Config({}))
+  // The shipped default is empty: modules live in their own project, not in a plugin-wide root.
   assert.equal(c.aiOutRoot, DEFAULT_AI_OUT_ROOT)
+  assert.deepEqual(resolveAiOutRoot(DEFAULT_AI_OUT_ROOT), { path: '', error: null })
   assert.deepEqual(c.reviewTiers, DEFAULT_REVIEW_TIERS)
   assert.equal(c.focusDir, '')
   assert.deepEqual(c.focusRules, DEFAULT_FOCUS_RULES)
@@ -168,7 +170,7 @@ test('exported role, route and document constants match the contract', () => {
   assert.equal(DEFAULT_REVIEW_STANDARD_PATH, 'docs/review/review-standard.md')
   assert.deepEqual(LEGACY_REVIEW_STANDARD_ALIASES, ['review-standard.md', './review-standard.md'])
   assert.equal(INDEX_PATH, 'docs/INDEX.md')
-  assert.equal(DEFAULT_AI_OUT_ROOT, '~/Documents/AIOut/modules')
+  assert.equal(DEFAULT_AI_OUT_ROOT, '')
   assert.deepEqual(REVIEW_TIER_KEYS, ['high', 'standard', 'light'])
   assert.deepEqual(DEFAULT_REVIEW_TIERS, {
     high: { route: '', effort: 'max' },

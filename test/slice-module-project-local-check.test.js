@@ -1,6 +1,7 @@
 
 
 import { mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
@@ -19,6 +20,7 @@ import {
   commitAll, fakeAgentTeams, fakeTools, initParams, initRepo, outlineSlices, tempDir,
   writeDelivery, writeFileIn, writeJson
 } from './helpers/slice-module.js'
+import { withCleanGitEnv } from './helpers/git-env.js'
 
 /**
  * A module document shaped the way `init` writes one: the format version, a written revision, the
@@ -123,8 +125,8 @@ async function actionWorld(t) {
   return { root, repo, moduleDir, tool, board }
 }
 
-/** Drive the Slice from `slice-start` to a written baseline over `AIOut/`. */
-async function startImplementing(world) {
+/** Drive the Slice from `slice-start` to a written baseline over the designed scope. */
+async function startImplementing(world, { scope = ['AIOut/'] } = {}) {
   const started = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: ACTION_SLICE }, LEAD)
   assert.equal(started.ok, true, started.text ?? started.reason)
   const designTask = world.board.teams.getTask(LEAD.agent, started.designTaskId)
@@ -139,7 +141,7 @@ async function startImplementing(world) {
     focusReason: '只改产品说明',
     risk: 'medium',
     split: { needed: false, parts: [] },
-    scope: ['AIOut/'],
+    scope,
     risks: ['检查之后工作区又变了怎么办？'],
     verification: { commands: ['node -e "process.exit(0)"'], manual: ['看一遍报告'] },
     questions: []
@@ -152,6 +154,7 @@ async function startImplementing(world) {
     action: 'design-confirm', moduleDir: world.moduleDir, sliceId: ACTION_SLICE, userQuote: '按设计做'
   }, LEAD)
   assert.equal(confirmed.ok, true, confirmed.text ?? confirmed.reason)
+  return { started, ingested, confirmed }
 }
 
 /** One delivery file naming a real product change inside the range. */
@@ -423,9 +426,12 @@ test('a check whose commands change the product index is released instead of kep
   }]
   await writeJson(join(world.moduleDir, 'module.json'), stored)
   const resultPath = await writeProductDelivery(world)
-  const outcome = await world.tool.execute(
+  // The command inherits `process.env` on purpose, so a `GIT_DIR` or `GIT_INDEX_FILE` exported by the
+  // shell running the tests would send this `git add -f` to the user's own repository. The clean
+  // environment covers the whole run, because the command is awaited inside `execute`.
+  const outcome = await withCleanGitEnv(() => world.tool.execute(
     { action: 'check', moduleDir: world.moduleDir, sliceId: ACTION_SLICE, resultPath }, LEAD
-  )
+  ))
   assert.equal(outcome.ok, false)
   assert.equal(outcome.needsUser, true, outcome.text)
   assert.match(String(outcome.text), /没有发布/)
@@ -442,9 +448,9 @@ test('a repository that stops being readable before the state write ends in the 
   await writeFileIn(world.repo, 'AIOut/product-notes.md', 'product notes v2\n')
   await useCommand(world, PARK_COMMAND)
   const resultPath = await writeProductDelivery(world)
-  const running = world.tool.execute(
+  const running = withCleanGitEnv(() => world.tool.execute(
     { action: 'check', moduleDir: world.moduleDir, sliceId: ACTION_SLICE, resultPath }, LEAD
-  )
+  ))
   await waitUntil(() => exists(join(world.repo, 'check-ready')), '验证命令停在了自己的等待上')
   // The check is about to ask for the module write lock. Taking it first parks the run in the one window
   // that is left after it read the module directories once and compared the work tree, and before the
@@ -480,9 +486,9 @@ test('a refusal that cannot clear its own occupation says it may still be there'
   await writeFileIn(world.repo, 'AIOut/product-notes.md', 'product notes v2\n')
   await useCommand(world, STAGING_COMMAND)
   const resultPath = await writeProductDelivery(world)
-  const running = world.tool.execute(
+  const running = withCleanGitEnv(() => world.tool.execute(
     { action: 'check', moduleDir: world.moduleDir, sliceId: ACTION_SLICE, resultPath }, LEAD
-  )
+  ))
   await waitUntil(() => exists(join(world.repo, 'check-ready')), '验证命令停在了自己的等待上')
   // The commands are done, so nothing holds the module write lock any more: take it, and make the wait
   // for it expire at once, so the refusal itself cannot write its release.
@@ -516,9 +522,9 @@ test('a check that lost its occupation to another run does not write the module 
   await writeFileIn(world.repo, 'AIOut/product-notes.md', 'product notes v2\n')
   await useCommand(world, STAGING_COMMAND)
   const resultPath = await writeProductDelivery(world)
-  const running = world.tool.execute(
+  const running = withCleanGitEnv(() => world.tool.execute(
     { action: 'check', moduleDir: world.moduleDir, sliceId: ACTION_SLICE, resultPath }, LEAD
-  )
+  ))
   await waitUntil(() => exists(join(world.repo, 'check-ready')), '验证命令停在了自己的等待上')
   // Another session registers the same check number with its own run mark while this run is still in
   // its commands, and reads the state it will publish from. This run then finds the product index
@@ -629,4 +635,134 @@ test('a product repository that cannot be read while the commands run ends in th
   assert.equal(slice.status, 'implementing')
   assert.equal(slice.pendingCheck, null)
   assert.equal(Array.isArray(slice.checks) ? slice.checks.length : 0, 0)
+})
+
+/** A patch whose file headers name the given paths. */
+function patchText(files) {
+  return files.map((file) => [
+    `diff --git a/${file} b/${file}`,
+    `--- a/${file}`,
+    `+++ b/${file}`,
+    '@@ -1 +1 @@',
+    '-old line',
+    '+new line'
+  ].join('\n')).join('\n') + '\n'
+}
+
+/**
+ * A neighbouring module that lives inside the same repository as the module under test: one Slice
+ * that is already delivered, and a published check that changed the given files.
+ *
+ * The document is written by hand because the reminder only ever reads the published check pointer,
+ * and running a second full flow would test the flow again instead of the reminder.
+ */
+async function placeProjectSibling(dir, { workspaceRoot, name = 'mod-a', sliceId = 'S03', files = [] }) {
+  const at = '2026-01-01T00:00:00.000Z'
+  const runId = 'sibling'
+  const patchBody = patchText(files)
+  await mkdir(join(dir, sliceId), { recursive: true })
+  const patchPath = join(dir, sliceId, `patch-1.${runId}.patch`)
+  await writeFile(patchPath, patchBody, 'utf8')
+  const checkFile = join(dir, sliceId, `check-1.${runId}.json`)
+  await writeFile(checkFile, JSON.stringify({
+    n: 1, runId, at, snapshot: 'd'.repeat(40), patchPath, passed: true,
+    patchSha256: createHash('sha256').update(Buffer.from(patchBody, 'utf8')).digest('hex')
+  }), 'utf8')
+  await writeJson(join(dir, 'module.json'), {
+    schemaVersion: 1,
+    module: name,
+    title: '甲模块',
+    revision: 1,
+    createdAt: at,
+    updatedAt: at,
+    primaryWorkspace: 'main',
+    contract: { goal: '跑通', nonGoals: [], acceptance: [], asOf: null, decisions: [] },
+    workspaces: { main: { name: 'main', vcs: 'git', root: workspaceRoot, build: [], tests: [] } },
+    outline: { status: 'approved', approvedAt: at, approvalQuote: '可以' },
+    slices: [{
+      id: sliceId,
+      title: '甲的功能',
+      delivers: '把甲做出来',
+      acceptance: ['能跑'],
+      status: 'delivered',
+      dependsOn: [],
+      size: 'medium',
+      focus: 'plugin-dev',
+      workspace: 'main',
+      scope: ['src/'],
+      checks: [{
+        n: 1, runId, at, commit: 'd'.repeat(40), filesTouched: [...files], passed: true, checkFile
+      }]
+    }],
+    backlog: []
+  })
+}
+
+test('a project-local module warns about a sibling module in the same repository', async (t) => {
+  // One repository holding the product, a plain product folder below `AIOut/`, a sibling module and
+  // the module under test. The plugin setting names a different module root on purpose: a configured
+  // fallback root must not hide the siblings of the project folder.
+  const root = await tempDir(t, 'project-local-cross-')
+  const repo = await initRepo(join(root, 'product'))
+  const aiOutRoot = join(root, 'fallback')
+  await mkdir(aiOutRoot, { recursive: true })
+  await writeFileIn(repo, 'src/app.js', 'export const value = 1\n')
+  await writeFileIn(repo, 'AIOut/product-notes.md', 'product notes\n')
+  await writeFileIn(repo, 'AIOut/notes/readme.md', 'plain product notes\n')
+  await placeProjectSibling(join(repo, 'AIOut', 'mod-a'), { workspaceRoot: repo, files: ['src/app.js'] })
+  // The sibling is a module of this repository, so its own `init` already put its rule in the exclude
+  // file. Without it the snapshot of the module under test would refuse to start, which is correct.
+  await writeFile(join(repo, '.git', 'info', 'exclude'), '/AIOut/mod-a/\n', 'utf8')
+  await commitAll(repo, '初始提交')
+
+  const board = fakeAgentTeams()
+  const tool = toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: PLUGIN_ROOT,
+    getConfig: () => ({ ...ACTION_CONFIG, aiOutRoot }),
+    getTeams: () => board.teams,
+    getTools: () => fakeTools(),
+    now: () => '2026-02-03T04:05:06.000Z'
+  }).definition)
+  const moduleDir = join(repo, 'AIOut', 'mod-b')
+  const created = await tool.execute({
+    action: 'init',
+    module: 'mod-b',
+    projectRoot: repo,
+    title: '演示模块',
+    goal: '把流程做出来',
+    workspaces: [{
+      name: 'main',
+      vcs: 'git',
+      root: repo,
+      build: [],
+      tests: [{ name: 'unit', command: 'node -e "process.exit(0)"', timeoutMinutes: 30 }]
+    }]
+  }, LEAD)
+  assert.equal(created.ok, true, created.text ?? created.reason)
+  const world = { root, repo, moduleDir, tool, board }
+  const outlinePath = join(moduleDir, 'outline.json')
+  await writeFile(outlinePath, JSON.stringify({ slices: outlineSlices() }), 'utf8')
+  await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath }, LEAD)
+  await tool.execute({ action: 'outline-approve', moduleDir, userQuote: '大纲可以' }, LEAD)
+
+  // The design confirmation already names the sibling, even though the setting points elsewhere.
+  const { confirmed } = await startImplementing(world, { scope: ['src/'] })
+  assert.deepEqual(confirmed.otherModules, [
+    { path: 'src/app.js', module: 'mod-a', sliceId: 'S03', status: 'delivered' }
+  ])
+  // A plain product folder below `AIOut/` is not an unreadable module: the scan read everything.
+  assert.deepEqual(confirmed.otherModulesSkipped, [])
+  assert.ok(confirmed.text.includes('提醒：mod-a 的 S03（已交报告）也改过 src/app.js'), confirmed.text)
+
+  // The check reads the same sibling through the files its own patch touches.
+  await writeFileIn(repo, 'src/app.js', 'export const value = 2\n')
+  const resultPath = await writeProductDelivery(world, { filesTouched: ['src/app.js'] })
+  const checked = await tool.execute(
+    { action: 'check', moduleDir, sliceId: ACTION_SLICE, resultPath }, LEAD
+  )
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  assert.equal(checked.passed, true, JSON.stringify(checked.failures ?? checked.text))
+  assert.deepEqual(checked.otherModules.map((item) => item.path), ['src/app.js'])
+  assert.equal(Object.hasOwn(checked, 'otherModulesSkipped'), false, checked.text)
+  assert.ok(checked.text.includes('提醒：mod-a 的 S03'), checked.text)
 })

@@ -88,7 +88,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 | `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认 |
 | `reviewTiers.<档位>.route` | 空 | 该审查档位用的模型；空 = 跟随 reviewer 角色 |
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
-| `aiOutRoot` | `~/Documents/AIOut/modules` | 模块根目录（`~/` 表示用户主目录）；调用工具时可以只传模块名 |
+| `aiOutRoot` | 空 | 备用模块根目录（`~/` 表示用户主目录）；模块默认建在项目自己的仓库里，这里只给不在任何仓库里的模块用 |
 | `focusDir` | 空 | 用户自己的侧重文件目录 |
 | `focusRules` | 7 条 | 按路径选侧重的规则，写法是 `glob => 侧重名`，第一条命中的生效 |
 | `budget.fixRounds` | 2 | 每个 Slice 最多修几轮 |
@@ -128,7 +128,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 1. 在新机器安装同一版本的 `dsh-slice-pipeline`。
 2. 先备份新机器上已有的 `~/.dsh/AGENTS.md`（如果有），再用本包的 `docs/global-agents-entry.md` 全文替换它（Windows：`C:\Users\<你>\.dsh\AGENTS.md`），作为全局轻量入口。
 3. 重新配置四个角色的 provider/model 和各档审查设置；模型路由与机器相关，不能照搬。
-4. 把模块目录（默认 `~/Documents/AIOut/modules`）一起拷过去，或在设置里把 `aiOutRoot` 指到新的位置。
+4. 模块目录不需要集中搬：新模块默认建在各自项目里（`<仓库顶层>/AIOut/<模块名>`），老模块留在原地，调用时用 `moduleDir` 显式指过去；确实要把一批不在仓库里的老模块集中放，再在设置里填备用模块根目录 `aiOutRoot`。
 
 ## 回滚
 
@@ -216,6 +216,7 @@ Designer 与 Reviewer 各自选择本机 CLI，互不影响：
 
 ## 版本要点
 
+- **0.15.0**：模块默认放进各自的仓库。① 模块目录改成 `<项目仓库真实 git 顶层>/AIOut/<模块名>`，`aiOutRoot` 默认改成空，只在模块不在任何仓库里时当备用根目录用。② `slice_module` 新增两个参数：`projectRoot`（项目目录的绝对路径，可选）和 `primaryWorkspace`（工作区名，只给 `init` 用，会写进 `module.json`）；`init` 不传 `projectRoot` 时取主工作区，定位优先级是 `moduleDir` > `projectRoot` 或主工作区加 `module` > `aiOutRoot` 加 `module` > 明确报错并说明该补哪个参数。③ `init` 在项目内建模块时自动幂等写仓库自己的 `.git/info/exclude`（`/AIOut/<模块名>/`），写完当场复核隔离，返回 `exclude: { changed, path, rule, problem?, fallbackIgnored? }`；P4 工作区不写 `.p4ignore`，改查 `p4 opened`。④ 快照把仓库里认出来的模块目录整段排除在 patch 之外，`check` 与 `review-render` 会重新核对隔离是否还成立。
 - **0.14.0**：改成模块流程。① 工具从 `slice_pipeline_run` 换成 `slice_module`，按 `action` 区分模块级和 Slice 级动作；状态只在模块目录的 `module.json` 里，跨会话有效。② 六个 Skill 收成三个：`slice-module`、`slice-review`、`slice-diagrams`。③ 任务书和指纹由插件生成，Lead 只转发三行派发消息；子智能体不调用工具。④ 每个 Slice 由插件拍基线快照、生成 patch、做编号检查并运行编译测试；审查按侧重分档，修复轮由 🔴 和必须修的问题触发，预算到上限就停下。⑤ 设置页新增模块根目录、审查分档、侧重规则、预算、快照提醒、P4 白名单、用语词表；删掉旧的阶段、修订轮数和执行方式设置。⑥ 一个 Slice 的改动可以整份退回（`revert`）；设计确认和检查时会提示同一个工作区里其他模块改过的同一批文件；Git 之外还能用 P4 工作区（模块 CL、多工作区、外部编译证据）。⑦ 默认使用子智能体团队，团队模式没开时插件自动打开。
 - **0.14.0 外部通道（同版本内补齐）**：Designer 与 Reviewer 可各自选择 Claude Code 或 AntiGravity；新增双 CLI 自动发现路由 `/plugins/dsh-slice-pipeline/external-cli-discovery`，按模型族与推理档位归纳 AntiGravity 模型，AntiGravity 走 `agy acp --stdio` 的只读执行器并在 host 侧用 `ajv` 校验结构化结果；进度、结果文件和历史记录标出实际 CLI。切片流程也已接通：Designer 与 Reviewer 各自按角色设置走外部 CLI，`slice-start` / `review-render` 直接给出可原样转交的 `external_agent_run` 参数，结果由 `design-ingest` / `review-ingest` 收件；每次派发有独立目录、任务书指纹和宿主写的收件凭据，失败只报错不换路；Tasker、修复和下一段仍走内置子智能体。
 - **0.13**：Lead 只负责分发；设计与切片说明由 designer 同轮产出，任务书和结果都走文件路径。

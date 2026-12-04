@@ -7,7 +7,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -21,8 +21,8 @@ import { classifyFile, codeExtensionsOf } from '../lib/slice-module/p4-rules.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  commitAll, fakeAgentTeams, fakeTools, initParams, initRepo, outlineSlices, reviewResult, tempDir,
-  writeDelivery, writeFileIn, writeReview
+  commitAll, fakeAgentTeams, fakeTools, gitOutput, initParams, initRepo, outlineSlices, reviewResult,
+  tempDir, writeDelivery, writeFileIn, writeReview
 } from './helpers/slice-module.js'
 
 const EXEC = { agent: { id: 'lead-1' } }
@@ -56,6 +56,16 @@ function makeTool({ teams, tools, config = FULL_CONFIG } = {}) {
 
 function slash(value) {
   return String(value).replaceAll('\\', '/')
+}
+
+/** Whether a path exists at all. */
+async function exists(target) {
+  try {
+    await stat(target)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function resultPathOf(moduleDir) {
@@ -204,6 +214,67 @@ test('a module name reaches the same directory an explicit moduleDir does', asyn
   )
   // Neither given: the answer says which parameter is missing instead of guessing a directory.
   await assert.rejects(() => tool.execute({ action: 'status' }, EXEC), /需要 module（模块名）或 moduleDir/)
+})
+
+test('an old module outside its project still works by name through the fallback root', async (t) => {
+  // The shape before project-local modules: the module lives in a folder of its own and the setting
+  // names the root it lives in. Nothing of this may change.
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  await writeFileIn(repo, 'src/logic.cpp', 'int Compute(int value) { return value + 1; }\n')
+  await commitAll(repo, '初始提交')
+  const modulesRoot = join(root, 'modules')
+  const moduleDir = join(modulesRoot, 'demo')
+  const board = fakeAgentTeams()
+  const tool = makeTool({
+    teams: board.teams, tools: fakeTools(), config: { ...FULL_CONFIG, aiOutRoot: modulesRoot }
+  })
+  const created = await tool.execute(initParams(moduleDir, repo), EXEC)
+  assert.equal(created.ok, true, created.text ?? created.reason)
+  // A module outside the repository needs no rule in the repository and gets no such answer.
+  assert.equal(created.exclude, null, JSON.stringify(created.exclude))
+  assert.equal(await exists(join(repo, 'AIOut')), false, '仓库外的模块不该在仓库里建出 AIOut 目录')
+
+  // The whole flow keeps working when only the name is given: the setting still reaches the module.
+  const world = { root, repo, moduleDir, tool, board }
+  const outlinePath = join(moduleDir, 'outline.json')
+  await writeFile(outlinePath, JSON.stringify({ slices: outlineSlices() }), 'utf8')
+  await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath }, EXEC)
+  await tool.execute({ action: 'outline-approve', moduleDir, userQuote: '大纲可以' }, EXEC)
+  await designAndImplement(world)
+  const checked = await tool.execute({
+    action: 'check', module: 'demo', sliceId: 'S01', resultPath: resultPathOf(moduleDir)
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  assert.equal(checked.passed, true, JSON.stringify(checked.failures ?? checked.text))
+  // The user's repository only holds the product change of the Slice: no ignore rule, no AIOut folder.
+  assert.equal((await gitOutput(repo, ['status', '--porcelain'])).trim(), 'M src/logic.cpp')
+  assert.equal((await readFile(join(repo, '.git', 'info', 'exclude'), 'utf8')).includes('/AIOut/'), false)
+})
+
+test('an old module with no fallback root keeps working by its explicit directory', async (t) => {
+  // The shipped setting has no fallback root, so an old module is addressed by its directory and must
+  // behave exactly as before: same state, same status, same check.
+  const world = await setupModule(t, { config: { ...FULL_CONFIG, aiOutRoot: '' } })
+  assert.equal(slash(world.moduleDir).startsWith(`${slash(world.repo)}/`), false, '这个模块应当在仓库外面')
+  const stored = await readModule(world.moduleDir)
+  assert.deepEqual(stored.workspaces.main, {
+    name: 'main', vcs: 'git', root: slash(world.repo), build: [], tests: []
+  })
+  const status = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.equal(status.ok, true, status.text ?? status.reason)
+  assert.equal(status.revision, stored.revision)
+
+  await designAndImplement(world)
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  assert.equal(checked.passed, true, JSON.stringify(checked.failures ?? checked.text))
+  // Nothing of the repository was rearranged for a module that does not live in it.
+  assert.equal(await exists(join(world.repo, 'AIOut')), false)
+  assert.equal((await readFile(join(world.repo, '.git', 'info', 'exclude'), 'utf8')).includes('/AIOut/'), false)
+  assert.equal((await gitOutput(world.repo, ['status', '--porcelain'])).trim(), 'M src/logic.cpp')
 })
 
 test('the budget of the settings shows up in the slice status line', async (t) => {

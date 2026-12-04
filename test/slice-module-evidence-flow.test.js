@@ -17,6 +17,7 @@ import {
 } from './helpers/slice-module.js'
 import { ensureSnapshotRepo, snapshotCommit, snapshotDir } from '../lib/slice-module/snapshot-git.js'
 import { holdModuleLock } from './helpers/dual-process.js'
+import { gitEnv } from './helpers/git-env.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -37,7 +38,7 @@ async function writeJson(filePath, value) {
 /** A workspace directory that is a real git repository. */
 async function initRepo(dir) {
   await mkdir(dir, { recursive: true })
-  await execFileAsync('git', ['init', '-q'], { cwd: dir, windowsHide: true })
+  await execFileAsync('git', ['init', '-q'], { cwd: dir, env: gitEnv(), windowsHide: true })
   return dir
 }
 

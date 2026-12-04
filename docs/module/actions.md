@@ -1,7 +1,7 @@
 # `slice_module` 动作参考
 
 > 读者：模块流程里的 Lead。每个动作一个三级标题，下面四行：什么时候调、必填参数、返回什么、下一步。
-> 所有动作都由 Lead 调用，子智能体不调用。每个动作第一个参数是模块目录：`moduleDir`（绝对路径），或只传 `module`（模块名，配合插件设置里的模块根目录），两个都传时以 `moduleDir` 为准，两者指的不是同一个模块会直接报错。
+> 所有动作都由 Lead 调用，子智能体不调用。每个动作第一个参数是模块目录，按这个顺序定位：`moduleDir`（绝对路径）最高；其次是 `module`（模块名）加 `projectRoot`（项目目录的绝对路径，模块默认就建在 `<项目仓库真实 git 顶层>/AIOut/<模块名>`，`init` 不传 `projectRoot` 时取主工作区的根目录）；最后才是 `module` 加插件设置里的备用模块根目录（`aiOutRoot`，默认空，只在模块不在任何仓库里时成立）。都定不下来就直接报错，并说明可以补哪个参数。`moduleDir` 和 `module` 都传时以 `moduleDir` 为准，两者指的不是同一个模块会直接报错。
 > 动作成功返回 `{ ok: true, action, text, … }`；`text` 是给 Lead 看的中文摘要。需要用户决定才能继续时返回 `{ ok: false, needsUser: true, reason, text }`；交回 Tasker 修改时返回 `{ ok: false, sendBack: true, … }`。
 > `design-confirm` 和 `check` 还会看一眼同一个模块根目录下、指向同一个工作区的其他模块：有 Slice 改过同一批文件时，返回 `otherModules` 并在 `text` 里加一行提醒。这只是提醒，不拦动作、不算检查失败；读不了的模块目录会进 `otherModulesSkipped`，不会让动作失败。
 > Git 工作区的仓库里可能同时躺着模块目录（`<仓库顶层>/AIOut/<模块名>`）。快照会把仓库里认出来的模块目录整段排除在外，免得模块自己的文件进产品 patch：只看真实 `AIOut` 下的一级目录，目录本身必须是真目录（不是链接）、名字合法、`module.json` 能读出来、里面记的模块名和目录名一致、工作区就是本仓库顶层；不满足的目录不算模块，也不参与排除。这件事不看 `.gitignore`：忽略规则只是前提，排除名单来自目录识别本身。写父目录范围（例如 `AIOut/`）照常包含它下面真正的产品文件；范围或交付清单里点名模块自己的路径会直接报错。
@@ -9,8 +9,8 @@
 ### `init`
 
 - 什么时候调：模块讨论定型后建模块。
-- 必填参数：`moduleDir`（或 `module`）、`title`、`goal`、`workspaces`（1 到 4 个；每项含 `name`、`vcs`、`root`、可选的 `build` / `tests`；`vcs` 是 `git` 或 `p4`，`root` 是仓库顶层目录的绝对路径；`p4` 工作区可以再加 `p4`（client、port、user）和 `pchHeaders`）。
-- 返回什么：`ok`、`revision`，以及"已建好模块……"的摘要。
+- 必填参数：`moduleDir`（或 `module`）、`title`、`goal`、`workspaces`（1 到 4 个；每项含 `name`、`vcs`、`root`、可选的 `build` / `tests`；`vcs` 是 `git` 或 `p4`，`root` 是仓库顶层目录的绝对路径；`p4` 工作区可以再加 `p4`（client、port、user）和 `pchHeaders`）。可选 `projectRoot`（项目目录的绝对路径；不传时取主工作区的根目录；git 项目传仓库里的任意子目录都行，P4 项目要传登记过的工作区根目录）和 `primaryWorkspace`（`workspaces` 里哪个工作区承载模块目录，省略时取第一个；这个名字会写进 `module.json`，只给 `init` 用）。
+- 返回什么：`ok`、`revision`、`primaryWorkspace`，以及"已建好模块……"的摘要；项目内建模块时还有 `exclude`（`changed`、`path`、`rule`，写不进去时多一个 `problem`，只能靠已有的 `.gitignore` / 全局排除文件挡住时多一个 `fallbackIgnored: true`）或 `p4Isolation`。
 - 下一步：让 Designer 写阶段大纲，然后调用 `outline-ingest`。
 
 ### `status`
@@ -77,7 +77,7 @@
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`、`resultPath`（绝对路径，必须在 `<sliceDir>/results/` 下、且是 `.json`）；可选 `userOwned`（用户确认是自己的范围外改动，必须同时给 `userQuote`）、`run_in_background`（编译和测试放到后台跑，跑完通过任务通知回来）。
 - 返回什么：通过时给 `checkFile`、patch 文件数与增删行数；不通过时给 `checkFile` 和失败原因列表；后台跑时先返回 `jobId`，结果随后从任务通知里来；需要用户决定（要补范围、要改契约、文件已经开在别的 CL 里）时返回 `needsUser`，Slice 停在等你决定。patch 和其他模块改过的文件重叠时给 `otherModules` 和一行提醒，不影响判断。
 - 下一步：通过就调用 `review-render`；不通过就把 `checkFile` 路径用 `send_message` 发给 Tasker，改完重新 `check`。
-- 仓库里有模块目录时还有几条额外前提：交付清单里不能点名模块自己的路径；每个模块目录都得仍被按目录忽略（`.gitignore` 里那一行还在）、没有被暂存、也没进当前提交；以前留下的基线、上一次检查的快照或审查引用的快照如果已经混进了模块文件，`check` 和 `review-render` 会直接拒绝并说明是哪几条路径。插件不会替你改写已有快照、取消暂存或改忽略规则；按提示修好后重新 `check` 即可，被拒绝的那次不算一次检查。
+- 仓库里有模块目录时还有几条额外前提：交付清单里不能点名模块自己的路径；每个模块目录都得仍被按目录忽略、没有被暂存、也没进当前提交。这个忽略规则由 `init` 在项目内建模块时自动写进仓库自己的 `.git/info/exclude`（写 `/AIOut/<模块名>/`，已有等价规则就不重复写，然后当场复核一遍；不改项目的 `.gitignore`），之后只要那条规则或等价的 `.gitignore` / 全局排除文件还生效就算数；P4 工作区没有可写的忽略文件，改查 `p4 opened` 里有没有打开模块自己的路径。以前留下的基线、上一次检查的快照或审查引用的快照如果已经混进了模块文件，`check` 和 `review-render` 会直接拒绝并说明是哪几条路径。检查阶段不会替你改写已有快照、取消暂存或补忽略规则；按提示修好后重新 `check` 即可，被拒绝的那次不算一次检查。
 
 ### `review-render`
 

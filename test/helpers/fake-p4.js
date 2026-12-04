@@ -96,6 +96,9 @@ if (command === 'info') {
 }
 
 if (command === 'opened') {
+  // `info` stays answerable while the opened list does not, which is the shape of a command that
+  // breaks after the workspace is known: a server that went away, or a client that cannot be listed.
+  if (state.openedError !== undefined) fail(String(state.openedError))
   const lines = []
   for (const item of Array.isArray(state.opened) ? state.opened : []) {
     lines.push(record({

@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { evidenceOfCheck } from '../lib/slice-module/check-record.js'
 import { evidenceAdd, missingExternalEvidence } from '../lib/slice-module/evidence-actions.js'
 import { ensureSnapshotRepo, snapshotCommit, snapshotDir } from '../lib/slice-module/snapshot-git.js'
+import { gitEnv } from './helpers/git-env.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -28,7 +29,7 @@ async function writeJson(filePath, value) {
 /** A workspace directory that is a real git repository. */
 async function initRepo(dir) {
   await mkdir(dir, { recursive: true })
-  await execFileAsync('git', ['init', '-q'], { cwd: dir, windowsHide: true })
+  await execFileAsync('git', ['init', '-q'], { cwd: dir, env: gitEnv(), windowsHide: true })
   return dir
 }
 

@@ -173,6 +173,16 @@ test('module-flow path inputs clean quotes, skip unchanged and unset when blank'
   assert.deepEqual(m.mutations.at(-1), [{ op: 'unset', path: ['focusDir'] }])
 })
 
+// Catches a settings page that still sends new users to aiOutRoot instead of the project directory.
+test('aiOutRoot field explains that modules live in their project by default', async () => {
+  const m = (await loadClientHarness()).mount({})
+  const label = findNode(m.tree, 'key', 'aiOutRoot')
+  assert.equal(label.children[0], '备用模块根目录（可选，默认放项目内 <仓库>/AIOut/<模块名>，可用 ~/ 开头）')
+  assert.equal(m.byField('aiOutRoot').props.placeholder, '留空即可；非仓库或跨仓模块可填 ~/Documents/AIOut/modules')
+  assert.ok(m.text().includes('模块默认放在自己项目里的 <仓库顶层>/AIOut/<模块名>'))
+  assert.equal(m.text().includes('模块根目录（可用 ~/ 开头）'), false)
+})
+
 test('review tier selects write routes and efforts', async () => {
   const m = (await loadClientHarness()).mount({ reviewTiers: { high: { route: 'p/m', effort: 'max' } } })
   assert.equal(m.byField('reviewTiers.high.route').props.value, 'p/m')

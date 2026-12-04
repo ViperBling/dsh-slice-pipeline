@@ -135,7 +135,7 @@ flowchart TB
 | `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认 |
 | `reviewTiers.<档位>.route` | 空 | 该审查档位用的模型；空 = 跟随 reviewer 角色 |
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
-| `aiOutRoot` | `~/Documents/AIOut/modules` | 模块根目录；`~/` 表示用户主目录 |
+| `aiOutRoot` | 空 | 备用模块根目录；模块默认建在项目自己的仓库里（`<仓库顶层>/AIOut/<模块名>`），这里只给不在任何仓库里的模块用，`~/` 表示用户主目录 |
 | `focusDir` | 空 | 用户自己的侧重文件目录，放在这里和模块目录 `focus/` 下的同名文件优先 |
 | `focusRules` | 7 条 | 按路径选侧重的规则，写法是 `glob => 侧重名`，第一条命中的生效 |
 | `budget.fixRounds` | 2 | 每个 Slice 最多修几轮 |

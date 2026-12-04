@@ -13,7 +13,7 @@
 | 用途 | 命令 |
 | :--- | :--- |
 | 全量测试 | `npm test`（= `node --test --test-timeout=120000 "test/**/*.test.js"`；907 个用例全部跑完；模块线测试含真实 git 操作；本机实测约 430 秒，随机器负载在 325–470 秒之间波动，验收线是 8 分钟；单条用例超过 120 秒算失败） |
-| 快测 | `npm run test:fast`（35 个文件、486 个用例，按原基线里单文件汇总耗时低于 60 秒的口径挑出，本机实测约 27.5 秒；少数用例仍需要本机 Git，用来小步自检） |
+| 快测 | `npm run test:fast`（35 个文件、497 个用例，按原基线里单文件汇总耗时低于 60 秒的口径挑出，本机实测约 23 秒；少数用例仍需要本机 Git，用来小步自检） |
 | 单文件测试 | `node --test test/config.test.js` |
 | 模块线测试 | `node --test "test/slice-module-*.test.js"` |
 | 开发机加载插件 | `dsh plugin --profile refactor add <本目录>`，之后完整重启 Desktop / dsh-tui |
@@ -42,7 +42,8 @@
 | `lib/tool-schema.js` | 面向作者的 schema 方言 → 宿主规范 JSON Schema；注册时按声明类型归一模型送来的参数（`coerceArguments`） |
 | `lib/client.js` | 浏览器设置页与进度 tab（`MODULES`、角色键、旧别名在浏览器侧各有一份副本） |
 | `lib/tui.js` | dsh-tui 设置分区 |
-| `lib/slice-module/` | 模块工具本体：`tool.js`（动作表与参数）、`module-actions.js`（模块级动作）、`slice-actions.js`（Slice 流程动作）、`review-actions.js`（审查与续办）、`external-dispatch.js`（外部派发的目录、运行前核对与收件凭据）、`store.js`（`module.json` 读写）、`module-doc.js`（`module.md`）、`ids.js`、`leak.js`、`patch-order.js`、`snapshot-git.js`、`git.js`、`run-command.js`、`report.js`、`taskbook.js`、`board.js`、`dispatch-check.js`、`budget.js`、`focus.js`、`fs-utils.js`、`focus/`（侧重文件） |
+| `lib/slice-module/` | 模块工具本体：`tool.js`（动作表与参数）、`module-actions.js`（模块级动作）、`slice-actions.js`（Slice 流程动作）、`review-actions.js`（审查与续办）、`external-dispatch.js`（外部派发的目录、运行前核对与收件凭据）、`module-root.js`（`moduleDir` / `projectRoot` / `module` 的定位顺序，`aiOutRoot` 只当备用根）、`module-layout.js`（项目内模块目录的判定、产品排除名单、隔离复核）、`project-exclude.js`（幂等写仓库自己的 `.git/info/exclude`）、`store.js`（`module.json` 读写）、`module-doc.js`（`module.md`）、`ids.js`（模块名、Slice 与决定编号规则）、`leak.js`、`patch-order.js`、`include-order.js`、`snapshot-git.js`、`git.js`、`p4.js`、`p4-rules.js`、`run-command.js`、`report.js`、`review-pack.js`、`taskbook.js`、`board.js`、`dispatch-check.js`、`budget.js`、`check-record.js`、`issues.js`、`conflicts.js`、`codegraph.js`、`evidence-actions.js`、`background.js`、`revert-actions.js`、`revert-git.js`、`focus.js`、`fs-utils.js`、`focus/`（侧重文件） |
+| `test/helpers/git-env.js` | 测试用 git 环境助手：复用 `lib/slice-module/git.js` 的 `gitEnv()` 剥掉宿主导出的 `GIT_DIR` / `GIT_INDEX_FILE` / `GIT_WORK_TREE` 等重定向变量，另有 `withCleanGitEnv(fn)` 在跑继承 `process.env` 的编译测试命令时临时清掉它们 |
 | `docs/` | 注入给 Skill 的规范；`docs/INDEX.md` 是索引，`docs/global-agents-entry.md` 是全局入口模板，`docs/module/` 是流程、动作和 Designer 指南 |
 | `skills/` | 3 个 Skill：`slice-module`、`slice-review`、`slice-diagrams` |
 
@@ -50,6 +51,8 @@
 
 - 状态只在模块目录的 `module.json`，经 `updateModule` 写入：带 `revision` 版本号，先写临时文件再改名；两个会话同时写时后写的报版本冲突。`module.md` 由 `module.json` 生成，不读回。
 - 只有 Lead 调用 `slice_module`，子智能体不调用；每个动作返回 `{ ok, action, text, … }`，`text` 是给 Lead 看的中文摘要。
+- **模块默认建在项目里**：模块目录默认是 `<项目仓库真实 git 顶层>/AIOut/<模块名>`，`aiOutRoot` 默认空，只在"模块不在任何仓库里"时当备用根目录用（统一叫「备用模块根目录」）。`slice_module` 的 `resolveModuleDir` 是异步的，优先级 `moduleDir` > `projectRoot`（`init` 不传时取主工作区）+ `module` > `aiOutRoot` + `module` > 报错并说明该补哪个参数；`projectRoot` 必须是绝对路径，`primaryWorkspace` 只给 `init` 用并写进 `module.json`。
+- `init` 在项目内建模块时会**自动**幂等写仓库自己的 `.git/info/exclude`（`/AIOut/<模块名>/`，不动项目的 `.gitignore`），写完当场复核隔离，返回里可能有 `exclude: { changed, path, rule, problem?, fallbackIgnored? }`；P4 工作区不写 `.p4ignore`，改用只读的 `p4 opened` 核对有没有模块路径被打开进 changelist。
 - 快照库在模块目录的 `.snapshots/` 下（每个工作区一个），用 `--work-tree` 指向用户工作区、用独立索引，不改用户仓库的 `.git`。git 命令统一走 `lib/slice-module/git.js` 的 `runGit`；对用户仓库只用只读命令，唯一会改用户工作区的是 `revert`。
 - 插件不提交、不 `stash`、不 `checkout --`、不 `reset`；改动留在工作区，由用户提交。
 - 任务书写成文件并附加指纹（任务书正文 SHA-256 的前 12 位）；返回给 Lead 的只有路径和三行派发消息，不内联全文。
@@ -67,7 +70,11 @@
 | :--- | :--- |
 | `MODULE_KEYS` / `MODULE_DEFS` | `docs/INDEX.md` 模块表、`README.md` 模块表、`lib/client.js` 的 `MODULES` 副本、`test/config.test.js` 与 `test/client.test.js` |
 | 配置 schema / 字段 | `lib/config.js`、`lib/client.js`、`lib/tui.js`、`lib/inject.js` 及对应 `test/config*`、`test/client*`、`test/tui*`、`test/inject*` |
-| 版本号 | `package.json`、`test/package.test.js`（硬断言 `0.14.0`）、`README.md` 版本要点 |
+| 版本号 | `package.json`、`test/package.test.js`（硬断言 `0.15.0`）、`README.md` 版本要点 |
+| 模块目录位置 / `aiOutRoot` 默认值 | `lib/config.js`、`docs/module/actions.md`（开头那段定位顺序）、`docs/module/lead-guide.md` 设置表、`README.md` 设置表与迁移章节、`skills/slice-module/SKILL.md`、`test/slice-module-project-local-*.test.js` |
+| `resolveModuleDir` 的定位顺序或 `projectRoot` / `primaryWorkspace` 参数 | `lib/slice-module/tool.js`（参数说明）、`lib/slice-module/module-root.js`、`docs/module/actions.md`、`skills/slice-module/SKILL.md`、`test/slice-module-project-local-root.test.js`、`test/slice-module-tool.test.js` |
+| `.git/info/exclude` 自动写入 / 产品排除名单 / 隔离复核 | `lib/slice-module/project-exclude.js`、`lib/slice-module/module-layout.js`、`docs/module/actions.md`（`init` 与 `check` 两处）、`test/slice-module-project-exclude.test.js`、`test/slice-module-project-local-init.test.js`、`test/slice-module-project-local-p4.test.js` |
+| 测试里的 git 环境处理 | `lib/slice-module/git.js` 的 `gitEnv`、`test/helpers/git-env.js`、模块线测试 |
 | 规范文档内容 | `docs/INDEX.md`、`test/fixtures/rule-anchors.json` 的锚点、`package.json` 的 `files` |
 | `docs/global-agents-entry.md` | ≤3500 bytes、覆盖 3 个 Skill、与用户 `~/.dsh/AGENTS.md` 保持一致 |
 | 派发协议 `docs/shared/agent-dispatch.md` | `skills/slice-module/SKILL.md`、`docs/global-agents-entry.md`、用户 `~/.dsh/AGENTS.md`、`test/docs.test.js` 的 `DOCS` |

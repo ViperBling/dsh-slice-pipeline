@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import os from 'node:os'
-import { DEFAULT_FOCUS_RULES, MODULE_KEYS, MODULE_DEFS, readConfig, resolveAiOutRoot } from '../lib/config.js'
+import { DEFAULT_FOCUS_RULES, MODULE_KEYS, MODULE_DEFS, readConfig } from '../lib/config.js'
 import { resolveModules, toSlash } from '../lib/paths.js'
 import {
   PIPELINE_HEADING, MODULE_HEADING, renderConfigSummary, renderPipelineBlock, renderModuleBlock
@@ -23,19 +23,32 @@ const failedStates = await statesFor(cfg, async () => { throw new Error('probe f
 const missingGuide = await statesFor(cfg, async (p) => !toSlash(p).endsWith('docs/module/lead-guide.md'))
 const at = (relative, root = LONG_ROOT) => toSlash(path.resolve(root, relative))
 const MODULE_BLOCK_KEYS = ['review', 'diagrams']
+const fallbackCfg = readConfig({ ...DESKTOP_CONFIG, aiOutRoot: 'D:/AIOut/modules' })
+const fallbackStates = await statesFor(fallbackCfg)
 
 // Catches a wrong module-root rendering, lost safety instructions or an oversized injection.
 test('pipeline block: heading, tool line, config summary, no-scan rule, ≤3,500 bytes on a long root', () => {
   const block = renderPipelineBlock(cfg, states, { pluginRoot: LONG_ROOT })
   assert.ok(block.startsWith('\n\n' + PIPELINE_HEADING))
   assert.ok(block.includes('- 工具 slice_module：未注册（原因：not attempted）。'))
-  assert.ok(block.includes('- 模块根目录：`' + toSlash(resolveAiOutRoot(cfg.aiOutRoot).path) + '`（调用时传 module 模块名即可）'))
+  assert.ok(block.includes('- 模块根目录：未设置；模块默认在项目里 `<仓库顶层>/AIOut/<模块名>`'))
+  assert.equal(block.includes('调用时要传 moduleDir 绝对路径'), false, 'the old "pass an absolute moduleDir" wording is gone')
   assert.ok(block.includes('- Lead 流程说明：`' + at('docs/module/lead-guide.md') + '`'))
   assert.ok(block.includes('- 动作参考：`' + at('docs/module/actions.md') + '`'))
   assert.equal(block.includes('（缺失）'), false)
   assert.ok(block.includes('- 文档索引：`' + at('docs/INDEX.md') + '`'))
   assert.ok(block.includes('- 只按上述绝对路径读取；读不到时报告该路径，禁止 find / 或扫描盘符。'))
   assert.equal(block.includes('```json'), false)
+  assert.ok(Buffer.byteLength(block) <= 3500, String(Buffer.byteLength(block)))
+})
+
+// A configured aiOutRoot is a fallback: the project-local default must stay visible next to it.
+test('config summary shows the project-local default next to a configured fallback root', () => {
+  const summary = renderConfigSummary(fallbackCfg).join('\n')
+  assert.ok(summary.includes('- 模块根目录：`D:/AIOut/modules`（调用时传 module 模块名即可）'))
+  assert.ok(summary.includes('模块默认在项目里 `<仓库顶层>/AIOut/<模块名>`（传 module + projectRoot；init 可省略 projectRoot）'))
+  assert.ok(summary.includes('这一项只作非仓库或跨仓模块的备用'))
+  const block = renderPipelineBlock(fallbackCfg, fallbackStates, { pluginRoot: LONG_ROOT })
   assert.ok(Buffer.byteLength(block) <= 3500, String(Buffer.byteLength(block)))
 })
 
@@ -77,7 +90,9 @@ test('config summary reflects edited settings', () => {
     externalAgents: { designer: { enabled: true } }
   })
   const summary = renderConfigSummary(custom).join('\n')
-  assert.ok(summary.includes('- 模块根目录：未设置（调用时要传 moduleDir 绝对路径）'))
+  assert.ok(summary.includes('- 模块根目录：未设置；模块默认在项目里 `<仓库顶层>/AIOut/<模块名>`'))
+  assert.ok(summary.includes('aiOutRoot 只在模块不在任何仓库里时才填'))
+  assert.equal(summary.includes('调用时要传 moduleDir 绝对路径'), false)
   assert.ok(summary.includes('reviewer → paper-anthropic/claude-opus-5-5（推理档位：high）'))
   assert.ok(summary.includes('high → p/m · low'))
   assert.ok(summary.includes('light → reviewer 角色 · reviewer 角色档位'))
@@ -104,6 +119,7 @@ test('config summary names the CLI each external role is saved to', () => {
 test('config summary reports a malformed module root', () => {
   const summary = renderConfigSummary(readConfig({ aiOutRoot: 'relative/root' }))
   assert.ok(summary[0].includes('- 模块根目录：设置有误：必须是绝对路径或以 ~/ 开头'))
+  assert.ok(summary[0].includes('模块默认在项目里 `<仓库顶层>/AIOut/<模块名>`'), 'the default stays visible while the setting is broken')
 })
 
 // Catches path-dropping used to meet budgets or accidental multiline prose.

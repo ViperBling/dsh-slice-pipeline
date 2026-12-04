@@ -48,7 +48,7 @@ const FAST_FILES = [
 ]
 
 test('package metadata', () => {
-  assert.equal(pkg.version, '0.14.0')
+  assert.equal(pkg.version, '0.15.0')
   assert.match(pkg.description, /3 个 Skill/)
   assert.equal(pkg.scripts?.test, 'node --test --test-timeout=120000 "test/**/*.test.js"')
   const fastPrefix = 'node --test '

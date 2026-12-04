@@ -35,6 +35,12 @@ test('the canonical definition keeps the fixed parameter table', () => {
   assert.equal(canonical.parameters.required.includes('moduleDir'), false)
   assert.equal(canonical.parameters.properties.moduleDir.type, 'string')
   assert.equal(canonical.parameters.properties.module.type, 'string')
+  // The two parameters that decide where a module lives are named, not addressed: both are plain
+  // strings, and only `primaryWorkspace` says that it belongs to one action.
+  assert.equal(canonical.parameters.properties.projectRoot.type, 'string')
+  assert.equal(canonical.parameters.properties.primaryWorkspace.type, 'string')
+  assert.match(canonical.parameters.properties.projectRoot.description, /绝对路径/)
+  assert.match(canonical.parameters.properties.primaryWorkspace.description, /仅 init/)
   assert.deepEqual(canonical.parameters.properties.action.enum, ACTION_NAMES)
   assert.ok(canonical.parameters.properties.action.enum.includes('revert'))
   assert.ok(canonical.parameters.properties.action.enum.includes('evidence-add'))
@@ -511,6 +517,27 @@ test('decide refuses a number-leak exception that is a number itself', async (t)
   const stored = await readModule(moduleDir)
   assert.deepEqual(stored.contract.decisions[0].leakExceptions, ['D24_UNORM'])
 })
+test('only init may name a primary workspace', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+  await tool.execute(initParams(moduleDir, repo))
+
+  // Every other action works on the module it was given, so a main workspace there would silently
+  // mean nothing; it is refused with the one action that does read it.
+  for (const action of ['status', 'outline-ingest', 'check', 'report']) {
+    await assert.rejects(
+      () => tool.execute({ action, moduleDir, primaryWorkspace: 'main' }),
+      /参数 primaryWorkspace 只用于 init/,
+      `非 init 动作应当拒绝 primaryWorkspace：${action}`
+    )
+  }
+  // An empty value is not a name, so the same action goes through.
+  const status = await tool.execute({ action: 'status', moduleDir, primaryWorkspace: '   ' })
+  assert.equal(status.ok, true, status.text ?? status.reason)
+})
+
 test('a single git workspace keeps the old top-level error text and the old check order', async (t) => {
   const root = await tempDir(t)
   const repo = await initRepo(join(root, 'repo'))

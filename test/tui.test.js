@@ -71,6 +71,7 @@ test('module-flow text fields format and parse list values', () => {
   const tier = field('reviewTiers.high.route')
   assert.deepEqual(tier.options[0], { value: '', label: '跟 reviewer 角色' })
   const aiOutRoot = field('aiOutRoot')
+  assert.equal(aiOutRoot.label, '备用模块根目录（可选，留空默认放项目内，可用 ~/ 开头）')
   assert.deepEqual(aiOutRoot.parse(' "C:\\x" '), { kind: 'set', value: 'C:\\x' })
   assert.deepEqual(aiOutRoot.parse(''), { kind: 'clear' })
 })

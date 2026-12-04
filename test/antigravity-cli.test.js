@@ -9,7 +9,7 @@ import test from 'node:test'
 import {
   ANTI_GRAVITY_MODEL_TIMEOUT_MS, ANTI_GRAVITY_THOUGHT_LEVELS, DEFAULT_ANTI_GRAVITY_MODEL_LABEL,
   classifyAntiGravityDenial, compileAntiGravitySchema, decideAntiGravityPermission,
-  describeAntiGravityDenial, execAntiGravityModelList, parseAntiGravityModelList,
+  describeAntiGravityDenial, describeRefusedToolCall, execAntiGravityModelList, parseAntiGravityModelList,
   parseAntiGravityStructuredResult, readAntiGravityModelOptions, readAntiGravitySettingsStatus,
   resolveAntiGravityBinary, resolveAntiGravityConfigPath, resolveAntiGravitySessionTarget,
   terminateProcessTree, validateAntiGravityResult, verifyReadOnlyCommand
@@ -776,6 +776,16 @@ test('the session target splits a full model id and lets an explicit effort win'
   })
 })
 
+test('a refused call masks the credential carried by a string command', () => {
+  const call = { kind: 'execute', rawInput: 'curl -H "authorization: Bearer sk-canary-42" https://example.invalid' }
+  const described = describeRefusedToolCall(call)
+  assert.equal(described.toolKind, 'execute')
+  assert.equal(described.inputPreview.includes('sk-canary-42'), false)
+  assert.equal(described.inputPreview.includes('***'), true)
+  // The command around the secret is still quoted, so the preview stays usable.
+  assert.match(described.inputPreview, /curl -H/)
+})
+
 test('a structured result is recovered from the last intact message', () => {
   const result = { verdict: 'pass', findings: [] }
   const body = JSON.stringify(result, null, 2)
@@ -801,6 +811,18 @@ test('a structured result is recovered from the last intact message', () => {
   // Nothing usable is reported instead of guessed at.
   assert.deepEqual(parseAntiGravityStructuredResult(''), { ok: false, reason: 'empty' })
   assert.deepEqual(parseAntiGravityStructuredResult('no json here'), { ok: false, reason: 'unparsable' })
+})
+
+test('a comment that hides a trailing comma is repaired by the second pass', () => {
+  assert.deepEqual(parseAntiGravityStructuredResult('{"a":1,//注释\n}'), { ok: true, value: { a: 1 } })
+})
+
+test('a candidate that already parses is returned without any repair', () => {
+  // Every repair in the chain would rewrite this text if it ran before the parse.
+  const text = JSON.stringify({ note: '“引用” 与 a,b', path: 'a//b' })
+  assert.deepEqual(parseAntiGravityStructuredResult(text), {
+    ok: true, value: { note: '“引用” 与 a,b', path: 'a//b' }
+  })
 })
 
 test('structured result selection keeps the root object and honors the schema', () => {
