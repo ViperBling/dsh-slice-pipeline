@@ -3,19 +3,37 @@
  * holds a `pendingCheck` nobody is running any more, which is what a restarted session finds.
  */
 
-import { writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readModule } from '../../lib/slice-module/store.js'
 
+const updateQueues = new Map()
+
 /**
  * Overwrite `module.json` the way another session would: read it, change it, write it back.
+ * Updates from these helpers are serialized per module and published by rename so a concurrent
+ * reader can never observe a half-written JSON document.
  * @param moduleDir - absolute module directory
  * @param change - mutator that receives the parsed module document
  */
 export async function patchModule(moduleDir, change) {
-  const stored = await readModule(moduleDir)
-  change(stored)
-  await writeFile(join(moduleDir, 'module.json'), `${JSON.stringify(stored, null, 2)}\n`, 'utf8')
+  const previous = updateQueues.get(moduleDir) ?? Promise.resolve()
+  const run = previous.then(async () => {
+    const stored = await readModule(moduleDir)
+    change(stored)
+    const target = join(moduleDir, 'module.json')
+    const temporary = join(moduleDir, `.module.json.${process.pid}.${randomUUID()}.tmp`)
+    await writeFile(temporary, `${JSON.stringify(stored, null, 2)}\n`, 'utf8')
+    await rename(temporary, target)
+  })
+  const settled = run.then(() => {}, () => {})
+  updateQueues.set(moduleDir, settled)
+  try {
+    await run
+  } finally {
+    if (updateQueues.get(moduleDir) === settled) updateQueues.delete(moduleDir)
+  }
 }
 
 /**

@@ -158,9 +158,15 @@ async function runPrompt(params) {
   } else {
     update({ sessionUpdate: 'tool_call_update', toolCallId: 'write-1', status: 'failed' })
   }
-  // A proven read-only command is now allowed through the same one-shot option.
+  // A proven read-only command is allowed through the same one-shot option. The
+  // permission request itself omits rawInput, so the runner must link it to the
+  // structured command published by the earlier tool_call with the same id.
+  update({
+    sessionUpdate: 'tool_call', toolCallId: 'shell-1', title: 'Run git status',
+    kind: 'execute', status: 'pending', rawInput: { command: 'git status --porcelain' }
+  })
   await askAndRecord('shell-status', {
-    toolCallId: 'shell-1', title: 'Run git status', kind: 'execute', rawInput: { command: 'git status --porcelain' }
+    id: 'shell-1', title: 'Run git status', kind: 'execute'
   })
   await askAndRecord('read-with-command', {
     toolCallId: 'shell-3', title: 'Read through a shell', kind: 'read', rawInput: { command: 'cat a.md' }
@@ -363,7 +369,7 @@ test('a run streams unified events, keeps the task text intact and returns the v
     // The read-only `mode` option of the session is never written.
     assert.deepEqual(await setConfigOf(work), [['model', 'gemini-4-neon'], ['thought_level', 'high']])
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -384,7 +390,7 @@ test('the session keeps its native model and depth when nothing is configured', 
     assert.equal(phase.model, 'gemini-4-neon')
     assert.equal(phase.thoughtLevel, 'high')
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -399,7 +405,7 @@ test('a model without a depth suffix sets only the model and never invents an id
       assert.equal(result.thoughtLevel, 'medium', 'the session depth is reported as it is')
       assert.deepEqual(await setConfigOf(work), [['model', model]], 'no thought level was written')
     } finally {
-      await rm(work.root, { recursive: true, force: true })
+      await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
     }
   }
 })
@@ -422,7 +428,7 @@ test('a full model id is split into the base model and the depth, in that order'
     assert.equal(phase.model, 'gemini-4-neon')
     assert.equal(phase.thoughtLevel, 'xhigh')
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -437,7 +443,7 @@ test('an explicit effort sets the depth even without a model or a suffix', async
     assert.equal(result.configuredEffort, 'xhigh')
     assert.deepEqual(await setConfigOf(work), [['thought_level', 'xhigh']])
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -461,7 +467,7 @@ test('a base model plus a global depth ends with both confirmed by the session',
     assert.equal(phase.model, 'gemini-4-neon')
     assert.equal(phase.thoughtLevel, 'xhigh')
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -476,7 +482,7 @@ test('an explicit effort sets the depth for a model that carries no suffix', asy
     assert.equal(result.thoughtLevel, 'medium')
     assert.deepEqual(await setConfigOf(work), [['model', 'gemini-4-carbon'], ['thought_level', 'medium']])
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -493,7 +499,7 @@ test('an explicit effort overrides a model suffix and reports the overridden suf
     assert.equal(result.configuredEffort, 'xhigh')
     assert.deepEqual(await setConfigOf(work), [['model', 'gemini-4-neon'], ['thought_level', 'xhigh']])
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -512,7 +518,7 @@ test('a depth the ACP surface does not support is refused before any process sta
       )
       assert.equal(spawned, 0, 'the refusal happens before the CLI is started')
     } finally {
-      await rm(work.root, { recursive: true, force: true })
+      await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
     }
   }
 })
@@ -529,7 +535,7 @@ test('a model whose suffix is an unsupported depth is refused and never downgrad
     const log = await readLog(work.logPath)
     assert.equal(log.some((entry) => entry.kind === 'prompt'), false, 'the task never started')
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -545,7 +551,7 @@ test('a depth the session does not publish is refused without falling back', asy
     const log = await readLog(work.logPath)
     assert.equal(log.some((entry) => entry.kind === 'prompt'), false, 'the task never started')
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -565,7 +571,7 @@ test('a session with no thought_level selector only fails when a depth is reques
     assert.equal(plain.thoughtLevel, null)
     assert.deepEqual(await setConfigOf(work), [['model', 'gemini-4-neon'], ['model', 'gemini-4-carbon']])
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -580,7 +586,7 @@ test('a receipt that does not confirm the model stops the run before the task', 
     const log = await readLog(work.logPath)
     assert.equal(log.some((entry) => entry.kind === 'prompt'), false, 'the task never started')
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -595,7 +601,7 @@ test('a receipt that only echoes another allowed depth stops the run', async () 
     const log = await readLog(work.logPath)
     assert.equal(log.some((entry) => entry.kind === 'prompt'), false, 'the task never started')
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -620,7 +626,7 @@ test('a config receipt without configOptions stops the run', async () => {
       await rm(thoughtWork.root, { recursive: true, force: true })
     }
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -635,7 +641,7 @@ test('a model that drifts while the depth is applied stops the run', async () =>
     const log = await readLog(work.logPath)
     assert.equal(log.some((entry) => entry.kind === 'prompt'), false, 'the task never started')
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -650,7 +656,7 @@ test('a model the session did not advertise fails before the task runs', async (
     const log = await readLog(work.logPath)
     assert.equal(log.some((entry) => entry.kind === 'prompt'), false, 'the task never started')
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -663,7 +669,7 @@ test('a refusal early in the turn still leaves the final structured result reada
     const log = await readLog(work.logPath)
     assert.equal(log.some((entry) => entry.kind === 'prompt'), true)
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -681,7 +687,7 @@ test('a command-only refusal is reported as a refused read-only command, never a
       }
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -698,7 +704,7 @@ test('a write-only refusal is reported as a refused write attempt', async () => 
       }
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -715,7 +721,7 @@ test('a mixed refusal lists every category with its own count', async () => {
       }
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -733,7 +739,7 @@ test('a denied tool event carries its denial category and message', async () => 
     assert.equal(denied.some((event) => event.denialCategory === 'write'), true)
     assert.equal(denied.every((event) => typeof event.denialMessage === 'string' && event.denialMessage !== ''), true)
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -751,7 +757,7 @@ test('a result that does not match the caller schema fails with the schema path 
       }
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -764,7 +770,7 @@ test('text that is not a JSON object fails instead of being accepted', async () 
       /没有返回可解析的 JSON 结果/
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -774,7 +780,7 @@ test('a refusal stop reason is a failure, not a result', async () => {
     const runner = runnerFor(work, 'refusal')
     await assert.rejects(() => runner({ prompt: 'P', schema: SCHEMA, cwd: work.cwd, timeoutMs: 15000 }), /refusal/)
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -784,7 +790,7 @@ test('a process that exits before answering fails the run', async () => {
     const runner = runnerFor(work, 'exit-early')
     await assert.rejects(() => runner({ prompt: 'P', schema: SCHEMA, cwd: work.cwd, timeoutMs: 15000 }), /AntiGravity/)
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -801,7 +807,7 @@ test('the overall timeout ends the process tree and reports the timeout', async 
     const log = await readLog(work.logPath)
     assert.equal(log.some((entry) => entry.kind === 'cancel'), true, 'the session was cancelled before the kill')
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -814,7 +820,7 @@ test('a first response that never arrives is reported as such', async () => {
       /没有返回首个内容响应/
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -830,7 +836,7 @@ test('a cancelled caller stops the run and the error says so', async () => {
     setTimeout(() => controller.abort(), 200)
     await assert.rejects(() => running, /执行被取消/)
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -843,7 +849,7 @@ test('more tool calls than maxTurns stops the run', async () => {
       /工具调用超过 2 次/
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -861,7 +867,7 @@ test('an unsupported caller schema is rejected before any process starts', async
     )
     assert.equal(spawned, 0)
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -874,7 +880,7 @@ test('a failing exit status after a good receipt is still a failure', async () =
       /异常退出（exit code 7）/
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -887,7 +893,7 @@ test('a half-written frame at the end of the stream is a failure', async () => {
       /协议错误：trailing-frame/
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -924,7 +930,7 @@ test('an asynchronous stdin error fails this task instead of escaping to the hos
     assert.deepEqual(uncaught, [], 'the write error never escapes to the host')
   } finally {
     process.off('uncaughtException', onUncaught)
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -954,7 +960,7 @@ test('an unconfirmed process-tree stop keeps the run from reporting success', as
       await new Promise((resolveExit) => spawned.once('exit', resolveExit))
     }
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -967,7 +973,7 @@ test('a missing CLI is a failure, not a silent switch to another executor', asyn
       /未找到 AntiGravity CLI/
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -1036,7 +1042,7 @@ test('an exit whose output never ends is not accepted as a clean run', async () 
       /无法确认进程已退出（process-already-exited）/
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
 
@@ -1060,6 +1066,6 @@ test('a non-zero exit that arrives while the run winds down still fails it', asy
       /异常退出（exit code 7）/
     )
   } finally {
-    await rm(work.root, { recursive: true, force: true })
+    await rm(work.root, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 })
   }
 })
