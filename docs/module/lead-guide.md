@@ -154,7 +154,7 @@ flowchart TB
 | `p4CodeExtensions` | `.cs`、`.shader` 等 | P4 下允许 check out 的代码文件扩展名 |
 | `plainWords` | 20 个词 | 报告和设计稿的用语检查词表 |
 | `convergenceReminderMinutes` | 20 | 派出 Designer / Reviewer 后多少分钟没交回就提醒 Lead 问一句；0 关闭 |
-| `reviewStandard` | `docs/review/review-standard.md` | 单独审查时给审查者的指南路径 |
+| `reviewStandard` | `docs/review/review-standard.md` | 审查标准路径：单独审查时的指南，派 Reviewer 时这个路径也写进任务书（读不到就标注缺失） |
 | `modules.<模块>.enabled` | true | 是否加载对应 Skill |
 | `externalAgents.<角色>.*` | 关闭 | 两个外部角色各自保存 `enabled` / `cli`（`claude` 或 `antigravity`）/ `model`；开了的那个角色在切片流程里改走本机 CLI |
 

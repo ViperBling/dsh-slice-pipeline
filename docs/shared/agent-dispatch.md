@@ -28,6 +28,14 @@
 5. **修复轮**：`review-ingest` 给出修复任务书后，用 `send_message` 发给**同一个** Tasker；不要重新 `subagent` 同名。
 6. **要打断**：`interrupt_agent`；打断后要它继续做，仍用 `send_message`。
 
+任务书里还写明这一步要遵守的规范，给的都是解析后的绝对路径：
+
+- 派 **Reviewer**：用户设定的审查标准（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就在任务书里标注"缺失，请报告这个路径"），加同一份 `docs/coding/standard.md`——判架构、性能和交付纪律时以它为准。
+- 派 **Tasker**：`docs/patch-delivery/standard.md`（交付规范）、`docs/coding/standard.md`（设计原则、架构简洁、性能、diff 段序、交付要求）和 `docs/shared/plain-language.md`（用语规范）。
+- 派 **Designer**：`docs/shared/plain-language.md`、`docs/diagrams/standard.md`（可被 `modules.diagrams.standardPath` 覆盖）、`docs/module/designer-guide.md`，也带 `docs/coding/standard.md`——设计稿要写清接口边界与性能影响。
+
+`docs/coding/standard.md` 是**写代码那一侧**的同一份判据：Tasker 照着写，Reviewer 照着判，Designer 照着写接口边界和性能影响，三边引用同一份文件，不各写一套。
+
 这一份协议只管**内置子智能体**。Designer 或 Reviewer 开着外部 CLI 时，那一步不用 `subagent`、也不用三行消息：派发类动作会额外返回 `externalDispatch`（`cli` 和 `args`），把 `args` 原样交给 `external_agent_run`，它成功返回的 `resultPath` 才是收件用的东西（设计交给 `design-ingest`，审查交给 `review-ingest`）。外部角色不在团队任务板上认领任务，收件成功后由插件以 Lead 身份把这次派发的任务标完成；失败、取消或结果无效都只报错，重派由人明确再调一次派发动作。Tasker、修复轮和下一段始终走内置子智能体。
 
 ## 交接字段与回执（Lead 只认路径和 `sha12`）

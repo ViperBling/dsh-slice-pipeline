@@ -14,3 +14,6 @@ coverage/
 docs/superpowers/
 *.bak
 *.bak-*
+
+# 开发期间的临时测试：功能交付前必须清理掉
+test/tmp-*.test.js

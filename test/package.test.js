@@ -10,41 +10,17 @@ const pkg = JSON.parse(read('package.json'))
 
 /** The files the fast script runs, in the order the script names them. */
 const FAST_FILES = [
-  'test/antigravity-cli.test.js',
-  'test/antigravity-model-map.test.js',
-  'test/claude-events-routes.test.js',
-  'test/claude-sdk.test.js',
-  'test/client-claude.test.js',
-  'test/client.test.js',
-  'test/config.test.js',
-  'test/docs.test.js',
-  'test/external-agent.test.js',
-  'test/external-cli-discovery.test.js',
-  'test/host-register.test.js',
-  'test/inject.test.js',
-  'test/model-arguments.test.js',
   'test/package.test.js',
-  'test/paths.test.js',
-  'test/review-package.test.js',
+  'test/docs.test.js',
   'test/skills-files.test.js',
   'test/skills.test.js',
-  'test/slice-module-codegraph.test.js',
-  'test/slice-module-config.test.js',
-  'test/slice-module-conflicts.test.js',
-  'test/slice-module-focus.test.js',
-  'test/slice-module-ids.test.js',
-  'test/slice-module-include-order.test.js',
-  'test/slice-module-issues.test.js',
-  'test/slice-module-leak.test.js',
-  'test/slice-module-p4.test.js',
-  'test/slice-module-patch-order.test.js',
-  'test/slice-module-run-command.test.js',
-  'test/slice-module-snapshot-plain.test.js',
-  'test/slice-module-store.test.js',
-  'test/slice-module-taskbook.test.js',
-  'test/slice-module-tool.test.js',
+  'test/host-register.test.js',
   'test/tool-schema.test.js',
-  'test/tui.test.js'
+  'test/config.test.js',
+  'test/inject.test.js',
+  'test/paths.test.js',
+  'test/slice-module-config.test.js',
+  'test/slice-module-tool.test.js'
 ]
 
 test('package metadata', () => {
@@ -56,7 +32,7 @@ test('package metadata', () => {
   assert.ok(fast.startsWith(fastPrefix), `test:fast must be a node --test run: ${fast}`)
   assert.deepEqual(fast.slice(fastPrefix.length).split(' '), FAST_FILES)
   assert.deepEqual(pkg.files, [
-    'lib', 'skills', 'docs/INDEX.md', 'docs/global-agents-entry.md',
+    'lib', 'skills', 'docs/INDEX.md', 'docs/global-agents-entry.md', 'docs/coding',
     'docs/module', 'docs/patch-delivery', 'docs/review', 'docs/diagrams', 'docs/shared',
     'cordis.patch.yml', 'README.md', 'LICENSE'
   ])

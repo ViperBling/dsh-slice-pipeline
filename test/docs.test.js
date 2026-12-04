@@ -9,7 +9,7 @@ import { ACTION_NAMES } from '../lib/slice-module/tool.js'
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const DOCS_ROOT = path.join(ROOT, 'docs/')
 const DOCS = [
-  'INDEX.md', 'module/lead-guide.md', 'module/actions.md', 'module/designer-guide.md',
+  'INDEX.md', 'coding/standard.md', 'module/lead-guide.md', 'module/actions.md', 'module/designer-guide.md',
   'patch-delivery/standard.md', 'review/review-standard.md', 'diagrams/standard.md',
   'shared/plain-language.md', 'shared/agent-dispatch.md', 'global-agents-entry.md'
 ]

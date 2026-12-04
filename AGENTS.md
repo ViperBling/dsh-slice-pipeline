@@ -12,15 +12,16 @@
 
 | 用途 | 命令 |
 | :--- | :--- |
-| 全量测试 | `npm test`（= `node --test --test-timeout=120000 "test/**/*.test.js"`；907 个用例全部跑完；模块线测试含真实 git 操作；本机实测约 430 秒，随机器负载在 325–470 秒之间波动，验收线是 8 分钟；单条用例超过 120 秒算失败） |
-| 快测 | `npm run test:fast`（35 个文件、497 个用例，按原基线里单文件汇总耗时低于 60 秒的口径挑出，本机实测约 23 秒；少数用例仍需要本机 Git，用来小步自检） |
+| 全量测试 | `npm test`（= `node --test --test-timeout=120000 "test/**/*.test.js"`；16 个文件、231 个用例全部跑完（230 通过、1 跳过；新增回归用例后总数会变，以实跑结果为准），本机实测 29–37 秒，随机器负载波动；单条用例超过 120 秒算失败） |
+| 快测 | `npm run test:fast`（11 个文件、144 个用例的快速子集，本机实测约 2 秒，用来小步自检） |
 | 单文件测试 | `node --test test/config.test.js` |
-| 模块线测试 | `node --test "test/slice-module-*.test.js"` |
 | 开发机加载插件 | `dsh plugin --profile refactor add <本目录>`，之后完整重启 Desktop / dsh-tui |
 | 确认组合层 | `dsh --profile refactor --dump-config` |
 
-- **如无必要不准跑全量测试，只跑自己模块特定的测试；全量 `npm test` 只在最后交付时跑一次。** 全量一次约 7 分钟，中途反复跑是在白烧时间。
-  - 按影响面挑命令：改 `lib/slice-module/` → `node --test "test/slice-module-*.test.js"`；改文档 → `node --test test/docs.test.js`；改 `lib/config.js` → `node --test test/config.test.js`；改 `skills/` → `node --test test/skills-files.test.js`；改 `package.json` → `node --test test/package.test.js`；影响面跨多处或拿不准时用 `npm run test:fast`（27 秒）兜底。
+- **默认只跑骨架测试**（`npm run test:fast` 加单文件测试）。默认测试集是骨架：只守门禁和主链路，不覆盖每个功能的每条分支。
+- **功能开发过程中可以写临时测试，但该功能交付前必须清理**：要么删除，要么降级成 1 条最小回归用例并并入骨架文件。临时测试命名用 `test/tmp-*.test.js`（已在 `.gitignore` 里忽略）；交付前 `ls test/*.test.js` 必须只剩 16 个文件（9 个门禁 + 7 个骨架）。
+- **如无必要不准跑全量测试，只跑自己模块特定的测试；全量 `npm test` 只在最后交付时跑一次。** 全量一次约 37 秒，但仍是验收门禁，不能拿单文件结果代替。
+  - 按影响面挑命令：改 `lib/slice-module/` → 先跑 `node --test test/slice-module-*.test.js`，再用 `npm run test:fast` 复核；改文档 → `node --test test/docs.test.js`；改 `lib/config.js` → `node --test test/config.test.js`；改 `skills/` → `node --test test/skills-files.test.js`；改 `package.json` → `node --test test/package.test.js`。
   - 只有出现「单文件测试通过但全量才复现」的交叉失败嫌疑，或用户明确要求时，才跑全量，并在验证结论里写明为什么非跑不可。
   - 交付前的那一次全量是门禁：必须真跑完并以它的结果为准，不能用单文件结果代替。
 - **为一次性验证加的测试，验完就删，不许留在仓库里。** 针对性修复时为了证明「改对了」而临时加的用例（或临时脚本），跑通后连同临时文件一起删掉，工作区里只留生产代码改动；报告里单列「临时验证用例」说明加了什么、结论是什么、已删除。只有「现有测试完全覆盖不到、删掉后将来回归毫无信号」时才保留最多 1 条最小用例，并写明为什么非留不可。默认不保留。
@@ -68,14 +69,14 @@
 
 | 改动 | 必须同步 |
 | :--- | :--- |
-| `MODULE_KEYS` / `MODULE_DEFS` | `docs/INDEX.md` 模块表、`README.md` 模块表、`lib/client.js` 的 `MODULES` 副本、`test/config.test.js` 与 `test/client.test.js` |
-| 配置 schema / 字段 | `lib/config.js`、`lib/client.js`、`lib/tui.js`、`lib/inject.js` 及对应 `test/config*`、`test/client*`、`test/tui*`、`test/inject*` |
+| `MODULE_KEYS` / `MODULE_DEFS` | `docs/INDEX.md` 模块表、`README.md` 模块表、`lib/client.js` 的 `MODULES` 副本、`test/config.test.js` |
+| 配置 schema / 字段 | `lib/config.js`、`lib/client.js`、`lib/tui.js`、`lib/inject.js` 及对应 `test/config.test.js`、`test/inject.test.js`（`lib/client.js`、`lib/tui.js` 目前没有专门测试） |
 | 版本号 | `package.json`、`test/package.test.js`（硬断言 `0.15.0`）、`README.md` 版本要点 |
-| 模块目录位置 / `aiOutRoot` 默认值 | `lib/config.js`、`docs/module/actions.md`（开头那段定位顺序）、`docs/module/lead-guide.md` 设置表、`README.md` 设置表与迁移章节、`skills/slice-module/SKILL.md`、`test/slice-module-project-local-*.test.js` |
-| `resolveModuleDir` 的定位顺序或 `projectRoot` / `primaryWorkspace` 参数 | `lib/slice-module/tool.js`（参数说明）、`lib/slice-module/module-root.js`、`docs/module/actions.md`、`skills/slice-module/SKILL.md`、`test/slice-module-project-local-root.test.js`、`test/slice-module-tool.test.js` |
-| `.git/info/exclude` 自动写入 / 产品排除名单 / 隔离复核 | `lib/slice-module/project-exclude.js`、`lib/slice-module/module-layout.js`、`docs/module/actions.md`（`init` 与 `check` 两处）、`test/slice-module-project-exclude.test.js`、`test/slice-module-project-local-init.test.js`、`test/slice-module-project-local-p4.test.js` |
-| 测试里的 git 环境处理 | `lib/slice-module/git.js` 的 `gitEnv`、`test/helpers/git-env.js`、模块线测试 |
-| 规范文档内容 | `docs/INDEX.md`、`test/fixtures/rule-anchors.json` 的锚点、`package.json` 的 `files` |
+| 模块目录位置 / `aiOutRoot` 默认值 | `lib/config.js`、`docs/module/actions.md`（开头那段定位顺序）、`docs/module/lead-guide.md` 设置表、`README.md` 设置表与迁移章节、`skills/slice-module/SKILL.md`、`test/slice-module-project-local-init.test.js` |
+| `resolveModuleDir` 的定位顺序或 `projectRoot` / `primaryWorkspace` 参数 | `lib/slice-module/tool.js`（参数说明）、`lib/slice-module/module-root.js`、`docs/module/actions.md`、`skills/slice-module/SKILL.md`、`test/slice-module-tool.test.js` |
+| `.git/info/exclude` 自动写入 / 产品排除名单 / 隔离复核 | `lib/slice-module/project-exclude.js`、`lib/slice-module/module-layout.js`、`docs/module/actions.md`（`init` 与 `check` 两处）、`test/slice-module-project-local-init.test.js` |
+| 测试里的 git 环境处理 | `lib/slice-module/git.js` 的 `gitEnv`、`test/helpers/git-env.js`、`test/slice-module-*.test.js` 骨架测试 |
+| 规范文档内容 | `docs/INDEX.md`、`test/fixtures/rule-anchors.json` 的锚点、`package.json` 的 `files`、`test/slice-module-standards.test.js`（任务书里引用的标准路径与节号） |
 | `docs/global-agents-entry.md` | ≤3500 bytes、覆盖 3 个 Skill、与用户 `~/.dsh/AGENTS.md` 保持一致 |
 | 派发协议 `docs/shared/agent-dispatch.md` | `skills/slice-module/SKILL.md`、`docs/global-agents-entry.md`、用户 `~/.dsh/AGENTS.md`、`test/docs.test.js` 的 `DOCS` |
 | `SKILL.md` | frontmatter 只允许 `name` / `description` / `whenToUse`；预算见下 |
@@ -84,10 +85,19 @@
 
 ## 6. 测试里的硬门禁（改文档前先看）
 
-- `test/docs.test.js`：文档必须存在；除 `INDEX.md` 外禁止 `§`；相对 Markdown 链接必须能解析；`rule-anchors.json` 每条锚点必须仍在指定文档；`global-agents-entry.md` ≤3500 B 且点名 3 个 Skill；`review-standard.md` ≤12000 B 且保留「现象 / 建议」；**正文没有禁用词**（范围 = `DOCS` + `skills/*/SKILL.md` + `README.md`，去掉代码块和行内代码、跳过以 `- 禁用词：` 开头的行；词表来自 `lib/config.js` 的 `DEFAULT_PLAIN_WORDS`）；**每张 Mermaid 图首行是合法图类型关键字**（`graph`、`%%{init}%%`、`---`、`block-beta` 都不合法，测试里有反例自测）。
-- `test/skills-files.test.js`：`skills/` 恰好 3 个目录；frontmatter 三键且值单行；`slice-module/SKILL.md` ≤100 行、其余 ≤80 行；description+whenToUse 每个 ≤400 B、合计 ≤2400 B；`slice-module` 注入块 ≤3500 B 且含「工具 slice_module」，另外两个含「状态：ok」且块 ≤15 行 / ≤1500 B。
-- `test/package.test.js`：版本、描述、`scripts.test` 与 `files` 数组都是精确断言，改包结构要一起改。
-- `test/slice-module-*.test.js` 是模块工具的行为测试；改 `lib/slice-module/` 先跑它们。
+默认测试集只剩 9 个门禁文件加 7 个骨架文件，门禁全在这 9 个里：
+
+- `test/docs.test.js`：文档必须存在；除 `INDEX.md` 外禁止 `§`；相对 Markdown 链接必须能解析；`rule-anchors.json` 每条锚点必须仍在指定文档；`global-agents-entry.md` ≤3500 B 且点名 3 个 Skill；`review-standard.md` ≤12000 B 且保留「现象 / 建议」；每个 `slice_module` 动作在 `docs/module/actions.md` 里恰好有一个标题；**正文没有禁用词**（范围 = `DOCS` + `skills/*/SKILL.md` + `README.md`，去掉代码块和行内代码、跳过以 `- 禁用词：` 开头的行；词表来自 `lib/config.js` 的 `DEFAULT_PLAIN_WORDS`）；**每张 Mermaid 图首行是合法图类型关键字**（`graph`、`%%{init}%%`、`---`、`block-beta` 都不合法，测试里有反例自测）。
+- `test/skills-files.test.js`：`skills/` 恰好 3 个目录；frontmatter 三键且值单行；`slice-module/SKILL.md` ≤100 行、其余 ≤80 行；description+whenToUse 每个 ≤400 B、合计 ≤2400 B；`slice-module` 注入块 ≤3500 B 且含「工具 slice_module」，另外两个含「状态：ok」且块 ≤15 行 / ≤1500 B；README 与 `INDEX.md` 必须描述模块工具与包布局。
+- `test/package.test.js`：版本、描述、`scripts.test`、`scripts["test:fast"]` 的文件名单与顺序、`files` 数组都是精确断言，改包结构或改快测名单要一起改。
+- `test/skills.test.js`：Skill provider 的 `list` / `get` / 注入块与降级行为，还有 host 导出的形状必须继续用共享 schema。
+- `test/host-register.test.js`：host 注册的两个工具（`slice_module`、`external_agent_run`）和三条路由的名单不能悄悄丢。
+- `test/tool-schema.test.js`：面向作者的 schema 方言 → 宿主 JSON Schema 的归一，以及 `coerceArguments` 的字符串/对象互转；新工具一律走 `toCanonicalDefinition`。
+- `test/config.test.js`：配置默认值、schema 拒绝行为、`MODULE_DEFS` 不变量、导出的角色/路由/文档常量。
+- `test/inject.test.js`：注入块的字数/行数预算与内容，改 `lib/inject.js` 先跑它。
+- `test/paths.test.js`：路径解析的优先级、别名回退、内容型取值的 warning 文案。
+
+- 7 个 `test/slice-module-{config,tool,receipt,wiring,standards,project-local-init,flow-design}.test.js` 是留下的骨架，守 `lib/slice-module/` 主链路；改 `lib/slice-module/` 先跑 `node --test test/slice-module-*.test.js`，细节分支不再有测试覆盖，交付前按第 2 节口径决定是否补 1 条最小回归用例。
 
 ## 7. 代码风格与依赖
 

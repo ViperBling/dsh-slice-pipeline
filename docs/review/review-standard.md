@@ -43,12 +43,14 @@ codegraph index <path>                                 # 全量重建索引
 
 **不要跑 `codegraph status`**：大仓（索引 2 GB 级）实测超过 120 s 超时，而 `query` 单次数秒。需要确认索引可用，直接跑一条 `query` 试。
 
-### 2.3 索引维护
+### 2.3 索引维护与角色分工
 
 - 每个项目各自维护自己的索引（`.codegraph/`）；跨项目切换时用 `-p <项目路径>` 指向对应项目即可，无需在项目目录下执行。
-- 项目尚未索引时，先执行 `codegraph init <项目路径>`（会直接构建索引），再查询；禁止因"未索引"退回 grep。
+- **审查是只读的，Reviewer 不得运行 `codegraph init`、`codegraph sync`、`codegraph index`**：这三个命令都会往被审的工作区里写 `.codegraph/`，相当于改了别人的工作区。
+- 项目未建索引、或索引明显过期时，Reviewer 改用 `grep` 和读文件查；并在结论里写明「项目未建索引」，以及查了哪些文件、查了什么。
+- 建索引和重建索引属于 Lead 或写代码的角色：他们可以运行 `codegraph init` / `codegraph sync` / `codegraph index`，Reviewer 只做查询，两者不混用。
 - 不要用 `codegraph status` 判断索引状态（大仓会超时）；直接跑一条 `codegraph query` 即可。
-- 代码更新后 / `git pull` / 大量改码后，先 `codegraph sync <项目路径>` 增量同步再查询；全量重建用 `codegraph index <项目路径>`。
+- 代码更新后 / `git pull` / 大量改码后，由 Lead 或写代码的角色先 `codegraph sync <项目路径>` 增量同步再查询；全量重建用 `codegraph index <项目路径>`。
 
 ## 3. 分级和必须修
 

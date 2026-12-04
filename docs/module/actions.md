@@ -67,6 +67,7 @@
 - 什么时候调：用户确认设计稿后。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`、`userQuote`；可选 `decisions`（`[{ text, reason }]`，每条会得到新的 D 编号）、`highRiskConfirmed`（风险等级 high 时必须传 `true`）。
 - 返回什么：拍好的基线、`taskBookPath`、`sha12`、`handoff`（`role` 是 `tasker`，指向这次写出的实现任务书）、`implPath`（Tasker 应该写的交付文件绝对路径）、`dispatchMessage`、`dispatchHint`、实现任务编号、新 D 编号、P4 工作区的模块 CL；设计范围和其他模块改过的文件重叠时给 `otherModules` 和一行提醒。
+- 实现任务书带什么：这一片已确认的决定，以及交付规范（`docs/patch-delivery/standard.md`）、代码编写标准（`docs/coding/standard.md`，设计原则、架构简洁、性能、diff 段序和交付要求）和用语规范（`docs/shared/plain-language.md`）的绝对路径；Tasker 按这三份规范写代码和写给人看的文字。
 - 下一步：把 `dispatchMessage` 原样交给 Tasker；Tasker 交回后调用 `check`。
 
 ### `scope-add`
@@ -89,7 +90,7 @@
 
 - 什么时候调：`check` 通过后，要派 Reviewer 时；第 2 轮起可传 `full: true` 强制全量复审。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`；可选 `full`（布尔）。
-- 返回什么：审查材料包路径、`taskBookPath`、`sha12`、`handoff`（`role` 是 `reviewer`，指向本轮任务书）、`codeReview`（`{ reviewPath }`，内置 Reviewer 要写的审查结果文件）、`dispatchMessage`、`dispatchHint`、`resultPath`、本轮审查的档位、`convergenceReminderMinutes`、审查范围（全量还是只看增量）和原因；`dispatchHint` 里的模型和推理档位来自插件设置里该档位的配置，留空时跟 reviewer 角色。Reviewer 开着外部 CLI 时改给 `externalDispatch`（`cli` 和 `args`）、`codeReview` 是 `null`，把 `args` 原样交给 `external_agent_run`，返回的 `resultPath` 再交给 `review-ingest`。外部审查用完整模型 id，不传内置的推理档位和分档模型。
+- 返回什么：审查材料包路径、`taskBookPath`、`sha12`、`handoff`（`role` 是 `reviewer`，指向本轮任务书）、`codeReview`（`{ reviewPath }`，内置 Reviewer 要写的审查结果文件）、`dispatchMessage`、`dispatchHint`、`resultPath`、本轮审查的档位、`convergenceReminderMinutes`、审查范围（全量还是只看增量）和原因；`dispatchHint` 里的模型和推理档位来自插件设置里该档位的配置，留空时跟 reviewer 角色。Reviewer 开着外部 CLI 时改给 `externalDispatch`（`cli` 和 `args`）、`codeReview` 是 `null`，把 `args` 原样交给 `external_agent_run`，返回的 `resultPath` 再交给 `review-ingest`。外部审查用完整模型 id，不传内置的推理档位和分档模型。任务书里还带用户设定的审查标准绝对路径（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就在任务书里标注"缺失，请报告这个路径"，让 Reviewer 报给你），以及代码编写标准 `docs/coding/standard.md` 的绝对路径——判架构、性能和交付纪律时以它为准。
 - 审查停在 `reviewing`、这一轮还没收到结果时，可以再调一次 `review-render` 重派：沿用原来的段、轮次、材料包和团队任务，只换新的派发编号和任务书，返回 `redispatch: true`，每次占一次派发预算。代码或检查变了要先重新 `check`，不能跳过检查重派。
 - 下一步：内置 Reviewer 就把 `dispatchMessage` 交给 `subagent`；Reviewer 交回后调用 `review-ingest`。
 
