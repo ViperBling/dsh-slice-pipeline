@@ -91,7 +91,8 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
 | `aiOutRoot` | 空 | 备用模块根目录（`~/` 表示用户主目录）；模块默认建在项目自己的仓库里，这里只给不在任何仓库里的模块用 |
 | `focusDir` | 空 | 用户自己的侧重文件目录 |
-| `focusRules` | 7 条 | 按路径选侧重的规则，写法是 `glob => 侧重名`，第一条命中的生效 |
+| `codeProfiles` | 3 条路径规则 + 每种语言扩展名一条 | 按路径和扩展名分派侧重与语言标准的规则，写法是 `glob => 侧重 \| 标准`；路径规则优先于扩展名规则，`none` 表示这条不套标准 |
+| `focusRules` | 7 条 | 旧项，仍兼容但建议迁移：只有 `codeProfiles` 还是默认值时才生效，写法是 `glob => 侧重名` |
 | `budget.fixRounds` | 2 | 每个 Slice 最多修几轮 |
 | `budget.dispatches` | 10 | 每个 Slice 最多派发几次 |
 | `snapshotWarnMB` | 500 | 快照库超过多少 MB 时 `status` 提醒；0 = 不提醒 |
@@ -190,7 +191,8 @@ dsh-slice-pipeline/
    ├─ INDEX.md
    ├─ global-agents-entry.md
    ├─ module/               # Lead 流程、动作参考、Designer 指南
-   ├─ patch-delivery/       # 代码放置与 include 顺序
+   ├─ coding/               # 通用编写标准与按语言分的语言标准（C 族 / C# / Shader）
+   ├─ patch-delivery/       # 补丁交付总则与按语言分流的入口
    ├─ review/               # 单独审查指南
    ├─ diagrams/             # 制图规范
    └─ shared/               # 语言规范、派发协作、外部 CLI 排错

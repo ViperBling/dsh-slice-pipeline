@@ -15,10 +15,18 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_REVIEW_STANDARD_PATH, LEGACY_REVIEW_STANDARD_ALIASES } from '../lib/config.js'
+import {
+  Config, DEFAULT_CODE_PROFILES, DEFAULT_FOCUS_RULES, DEFAULT_REVIEW_STANDARD_PATH,
+  LEGACY_REVIEW_STANDARD_ALIASES, bridgeFocusRules, effectiveCodeProfiles, parseFocusRule, readConfig
+} from '../lib/config.js'
 import { resolveDocPath } from '../lib/paths.js'
+import {
+  STANDARD_KEYS, groupForReview, resolveFileProfile, resolveProfiles
+} from '../lib/slice-module/code-profiles.js'
+import { focusForPath } from '../lib/slice-module/focus.js'
 import { renderIncrementPackage, renderReviewPackage } from '../lib/slice-module/review-pack.js'
 import { designTaskBookPathOf } from '../lib/slice-module/slice-actions.js'
 import {
@@ -200,8 +208,10 @@ test('the Tasker task book names the writing standard next to the delivery rules
     codeExtensions: [],
     pluginRoot: PLUGIN_ROOT
   })
-  const delivery = `- \`${ROOT}/docs/patch-delivery/standard.md\`：代码放在哪个文件、新建还是追加、include 怎么排序。`
+  const delivery = `- \`${ROOT}/docs/patch-delivery/standard.md\`：通用交付总则（改动里放什么、patch 文件段谁排、交付 JSON 怎么填）；`
+    + '代码放置、include 顺序与文件组织按下面命中的语言标准分流。'
   const plainLanguage = `- \`${ROOT}/docs/shared/plain-language.md\`：给用户看的文字怎么写。`
+  assert.ok(text.includes(delivery), text)
   assert.ok(text.includes(plainLanguage), text)
   const lines = text.split('\n')
   assert.ok(lines.indexOf(plainLanguage) > lines.indexOf(delivery))
@@ -222,7 +232,10 @@ test('the Tasker task book names the code standard, and the file it names is the
     codeExtensions: [],
     pluginRoot: PLUGIN_ROOT
   })
-  const delivery = `- \`${ROOT}/docs/patch-delivery/standard.md\`：代码放在哪个文件、新建还是追加、include 怎么排序。`
+  // The delivery rules are the general ones now: code placement lives in the language standards, so the
+  // line has to say the split is below instead of promising rules this document no longer holds.
+  const delivery = `- \`${ROOT}/docs/patch-delivery/standard.md\`：通用交付总则（改动里放什么、patch 文件段谁排、交付 JSON 怎么填）；`
+    + '代码放置、include 顺序与文件组织按下面命中的语言标准分流。'
   const coding = `- \`${ROOT}/docs/coding/standard.md\`：设计原则、架构简洁、性能、diff 段序和交付要求；写代码前读 2–5 节，交付前读 6–8 节。`
   const plainLanguage = `- \`${ROOT}/docs/shared/plain-language.md\`：给用户看的文字怎么写。`
   assert.ok(text.includes(coding), text)
@@ -314,6 +327,230 @@ test('both Reviewer task books name the code standard they judge architecture an
   assert.ok(missing.includes(
     '- 代码编写标准：`/nowhere/docs/coding/standard.md`（缺失，请报告这个路径）（判断架构/性能/交付纪律时以此为准）'
   ), missing)
+})
+
+/**
+ * The language split: one Slice can touch C++, C# and Shader files, and each of them is judged by its
+ * own standard. The Tasker book lists the hits of its scope, a C# Slice is told in words that the C++
+ * ordering rules are not its rules, and the review package turns the same resolution into a table the
+ * Reviewer judges one extension group at a time.
+ */
+test('each language gets its own standard, and a C# Slice is told the C++ ordering rules do not apply', () => {
+  const profiles = effectiveCodeProfiles({})
+  const book = {
+    module: MODULE,
+    moduleDir: '/module',
+    sliceDir: '/module/S01',
+    implTaskId: 'T1',
+    addedDecisions: [],
+    userQuote: '按设计做',
+    asOf: '2026-02-03',
+    resultPath: '/module/S01/results/S01-impl.json',
+    codeExtensions: [],
+    pluginRoot: PLUGIN_ROOT,
+    profiles
+  }
+  const csharp = `${slash(ROOT)}/docs/coding/csharp.md`
+  const cpp = `${slash(ROOT)}/docs/coding/cpp.md`
+  const shader = `${slash(ROOT)}/docs/coding/shader.md`
+
+  // Pure C#: its own standard, the boundary sentence, and no C++ standard at all.
+  const cs = taskerPrompt({ ...book, slice: { ...SLICE, scope: ['Assets/Scripts/Hero.cs'] } })
+  assert.ok(cs.includes(csharp), cs)
+  assert.equal(cs.includes(cpp), false, cs)
+  assert.ok(cs.includes('不适用 C++ 的 include 顺序与声明字典序硬要求'), cs)
+
+  // Pure C++: a header and its implementation are one standard, named once.
+  const cppBook = taskerPrompt({ ...book, slice: { ...SLICE, scope: ['src/Water/WaterPass.cpp', 'src/Water/WaterPass.h'] } })
+  assert.equal(cppBook.split(cpp).length - 1, 1, cppBook)
+  assert.ok(cppBook.includes('违反必须修'), cppBook)
+  assert.equal(cppBook.includes(csharp), false, cppBook)
+
+  // A fix round carries the same line, because the implementation book is long out of context by then.
+  const fix = fixPrompt({
+    ...book,
+    slice: { ...SLICE, scope: ['Assets/Scripts/Hero.cs'] },
+    fixTaskId: 'T1',
+    round: 2,
+    issuesPath: '/module/S01/S01-R1-issues.json',
+    issues: [],
+    implTaskBookPath: '/module/S01/tasks/S01-impl.md',
+    resultPath: '/module/S01/tasks/S01-R2-result.json',
+    scope: ['Assets/Scripts/Hero.cs']
+  })
+  assert.ok(fix.includes(csharp), fix)
+  assert.equal(fix.includes(cpp), false, fix)
+
+  // C++ and Shader in one Slice: the package lists both standards and groups the criteria by extension.
+  const files = ['src/Water/WaterPass.cpp', 'Shaders/WaterSurface.shader']
+  const packageText = renderReviewPackage({
+    module: MODULE,
+    slice: { ...SLICE, scope: files },
+    partId: 'S01',
+    round: 1,
+    partText: '',
+    focus: FOCUS,
+    rules: [],
+    commonPath: `${ROOT}/lib/slice-module/focus/common.md`,
+    standardPath: `${ROOT}/docs/review/review-standard.md`,
+    standardExists: true,
+    pluginRoot: PLUGIN_ROOT,
+    checkRecord: { passed: true, failures: [] },
+    patchText: '',
+    patchPath: '/module/S01/S01-R1-full.patch',
+    patchStats: { files: files.map((path) => ({ path, added: 1, removed: 0 })) },
+    callers: { results: [] },
+    previousIssues: [],
+    reason: '这一段的首轮',
+    profiles,
+    files
+  }).text
+  assert.ok(packageText.includes(cpp) && packageText.includes(shader), packageText)
+  const tableRows = packageText.split('\n').filter((line) => line.includes('`（'))
+  assert.equal(tableRows.length, 2, packageText)
+  assert.ok(tableRows[0].includes('`.cpp`（C/C++）') && tableRows[0].includes('`cpp.md`'), tableRows[0])
+  assert.ok(tableRows[1].includes('`.shader`（Shader）') && tableRows[1].includes('`shader.md`'), tableRows[1])
+
+  // An increment round only reads its own files, so the C++ standard of an untouched file is gone.
+  const increment = renderIncrementPackage({
+    module: MODULE,
+    slice: { ...SLICE, scope: files },
+    partId: 'S01',
+    round: 2,
+    focus: FOCUS,
+    incrementText: '',
+    patchStats: { files: [{ path: 'Shaders/WaterSurface.shader', added: 1, removed: 0 }] },
+    patchPath: '/module/S01/S01-R2-increment.patch',
+    checkRecord: { passed: true, failures: [] },
+    callers: { results: [] },
+    previousIssues: [],
+    interfaceChange: { changed: false },
+    reason: '只改了上一轮的问题',
+    standardPath: `${ROOT}/docs/review/review-standard.md`,
+    standardExists: true,
+    pluginRoot: PLUGIN_ROOT,
+    profiles,
+    files: ['Shaders/WaterSurface.shader']
+  }).text
+  assert.ok(increment.includes(shader), increment)
+  assert.equal(increment.includes(cpp), false, increment)
+
+  // Both Reviewer books name the standards they judge by.
+  for (const text of [
+    reviewerPrompt({
+      module: MODULE,
+      slice: { ...SLICE, scope: files },
+      partId: 'S01',
+      round: 1,
+      reviewTaskId: 'T1',
+      commonPath: `${ROOT}/lib/slice-module/focus/common.md`,
+      standardPath: `${ROOT}/docs/review/review-standard.md`,
+      standardExists: true,
+      focusPath: FOCUS.path,
+      packagePath: '/module/S01/S01-R1-package.md',
+      resultPath: '/module/S01/S01-R1-result.json',
+      scope: files,
+      reason: '这一段的首轮',
+      pluginRoot: PLUGIN_ROOT,
+      profiles,
+      files
+    }),
+    externalReviewerPrompt({
+      module: MODULE,
+      slice: { ...SLICE, scope: files },
+      partId: 'S01',
+      round: 1,
+      commonPath: `${ROOT}/lib/slice-module/focus/common.md`,
+      standardPath: `${ROOT}/docs/review/review-standard.md`,
+      standardExists: true,
+      focusPath: FOCUS.path,
+      packagePath: '/module/S01/S01-R1-package.md',
+      scope: files,
+      reason: '这一段的首轮',
+      pluginRoot: PLUGIN_ROOT,
+      profiles,
+      files
+    })
+  ]) {
+    assert.ok(text.includes('命中的语言标准') && text.includes(cpp) && text.includes(shader), text)
+    // Filling the delivery JSON is the Tasker's job, so its `includeExceptions` reminder never appears
+    // in a book whose reader has no such field.
+    assert.equal(text.includes('includeExceptions'), false, text)
+  }
+
+  // A design with no files yet gets the three-standard index, and a directory scope says the language
+  // follows the files the Tasker creates, because no extension is known at that point.
+  const designer = designerPrompt({
+    module: MODULE, slice: SLICE, pluginRoot: PLUGIN_ROOT, sliceDir: '/module/S01', designTaskId: 'T1',
+    codeExtensions: [], profiles
+  })
+  assert.ok(designer.includes('语言专用标准') && designer.includes(cpp) && designer.includes(csharp)
+    && designer.includes(shader), designer)
+  const byDirectory = taskerPrompt({ ...book, slice: SLICE })
+  assert.ok(byDirectory.includes('本片范围里有目录（`src/`）'), byDirectory)
+
+  // A C++ standard the user moved to their own path is still a C/C++ Slice: the extension decides, so a
+  // mixed `.cpp` + `.cs` book must not claim the change is C# only and drop the include rules.
+  const movedCpp = [
+    ...DEFAULT_CODE_PROFILES.filter((rule) => rule.standard !== 'cpp'),
+    { glob: '**/*.cpp', focus: '', standard: 'D:/standards/our-cpp.md' }
+  ]
+  const mixedCpp = taskerPrompt({
+    ...book, profiles: movedCpp, slice: { ...SLICE, scope: ['src/a.cpp', 'Assets/Scripts/Hero.cs'] }
+  })
+  assert.ok(mixedCpp.includes('include 顺序与声明字典序硬要求'), mixedCpp)
+  assert.equal(mixedCpp.includes('本片改动的是 C# 文件'), false, mixedCpp)
+
+  // A pure Shader Slice gets the boundary sentence too, because the Shader standard says the C++ include
+  // rules are not its rules.
+  const pureShader = taskerPrompt({ ...book, slice: { ...SLICE, scope: ['Shaders/Water.shader'] } })
+  assert.ok(pureShader.includes(
+    '- 适用边界：本片改动的是 Shader 文件（`.shader`），不适用 C++ 的 include 顺序与声明字典序硬要求。'
+  ), pureShader)
+
+  // The default rules on a shader under `Runtime/`: the path rule wins the focus, so the criteria table
+  // and the "another focus" list have to name the same one instead of asking for two reviews of one file.
+  const runtimeShader = 'Runtime/Shaders/Lit.shader'
+  const defaultProfiles = effectiveCodeProfiles({})
+  const packageOptions = {
+    module: MODULE,
+    partId: 'S01',
+    round: 1,
+    partText: '',
+    focus: { ...FOCUS, key: 'engine-runtime' },
+    rules: [],
+    commonPath: `${ROOT}/lib/slice-module/focus/common.md`,
+    standardPath: `${ROOT}/docs/review/review-standard.md`,
+    standardExists: true,
+    pluginRoot: PLUGIN_ROOT,
+    checkRecord: { passed: true, failures: [] },
+    patchText: '',
+    patchPath: '/module/S01/S01-R1-full.patch',
+    callers: { results: [] },
+    previousIssues: [],
+    reason: '这一段的首轮',
+    profiles: defaultProfiles
+  }
+  const runtimePackage = renderReviewPackage({
+    ...packageOptions,
+    slice: { ...SLICE, scope: [runtimeShader] },
+    patchStats: { files: [{ path: runtimeShader, added: 1, removed: 0 }] },
+    files: [runtimeShader]
+  }).text
+  assert.equal(runtimePackage.includes('下面这些改动文件按另一个侧重审'), false, runtimePackage)
+  assert.ok(runtimePackage.includes(
+    '| `.shader`（Shader） | `' + runtimeShader + '` | `engine-runtime` | `shader.md` |'
+  ), runtimePackage)
+
+  // A changed file whose name has no dot is a file, not a directory: it keeps its own row instead of
+  // being filtered out of the criteria table.
+  const dotlessPackage = renderReviewPackage({
+    ...packageOptions,
+    slice: { ...SLICE, scope: ['Makefile'] },
+    patchStats: { files: [{ path: 'Makefile', added: 1, removed: 0 }] },
+    files: ['Makefile']
+  }).text
+  assert.ok(dotlessPackage.includes('| 没有扩展名 | `Makefile` |'), dotlessPackage)
 })
 
 test('a configured diagram standard is the file the Designer task book names', async (t) => {
@@ -769,4 +1006,141 @@ test('resolveRoleTool follows the explicit setting, the convention, then the pla
     resolveRoleTool({ config: unconfigured, role: 'designer' }),
     { tool: 'subagent_designer', source: 'convention' }
   )
+})
+
+test('a path rule wins the focus while the extension still supplies the language standard', () => {
+  // The extension rule also carries a focus, so only the path rule can win this file.
+  const profiles = [...DEFAULT_CODE_PROFILES, { glob: '**/*.cs', focus: 'verify-tool', standard: 'csharp' }]
+  const options = { profiles, pluginRoot: ROOT, exists: () => true }
+  const inRuntime = resolveFileProfile('Runtime/Foo/Bar.cs', options)
+  assert.equal(inRuntime.focus, 'engine-runtime')
+  assert.equal(inRuntime.focusSource, 'path')
+  assert.deepEqual(inRuntime.standardKeys, ['csharp'])
+  // The same extension rule does win when no path rule matches, and the slice decision comes last.
+  const loose = resolveFileProfile('Assets/Scripts/Hero.cs', options)
+  assert.equal(loose.focus, 'verify-tool')
+  assert.equal(loose.focusSource, 'ext')
+  assert.deepEqual(loose.standardKeys, ['csharp'])
+  assert.equal(resolveFileProfile('docs/readme.md', options).focus, '')
+  assert.equal(resolveFileProfile('docs/readme.md', { ...options, defaultFocus: 'plugin-dev' }).focus, 'plugin-dev')
+  // The object form of the same call answers the same way as the positional one.
+  assert.deepEqual(
+    resolveFileProfile({ relPath: 'Runtime/Foo/Bar.cs', ...options }),
+    inRuntime
+  )
+})
+
+test('one C/C++ standard covers a header and its implementation, and a mixed slice lists both', () => {
+  const options = { pluginRoot: ROOT, exists: () => true }
+  const cppOnly = resolveProfiles({ files: ['src/a.h', 'src/a.cpp'], ...options })
+  assert.deepEqual(STANDARD_KEYS, ['cpp', 'csharp', 'shader'])
+  assert.deepEqual(cppOnly.standardKeys, ['cpp'])
+  assert.deepEqual(cppOnly.standards[0].files, ['src/a.h', 'src/a.cpp'])
+  assert.deepEqual(cppOnly.standards[0].exts, ['.h', '.cpp'])
+  assert.equal(cppOnly.standards[0].builtin, true)
+  assert.deepEqual([cppOnly.hasCpp, cppOnly.hasCsharp, cppOnly.hasShader], [true, false, false])
+
+  // C# only: one csharp standard, no C/C++ standard anywhere near it.
+  const csharpOnly = resolveProfiles({ scope: ['Assets/Scripts/Hero.cs'], ...options })
+  assert.deepEqual(csharpOnly.standardKeys, ['csharp'])
+  assert.deepEqual([csharpOnly.hasCpp, csharpOnly.hasCsharp, csharpOnly.hasShader], [false, true, false])
+  assert.deepEqual(csharpOnly.groups.map((group) => group.key), ['csharp|'])
+
+  // Mixed: both standards, one group per standard + focus pair, shared rows for one language.
+  const mixed = resolveProfiles({ files: ['src/a.cpp', 'src/a.h', 'Shaders/w.shader'], ...options })
+  assert.deepEqual(mixed.standardKeys, ['cpp', 'shader'])
+  assert.deepEqual(mixed.focuses, ['shader'])
+  assert.deepEqual(mixed.groups.map((group) => [group.standardKeys, group.files, group.exts]), [
+    [['cpp'], ['src/a.cpp', 'src/a.h'], ['.cpp', '.h']],
+    [['shader'], ['Shaders/w.shader'], ['.shader']]
+  ])
+  assert.deepEqual(groupForReview(mixed.fileProfiles), mixed.groups)
+
+  // A directory-only scope is reported as an unresolved directory, not as a file, and review mode
+  // only ever reports the files the patch actually touched.
+  const dirsOnly = resolveProfiles({ scope: ['src/'], ...options })
+  assert.deepEqual(dirsOnly.fileProfiles, [])
+  assert.deepEqual(dirsOnly.unresolvedDirs, ['src/'])
+  const review = resolveProfiles({ scope: ['src/'], patchFiles: ['src/a.cpp'], mode: 'review', ...options })
+  assert.deepEqual(review.unresolvedDirs, [])
+  assert.deepEqual(review.standardKeys, ['cpp'])
+})
+
+test('a path standard is listed before the extension standard, and none stops the inheritance', () => {
+  const custom = slash(join(homedir(), 'standards', 'render.md'))
+  const profiles = [
+    { glob: 'Runtime/Render/**', focus: 'engine-runtime', standard: '~/standards/render.md' },
+    { glob: 'ThirdParty/**', standard: 'none' },
+    ...DEFAULT_CODE_PROFILES
+  ]
+  const options = { profiles, pluginRoot: ROOT, exists: () => true }
+
+  const multi = resolveFileProfile('Runtime/Render/Pass.cpp', options)
+  assert.deepEqual(multi.standardKeys, [custom, 'cpp'])
+  assert.deepEqual(multi.standards.map((standard) => [standard.source, standard.builtin]), [['path', false], ['ext', true]])
+  assert.equal(multi.standards[0].label, 'render.md')
+  const aggregated = resolveProfiles({ files: ['Runtime/Render/Pass.cpp'], ...options })
+  assert.deepEqual(aggregated.multiStandardFiles.map((profile) => profile.file), ['Runtime/Render/Pass.cpp'])
+  // The same list is what `standard: 'none'` guards against: the project directory keeps nothing.
+  const blocked = resolveFileProfile('ThirdParty/lib.cpp', options)
+  assert.deepEqual(blocked.standardKeys, [])
+  assert.equal(blocked.focus, '')
+  // A plain `.h` + `.cpp` pair still merges into one entry even when a path rule hits one of them.
+  const merged = resolveProfiles({ files: ['Runtime/Render/Pass.h', 'Runtime/Render/Pass.cpp'], ...options })
+  assert.deepEqual(merged.standardKeys, [custom, 'cpp'])
+  assert.deepEqual(merged.standards[1].files, ['Runtime/Render/Pass.h', 'Runtime/Render/Pass.cpp'])
+})
+
+test('a broken glob warns and is skipped instead of stopping the resolution', () => {
+  const profiles = [
+    { glob: 'has space/**', focus: 'shader' },
+    { glob: '**/*.{cpp,h}', focus: 'engine-runtime', standard: 'cpp' },
+    { glob: 'Empty/**', focus: '', standard: '' },
+    { glob: '**/*.cs', focus: '', standard: 'csharp' }
+  ]
+  const resolved = resolveFileProfile('src/a.cs', { profiles, pluginRoot: ROOT, exists: () => true })
+  assert.deepEqual(resolved.standardKeys, ['csharp'])
+  const warnings = resolved.warnings.join('\n')
+  assert.ok(warnings.includes('glob 无效'), warnings)
+  assert.ok(warnings.includes('花括号或方括号'), warnings)
+  assert.ok(warnings.includes('未指定 focus 或 standard'), warnings)
+  // A standard file that is not there is still listed, with a warning instead of an exception.
+  const missing = resolveProfiles({ files: ['src/a.cpp'], pluginRoot: '/nowhere', exists: () => false })
+  assert.deepEqual(missing.standardKeys, ['cpp'])
+  assert.equal(missing.standards[0].exists, false)
+  assert.equal(missing.warnings.length, 1)
+  assert.ok(missing.warnings[0].startsWith('标准文件缺失：'), missing.warnings[0])
+  assert.ok(slash(missing.warnings[0]).endsWith('docs/coding/cpp.md'), missing.warnings[0])
+})
+
+test('the old focusRules setting bridges into codeProfiles and keeps the focus it picked', () => {
+  // The shipped default lines bridge into exactly the shipped default rules: nothing lost, nothing
+  // duplicated, and the shader rules keep both their focus and their standard.
+  const keyOf = (rule) => `${rule.glob}|${rule.focus}|${rule.standard}`
+  assert.deepEqual(bridgeFocusRules(DEFAULT_FOCUS_RULES).map(keyOf).sort(), DEFAULT_CODE_PROFILES.map(keyOf).sort())
+
+  // A user's own lines still select the same focus as the old flat rule list.
+  const legacy = ['**/*.lua => plugin-dev', 'Runtime/** => engine-runtime', 'Assets/**/Editor/** => editor-tool']
+  const bridged = effectiveCodeProfiles(readConfig(Config({ focusRules: legacy })))
+  const flatRules = legacy.map((text) => parseFocusRule(text))
+  for (const file of ['Assets/Plugins/x.lua', 'Runtime/Core/Alloc.cpp', 'Assets/MyPkg/Editor/Window.cs', 'docs/readme.md']) {
+    assert.equal(
+      resolveFileProfile(file, { profiles: bridged, pluginRoot: ROOT, exists: () => true }).focus,
+      focusForPath(file, flatRules, ''),
+      file
+    )
+  }
+
+  // The one behavior the path-over-extension order changes: a shader under Runtime/ follows the
+  // directory focus now, while the extension still contributes the shader standard. A more specific
+  // path rule restores the old pick.
+  const defaults = effectiveCodeProfiles(readConfig(Config({})))
+  const inRuntime = resolveFileProfile('Runtime/Shaders/Lit.shader', { profiles: defaults, pluginRoot: ROOT, exists: () => true })
+  assert.equal(inRuntime.focus, 'engine-runtime')
+  assert.deepEqual(inRuntime.standardKeys, ['shader'])
+  assert.equal(focusForPath('Runtime/Shaders/Lit.shader', DEFAULT_FOCUS_RULES.map((text) => parseFocusRule(text)), ''), 'shader')
+  const moreSpecific = [{ glob: 'Runtime/**/*.shader', focus: 'shader', standard: 'shader' }, ...defaults]
+  const restored = resolveFileProfile('Runtime/Shaders/Lit.shader', { profiles: moreSpecific, pluginRoot: ROOT, exists: () => true })
+  assert.equal(restored.focus, 'shader')
+  assert.deepEqual(restored.standardKeys, ['shader'])
 })

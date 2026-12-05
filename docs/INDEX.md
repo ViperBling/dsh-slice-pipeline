@@ -22,8 +22,11 @@
 | `docs/module/actions.md` | 模块流程里的 Lead | `slice_module` 每个动作的调用时机、必填参数、返回什么、下一步 |
 | `docs/module/designer-guide.md` | Designer | 先读代码再下结论、阶段大纲怎么写、垂直切片和宽改、设计稿八个小节和 `design.json` 格式 |
 | `docs/review/review-standard.md` | 单独审查时的 Reviewer | 什么时候用、codegraph 检索约定（第 2 节）、分级和必须修、每条问题怎么写、先读侧重文件 |
-| `docs/coding/standard.md` | 模块流程的 Lead、Tasker、Designer、Reviewer | `slice-module` 模块给写代码那一侧的判据：三层口径、设计原则 A–F 六组、架构简洁六条、性能四条、代码放置与 include 顺序、diff 段序与三条自证、交付三项要求、自检清单；Tasker 照着写、Reviewer 照着判架构 / 性能 / 交付纪律、Designer 照着写接口边界与性能影响 |
-| `docs/patch-delivery/standard.md` | 实现和修复的 Tasker | 代码放置与 include 顺序（用户硬要求，违反算必须修） |
+| `docs/coding/standard.md` | 模块流程的 Lead、Tasker、Designer、Reviewer | `slice-module` 模块给写代码那一侧的判据：三层口径、设计原则 A–F 六组、架构简洁六条、性能四条、按代码类型分流的语言标准入口、diff 段序与三条自证、交付三项要求、自检清单；Tasker 照着写、Reviewer 照着判架构 / 性能 / 交付纪律、Designer 照着写接口边界与性能影响 |
+| `docs/coding/cpp.md` | 改、审、设计 C 族文件的人 | C 族文件（`.h` / `.hpp` / `.hxx` / `.hh` / `.inl` / `.c` / `.cc` / `.cpp` / `.cxx` / `.mm`）的代码放置与 include 顺序：内嵌类型先声明且新增项字典序、新增函数与变量按原有分块放、实现顺序 = 声明顺序、include 本类头文件在最上 + 三块分组 + 块内字典序；违反任一条 = 必须修，机械检查只覆盖其中三条 |
+| `docs/coding/csharp.md` | 改、审、设计 `.cs` 文件的人 | C# 的职责拆分与文件组织：一文件一职责、大文件用 `partial` 按职责拆、命名空间与目录结构一致、`MonoBehaviour` 生命周期连续且顺序固定；明确不套用 C++ 的 include 顺序与声明字典序要求 |
+| `docs/coding/shader.md` | 改、审、设计 `.shader` / `.hlsl` / `.cginc` / `.compute` 的人 | Shader 怎么写、怎么设计：GPU 开销与变体数量、移动端精度、改前改后证据、循环与分支要理由或改无分支写法、新 pass 与新关键字抽公共函数；审什么与分级看 `lib/slice-module/focus/shader.md` |
+| `docs/patch-delivery/standard.md` | 实现和修复的 Tasker | 语言无关的补丁交付总则：改动只含源码变更、文件段顺序由插件排、交付 JSON 填报口径，以及按语言分流的入口（C 族、C#、Shader 指向 `docs/coding/` 下的对应文档） |
 | `docs/diagrams/standard.md` | 写文档配图的人 | Mermaid 用法和结构校验，禁止 ASCII 画框 |
 | `docs/shared/plain-language.md` | 所有写给人看的文本的人 | 读者假设、术语和措辞、审查意见的三段写法、禁用词表 |
 | `docs/shared/agent-dispatch.md` | 模块流程里的 Lead | `subagent` / `send_message` / `list_agents` / `wait_agent` 的真实语义、派发协议、交接字段和回执契约、名字和生命周期 |

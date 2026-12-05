@@ -9,7 +9,8 @@ import { ACTION_NAMES } from '../lib/slice-module/tool.js'
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const DOCS_ROOT = path.join(ROOT, 'docs/')
 const DOCS = [
-  'INDEX.md', 'coding/standard.md', 'module/lead-guide.md', 'module/actions.md', 'module/designer-guide.md',
+  'INDEX.md', 'coding/standard.md', 'coding/cpp.md', 'coding/csharp.md', 'coding/shader.md',
+  'module/lead-guide.md', 'module/actions.md', 'module/designer-guide.md',
   'patch-delivery/standard.md', 'review/review-standard.md', 'diagrams/standard.md',
   'shared/plain-language.md', 'shared/agent-dispatch.md', 'global-agents-entry.md'
 ]
@@ -87,6 +88,14 @@ test('doc byte budgets ignore CRLF line endings', () => {
   const crlf = lf.replace(/\n/g, '\r\n')
   assert.equal(lfBytes(lf), lfBytes(crlf))
   assert.ok(Buffer.byteLength(crlf) > lfBytes(crlf))
+})
+
+test('language standards stay inside their byte budgets', () => {
+  const budgets = { 'coding/cpp.md': 6000, 'coding/csharp.md': 4500, 'coding/shader.md': 4500 }
+  for (const [rel, limit] of Object.entries(budgets)) {
+    const bytes = lfBytes(readDoc(rel))
+    assert.ok(bytes <= limit, `${rel} is ${bytes} bytes (limit ${limit})`)
+  }
 })
 
 test('review guide stays compact and keeps the findings language rule', () => {

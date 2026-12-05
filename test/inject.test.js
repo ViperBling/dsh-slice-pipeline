@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import os from 'node:os'
-import { DEFAULT_FOCUS_RULES, MODULE_KEYS, MODULE_DEFS, readConfig } from '../lib/config.js'
+import {
+  CODE_PROFILE_CONFLICT_NOTICE, CODE_PROFILE_MIGRATION_NOTICE, DEFAULT_CODE_PROFILES, MODULE_KEYS,
+  MODULE_DEFS, readConfig
+} from '../lib/config.js'
 import { resolveModules, toSlash } from '../lib/paths.js'
 import {
   PIPELINE_HEADING, MODULE_HEADING, renderConfigSummary, renderPipelineBlock, renderModuleBlock
@@ -59,7 +62,7 @@ test('config summary lists every user-editable setting', () => {
   const lines = renderConfigSummary(cfg)
   assert.equal(lines.length, 10)
   assert.deepEqual(lines.map((line) => line.split('：')[0]), [
-    '- 模块根目录', '- 角色模型', '- 审查分档', '- 侧重', '- 每个 Slice 的预算',
+    '- 模块根目录', '- 角色模型', '- 审查分档', '- 侧重与代码标准', '- 每个 Slice 的预算',
     '- 快照库提醒', '- P4 代码文件扩展名', '- 用语检查词表', '- 外部 Agent', '- 催促提醒'
   ])
   const summary = lines.join('\n')
@@ -67,7 +70,12 @@ test('config summary lists every user-editable setting', () => {
   assert.ok(summary.includes('task → deepseek-official/deepseek-v4.1-flash（推理档位：模型默认）'))
   assert.ok(summary.includes('reviewer → paper-anthropic/claude-opus-5-5（推理档位：模型默认）'))
   assert.ok(summary.includes('- 审查分档：high → reviewer 角色 · max；standard → reviewer 角色 · reviewer 角色档位；light → reviewer 角色 · medium'))
-  assert.ok(summary.includes('- 侧重：自定义目录 未设置；路径规则 ' + DEFAULT_FOCUS_RULES.length + ' 条（第一条命中生效）'))
+  // One line carries both halves: the old `focusRules` count and its "first match wins" wording are
+  // gone, so nothing in the summary contradicts the `codeProfiles` rules that actually decide.
+  assert.ok(summary.includes('- 侧重与代码标准：侧重文件目录 未设置；'
+    + 'C 族 → cpp.md；C# → csharp.md；Shader → shader.md（路径规则先于扩展名规则；共 '
+    + DEFAULT_CODE_PROFILES.length + ' 条 codeProfiles 规则）'), summary)
+  assert.equal(summary.includes('第一条命中生效'), false)
   assert.ok(summary.includes('- 每个 Slice 的预算：最多修 2 轮、最多派发 10 次'))
   assert.ok(summary.includes('- 快照库提醒：超过 500 MB'))
   assert.ok(summary.includes('- P4 代码文件扩展名：.cs .shader .hlsl .cginc .compute .asmdef .asmref'))
@@ -98,7 +106,9 @@ test('config summary reflects edited settings', () => {
   assert.ok(summary.includes('reviewer → paper-anthropic/claude-opus-5-5（推理档位：high）'))
   assert.ok(summary.includes('high → p/m · low'))
   assert.ok(summary.includes('light → reviewer 角色 · reviewer 角色档位'))
-  assert.ok(summary.includes('- 侧重：自定义目录 D:/focus；路径规则 1 条（第一条命中生效）'))
+  assert.ok(summary.includes('- 侧重与代码标准：侧重文件目录 D:/focus；'), summary)
+  // A custom `focusRules` line is bridged into the same rules, so the languages of the bridge are named.
+  assert.ok(summary.includes('C 族 → cpp.md；C# → csharp.md；Shader → shader.md'), summary)
   assert.ok(summary.includes('- 每个 Slice 的预算：最多修 0 轮、最多派发 1 次'))
   assert.ok(summary.includes('- 快照库提醒：不提醒'))
   assert.ok(summary.includes('- P4 代码文件扩展名：.lua'))
@@ -206,6 +216,19 @@ test('pipeline warnings join every titled warning on one line', () => {
   assert.equal(warnings.length, 1)
   assert.equal(warnings[0], '- 警告：' + MODULE_KEYS.map((k) => MODULE_DEFS[k].title + '：路径解析失败：probe failed').join('；'))
   assert.equal(renderPipelineBlock(cfg, states, { pluginRoot: LONG_ROOT }).includes('- 警告：'), false)
+
+  // The reminders about a setting that no longer rules reach the Lead the same way, because nothing else
+  // in the plugin reads them and a session that never sees them keeps the old `focusRules`.
+  const migrated = readConfig({ ...DESKTOP_CONFIG, focusRules: ['**/*.lua => engine-runtime'] })
+  assert.ok(renderPipelineBlock(migrated, states, { pluginRoot: LONG_ROOT })
+    .includes('- 警告：' + CODE_PROFILE_MIGRATION_NOTICE))
+  const conflicted = readConfig({
+    ...DESKTOP_CONFIG,
+    focusRules: ['**/*.lua => engine-runtime'],
+    codeProfiles: [{ glob: '**/*.shader', focus: 'shader', standard: 'shader' }]
+  })
+  assert.ok(renderPipelineBlock(conflicted, states, { pluginRoot: LONG_ROOT })
+    .includes('- 警告：' + CODE_PROFILE_CONFLICT_NOTICE))
 })
 
 test('pipeline block reports the registered module tool', () => {

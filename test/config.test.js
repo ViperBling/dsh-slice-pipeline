@@ -8,6 +8,8 @@ import {
   FOCUS_RULE_PATTERN, DEFAULT_FOCUS_RULES, DEFAULT_BUDGET, DEFAULT_SNAPSHOT_WARN_MB,
   DEFAULT_P4_CODE_EXTENSIONS, DEFAULT_PLAIN_WORDS, LEGACY_REVIEW_STANDARD_ALIASES, INDEX_PATH,
   MODULE_KEYS, MODULE_DEFS, SKILL_MODULES,
+  BUILTIN_STANDARDS, DEFAULT_CODE_PROFILES, CODE_PROFILE_MIGRATION_NOTICE, CODE_PROFILE_CONFLICT_NOTICE,
+  codeProfilePlan, codeProfileWarnings, effectiveCodeProfiles,
   readValue, readConfig, splitRoute, getConfigPath, parseFocusRule, resolveAiOutRoot
 } from '../lib/config.js'
 import { ConfigV020 } from './fixtures/config-0.2.0.js'
@@ -294,4 +296,99 @@ test('existsFrom normalizes both stored and queried path separators', async () =
   assert.equal(await exists(['C:', 'p', 'docs', 'standard.md'].join(backslash)), true)
   assert.equal(await exists('C:/p/docs/other.md'), true)
   assert.equal(await exists('C:/p/docs/missing.md'), false)
+})
+
+test('codeProfiles ships one rule per language extension and hands back copies', () => {
+  const defaults = readConfig(Config({}))
+  assert.deepEqual(defaults.codeProfiles, DEFAULT_CODE_PROFILES)
+  assert.equal(DEFAULT_CODE_PROFILES.length, 18)
+  // The C/C++ extension set is the one `INCLUDE_FILE` of the include-order check uses.
+  assert.deepEqual(
+    DEFAULT_CODE_PROFILES.filter((rule) => rule.standard === 'cpp').map((rule) => rule.glob),
+    ['**/*.c', '**/*.cc', '**/*.cpp', '**/*.cxx', '**/*.mm', '**/*.h', '**/*.hh', '**/*.hpp', '**/*.hxx', '**/*.inl']
+  )
+  // The three shipped language standards point at the docs the task books name.
+  assert.deepEqual(Object.keys(BUILTIN_STANDARDS), ['cpp', 'csharp', 'shader'])
+  for (const [key, standard] of Object.entries(BUILTIN_STANDARDS)) {
+    assert.equal(standard.key, key)
+    assert.equal(standard.path, `docs/coding/${key}.md`)
+    assert.ok(standard.label !== '' && standard.summary !== '', key)
+  }
+  // Mutating what the config hands back may not touch the shipped defaults.
+  const first = readConfig(Config({}))
+  first.codeProfiles[0].focus = 'changed'
+  first.codeProfiles.push({ glob: '**/*.lua', focus: 'plugin-dev', standard: '' })
+  assert.equal(DEFAULT_CODE_PROFILES[0].focus, 'editor-tool')
+  assert.equal(readConfig(Config({})).codeProfiles.length, 18)
+  assert.deepEqual(readConfig({}).codeProfiles, DEFAULT_CODE_PROFILES)
+})
+
+test('codeProfiles schema takes rules and rejects a blank glob, a missing glob or an upper-case focus', () => {
+  const c = readConfig(Config({
+    codeProfiles: [
+      { glob: 'Runtime/**', focus: 'engine-runtime' },
+      { glob: '**/*.cs', standard: 'csharp' },
+      { glob: 'ThirdParty/**', standard: 'none' }
+    ]
+  }))
+  // Missing focus / standard are filled with the empty string, which means "decides nothing here".
+  assert.deepEqual(c.codeProfiles, [
+    { glob: 'Runtime/**', focus: 'engine-runtime', standard: '' },
+    { glob: '**/*.cs', focus: '', standard: 'csharp' },
+    { glob: 'ThirdParty/**', focus: '', standard: 'none' }
+  ])
+  assert.throws(() => Config({ codeProfiles: [{ glob: 'has space/**' }] }), /codeProfiles/)
+  assert.throws(() => Config({ codeProfiles: [{ glob: '' }] }), /codeProfiles/)
+  assert.throws(() => Config({ codeProfiles: [{ focus: 'engine-runtime' }] }), /codeProfiles/)
+  assert.throws(() => Config({ codeProfiles: [{ glob: 'Runtime/**', focus: 'EngineRuntime' }] }), /codeProfiles/)
+  // An explicit empty list is a decision too: the user turned every rule off.
+  assert.deepEqual(readConfig(Config({ codeProfiles: [] })).codeProfiles, [])
+})
+
+test('effectiveCodeProfiles covers the four config combinations and explains each of them', () => {
+  const legacy = ['**/*.shader => shader', 'Runtime/** => engine-runtime']
+  const mine = [{ glob: '**/*.lua', focus: 'plugin-dev', standard: '' }]
+
+  // 1. Nothing customised: the shipped rules, no reminder.
+  const shipped = codeProfilePlan(readConfig(Config({})))
+  assert.equal(shipped.source, 'default')
+  assert.deepEqual(shipped.warnings, [])
+  assert.deepEqual(shipped.profiles, DEFAULT_CODE_PROFILES)
+  // Re-declaring the defaults verbatim is still "not customised".
+  assert.equal(codeProfilePlan(readConfig(Config({ focusRules: [...DEFAULT_FOCUS_RULES] }))).source, 'default')
+
+  // 2. Only codeProfiles customised: exactly those rules, no reminder.
+  const own = codeProfilePlan(readConfig(Config({ codeProfiles: mine })))
+  assert.equal(own.source, 'codeProfiles')
+  assert.deepEqual(own.warnings, [])
+  assert.deepEqual(own.profiles, mine)
+
+  // 3. Only the old focusRules customised: each old rule keeps its focus, the language standards are
+  // added without a focus of their own, and the Lead is told to migrate.
+  const bridged = codeProfilePlan(readConfig(Config({ focusRules: legacy })))
+  assert.equal(bridged.source, 'legacy-focusRules')
+  assert.deepEqual(bridged.warnings, [CODE_PROFILE_MIGRATION_NOTICE])
+  assert.deepEqual(bridged.profiles.slice(0, 2), [
+    { glob: '**/*.shader', focus: 'shader', standard: 'shader' },
+    { glob: 'Runtime/**', focus: 'engine-runtime', standard: '' }
+  ])
+  assert.deepEqual(
+    bridged.profiles.filter((rule) => rule.focus === '').map((rule) => rule.standard).slice(0, 2),
+    ['shader', 'shader']
+  )
+  assert.ok(bridged.profiles.some((rule) => rule.glob === '**/*.cs' && rule.standard === 'csharp'))
+
+  // 4. Both customised: codeProfiles wins, with a reminder to delete the old setting.
+  const both = codeProfilePlan(readConfig(Config({ codeProfiles: mine, focusRules: legacy })))
+  assert.equal(both.source, 'both')
+  assert.deepEqual(both.profiles, mine)
+  assert.deepEqual(both.warnings, [CODE_PROFILE_CONFLICT_NOTICE])
+
+  // The two public readers are the plan itself, and focusDir stays a separate setting.
+  assert.deepEqual(effectiveCodeProfiles(readConfig(Config({ focusRules: legacy }))), bridged.profiles)
+  assert.deepEqual(codeProfileWarnings(readConfig(Config({ focusRules: legacy }))), [CODE_PROFILE_MIGRATION_NOTICE])
+  assert.deepEqual(codeProfileWarnings(readConfig(Config({}))), [])
+  const custom = readConfig(Config({ focusDir: 'D:/focus', focusRules: legacy }))
+  assert.equal(custom.focusDir, 'D:/focus')
+  assert.equal(codeProfilePlan(custom).source, 'legacy-focusRules')
 })
