@@ -75,9 +75,9 @@ Lead 回收后至少抽查一处关键结论的源码，再把证据分成「事
 
 - 角色和档位来自插件设置：`roles`（default / designer / task / reviewer）和 `reasoningEfforts`。派发照抄 `dispatchHint` 的 `example`，不要自己拼参数。
 - 宿主 `subagent` 工具**不接受模型参数**：子会话的模型来自**这个工具实例注册时带的 `agentOptions`**，实例没配模型就继承父会话的模型。传 `provider` / `model` / `reasoning_effort` 不生效，还可能整次调用被拒。
-- 插件里的 `roles.*` 是「这个角色该用什么模型」的声明，不是能塞进调用的参数；落地方式是给每个角色注册一个带 `agentOptions` 的 subagent 实例，再用设置项 `subagentTools`（designer / task / reviewer 各一项）把角色映射到那个实例名。`dispatchHint` 按角色取这张表，返回里的 `tool` 就是该调用的工具。
+- 插件里的 `roles.*` 是「这个角色该用什么模型」的声明，不是能塞进调用的参数；落地方式是给每个角色注册一个带 `agentOptions` 的 subagent 实例。`dispatchHint` 按三步自动找工具：设置里显式写了 `subagentTools.<角色>` 就用它；没写就找工具表里可见的 `subagent_<角色>`；两者都没有才回落普通 `subagent`。返回里的 `tool` 就是该调用的工具，按约定命名实例就不需要配任何设置。
 - `dispatchHint` 里「这里声明的是 …」只是把设置里写的 `provider/model` 念一遍，**不代表实例真的跑这个模型**：两者不一致时以实例的 `agentOptions` 为准，报告里如实写实际模型；没有点名声明值的那句只讲实例，别替它补一个模型。
-- `subagentTools.<角色>` 空着就回落普通 `subagent`：这时子会话模型等于父会话的模型，报告里要如实写实际用的模型和档位，不要照抄 `roles.*`。
+- 设置里没写 `subagentTools.<角色>`、工具表里也没有按约定命名的 `subagent_<角色>` 时，才回落普通 `subagent`：这时子会话模型等于父会话的模型，报告里要如实写实际用的模型和档位，不要照抄 `roles.*`。
 - **Opus（`claude-opus-5-5`）只审查、不写代码**，也不承担修复；修复和实现用 task 角色。
 - **审查按侧重分档**：每个 Slice 按侧重选 high / standard / light，每档用哪个模型和推理档位由设置里的 `reviewTiers` 决定；`route` 空着就用 reviewer 角色，`effort` 空着就用 reviewer 角色的推理档位。档位的 `route` 和 `roles.*` 一样只是声明：`review-render` 把它传给派发提示，Reviewer 实例的模型仍由它的 `agentOptions` 决定，两者不一致时以实例为准。不要固定用某一个模型审查，也不要静默降档。
 - 缺 `subagent` / `send_message` / `list_agents`，或映射的实例不可见时，停下说明原因，不降级。

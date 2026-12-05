@@ -144,8 +144,8 @@ test('team mode switches on by itself and the slice-start continues', async (t) 
   const result = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
   assert.equal(result.ok, true, result.text ?? result.reason)
   assert.ok(result.text.includes('已为本会话打开团队模式'))
-  // No role is mapped to an instance here, so the Lead is told the child inherits the parent model.
-  assert.ok(result.text.includes('子智能体会继承父会话模型'), result.text)
+  // The convention instance is not registered here, so the Lead is told the child inherits the parent model.
+  assert.ok(result.text.includes('没找到 subagent_designer，回落普通 subagent，继承父会话模型'), result.text)
   assert.equal(world.board.enableCalls(), 1)
 
   const module = await readModule(world.moduleDir)
@@ -235,22 +235,32 @@ test('the dispatch check routes a role by its subagent instance instead of host 
   ])
   assert.deepEqual(invisible.notes, [])
 
-  // No mapping: the plain subagent tool is used and the child inherits the parent model, which is
-  // said out loud instead of being reported as a stop.
+  // No mapping and no convention instance: the plain subagent tool is used and the child inherits the
+  // parent model, which is said out loud instead of being reported as a stop.
   const fallback = await checkDispatch({
     teams, tools: fakeTools({ exposed: false }), agent: EXEC.agent, config: CONFIG, role: 'designer'
   })
   assert.equal(fallback.ok, true)
   assert.deepEqual(fallback.problems, [])
   assert.deepEqual(fallback.notes, [
-    '角色 designer 没有配 subagentTools.designer，子智能体会继承父会话模型；要按角色路由，请给该角色注册带 agentOptions 的实例并写进 subagentTools.designer'
+    '角色 designer 没找到 subagent_designer，回落普通 subagent，继承父会话模型'
   ])
 
-  // A role with no saved route has nothing to report, so the model branch stays silent.
+  // No mapping but a visible convention instance: routed through it and only noted, never stopped.
+  const convention = await checkDispatch({
+    teams, tools: fakeToolsWith('subagent_designer'), agent: EXEC.agent,
+    config: { ...CONFIG, subagentTools: {} }, role: 'designer'
+  })
+  assert.equal(convention.ok, true)
+  assert.deepEqual(convention.problems, [])
+  assert.deepEqual(convention.notes, ['角色 designer 自动走 subagent_designer'])
+
+  // A role with no saved route still says where it lands: the convention instance is missing too, so
+  // the note names the plain-subagent fallback instead of staying silent about it.
   const noRoute = await checkDispatch({ teams, tools: fakeTools(), agent: EXEC.agent, config: pinned, role: 'reviewer' })
   assert.equal(noRoute.ok, true)
   assert.deepEqual(noRoute.problems, [])
-  assert.deepEqual(noRoute.notes, [])
+  assert.deepEqual(noRoute.notes, ['角色 reviewer 没找到 subagent_reviewer，回落普通 subagent，继承父会话模型'])
 })
 
 test('a high risk design needs an explicit confirmation', async (t) => {

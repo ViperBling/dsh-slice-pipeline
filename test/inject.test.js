@@ -165,11 +165,12 @@ test('role line names the mapped subagent tool instance', () => {
   assert.ok(block.includes('（工具实例 subagent_reviewer）'))
 })
 
-// Without a mapping the Lead falls back to a plain subagent, and the block has to say so.
-test('role line says it falls back to a plain subagent when no instance is mapped', () => {
+// Without a mapping the Lead resolves `subagent_<role>` by convention and only falls back to a plain
+// subagent when that instance does not exist; the injection layer has no tool table, so it says both.
+test('role line names the convention instance and its plain-subagent fallback', () => {
   const block = renderModuleBlock('review', cfg, states, { pluginRoot: LONG_ROOT })
   assert.ok(block.includes('（仅派发子代理时使用，不切换当前会话模型）'))
-  assert.ok(block.includes('（回落普通 subagent，继承父会话模型）'))
+  assert.ok(block.includes('（自动：subagent_reviewer，没有则回落普通 subagent）'))
   assert.equal(block.includes('（工具实例 '), false)
 })
 

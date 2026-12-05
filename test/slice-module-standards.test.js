@@ -23,7 +23,7 @@ import { renderIncrementPackage, renderReviewPackage } from '../lib/slice-module
 import { designTaskBookPathOf } from '../lib/slice-module/slice-actions.js'
 import {
   designerPrompt, dispatchHint, externalDesignerPrompt, externalReviewerPrompt, fixPrompt, reviewerPrompt,
-  taskerPrompt
+  resolveRoleTool, taskerPrompt
 } from '../lib/slice-module/taskbook.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
@@ -643,6 +643,11 @@ test('a review standard that holds content falls back to the shipped file and wa
 /** Parameters the host `subagent` tool does not take; none of them may reach a dispatch example. */
 const REJECTED_PARAMS = ['provider:', 'model:', 'reasoning_effort:']
 
+/** A host tool table that knows exactly the names it is given. */
+const toolTableOf = (...names) => ({
+  get: (name) => (names.includes(name) ? { parameters: { type: 'object', properties: {} } } : undefined)
+})
+
 test('a role mapped to a pinned subagent instance names that instance and no model parameters', () => {
   const hint = dispatchHint({
     config: { ...CONFIG, subagentTools: { designer: 'subagent_designer' } },
@@ -674,29 +679,94 @@ test('a role mapped to a pinned subagent instance names that instance and no mod
   for (const rejected of REJECTED_PARAMS) assert.ok(!unsetRoute.example.includes(rejected), unsetRoute.example)
 })
 
-test('an unmapped role falls back to the plain subagent tool without model parameters', () => {
-  // Missing, empty and whitespace-only values all mean "no instance mapped".
+test('an unconfigured role uses the convention instance and falls back only when it is invisible', () => {
+  // No tool table: the convention is trusted, because the caller cannot check it. Missing, empty and
+  // whitespace-only settings all mean "nothing mapped" and resolve the same way.
   for (const subagentTools of [undefined, { designer: '' }, { designer: '   ' }]) {
-    const config = subagentTools === undefined ? CONFIG : { ...CONFIG, subagentTools }
+    const config = subagentTools === undefined ? { ...CONFIG, subagentTools: undefined } : { ...CONFIG, subagentTools }
     const hint = dispatchHint({ config, role: 'designer', name: 'designer-demo' })
-    assert.ok(hint.example.startsWith('subagent({'), hint.example)
+    assert.equal(hint.source, 'convention')
+    assert.equal(hint.tool, 'subagent_designer')
+    assert.ok(hint.example.startsWith('subagent_designer({'), hint.example)
+    assert.ok(hint.example.includes('是按 `subagent_designer` 约定自动找到的实例'), hint.example)
+    assert.ok(hint.example.includes('想换一个就在设置里填 `subagentTools.designer`'), hint.example)
     for (const rejected of REJECTED_PARAMS) assert.ok(!hint.example.includes(rejected), hint.example)
-    assert.ok(hint.example.includes('继承父会话模型（父会话换过模型时就跟着变），报告里写实际模型和档位。'), hint.example)
   }
+  // The convention instance is not visible: the plain subagent tool inherits the parent model.
+  const hidden = dispatchHint({
+    config: { ...CONFIG, subagentTools: {} },
+    role: 'designer',
+    name: 'designer-demo',
+    tools: toolTableOf('subagent')
+  })
+  assert.equal(hidden.source, 'fallback')
+  assert.equal(hidden.tool, 'subagent')
+  assert.ok(hidden.example.startsWith('subagent({'), hidden.example)
+  assert.ok(hidden.example.includes('继承父会话模型（父会话换过模型时就跟着变），报告里写实际模型和档位。'), hidden.example)
+  for (const rejected of REJECTED_PARAMS) assert.ok(!hidden.example.includes(rejected), hidden.example)
 })
 
-test('the dispatch hint reports the tool the role is mapped to', () => {
+test('the dispatch hint reports the tool the role resolves to and how', () => {
   const pinned = dispatchHint({
     config: { ...CONFIG, subagentTools: { task: 'subagent_task' } },
     role: 'task',
-    name: 'tasker-demo'
+    name: 'tasker-demo',
+    tools: toolTableOf('subagent')
   })
   assert.equal(pinned.tool, 'subagent_task')
+  assert.equal(pinned.source, 'config')
   assert.ok(pinned.example.startsWith('subagent_task({'), pinned.example)
-  const plain = dispatchHint({ config: CONFIG, role: 'task', name: 'tasker-demo' })
+
+  const convention = dispatchHint({
+    config: { ...CONFIG, subagentTools: { task: '' } },
+    role: 'task',
+    name: 'tasker-demo',
+    tools: toolTableOf('subagent', 'subagent_task')
+  })
+  assert.equal(convention.tool, 'subagent_task')
+  assert.equal(convention.source, 'convention')
+  assert.ok(convention.example.startsWith('subagent_task({'), convention.example)
+
+  const plain = dispatchHint({
+    config: { ...CONFIG, subagentTools: {} },
+    role: 'task',
+    name: 'tasker-demo',
+    tools: toolTableOf('subagent')
+  })
   assert.equal(plain.tool, 'subagent')
+  assert.equal(plain.source, 'fallback')
   assert.ok(plain.example.startsWith('subagent({'), plain.example)
   // The rest of the hint keeps its shape, so the callers that write the wording still work.
   assert.equal(plain.receiptContract.role, 'tasker')
   assert.ok(plain.receiptContract.required.includes('artifactPath'), JSON.stringify(plain.receiptContract))
+})
+
+test('resolveRoleTool follows the explicit setting, the convention, then the plain fallback', () => {
+  const pinned = { ...CONFIG, subagentTools: { designer: 'subagent_designer_custom' } }
+  const unconfigured = { ...CONFIG, subagentTools: {} }
+  // The explicit setting wins even when the convention instance is visible too.
+  assert.deepEqual(
+    resolveRoleTool({
+      config: pinned,
+      role: 'designer',
+      tools: toolTableOf('subagent', 'subagent_designer', 'subagent_designer_custom'),
+      agent: null
+    }),
+    { tool: 'subagent_designer_custom', source: 'config' }
+  )
+  // No setting: the convention instance is used when the caller can see it.
+  assert.deepEqual(
+    resolveRoleTool({ config: unconfigured, role: 'designer', tools: toolTableOf('subagent', 'subagent_designer'), agent: null }),
+    { tool: 'subagent_designer', source: 'convention' }
+  )
+  // No setting and no convention instance: the plain subagent tool is the fallback.
+  assert.deepEqual(
+    resolveRoleTool({ config: unconfigured, role: 'designer', tools: toolTableOf('subagent'), agent: null }),
+    { tool: 'subagent', source: 'fallback' }
+  )
+  // No tool table at all: the convention is trusted instead of guessing a fallback.
+  assert.deepEqual(
+    resolveRoleTool({ config: unconfigured, role: 'designer' }),
+    { tool: 'subagent_designer', source: 'convention' }
+  )
 })

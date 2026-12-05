@@ -141,9 +141,9 @@ flowchart TB
 
 | 设置 | 默认值 | 作用 |
 | :--- | :--- | :--- |
-| `roles.<角色>` | `deepseek-official/deepseek-flash` | designer / task / reviewer 各自该用的模型路由；是声明，落地靠 `subagentTools` 映射的实例 |
+| `roles.<角色>` | `deepseek-official/deepseek-flash` | designer / task / reviewer 各自该用的模型路由；是声明，落地靠该角色自动找到的工具实例（`subagent_<角色>`，设置里可覆盖） |
 | `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认 |
-| `subagentTools.<角色>` | 空 | designer / task / reviewer 各用哪个 subagent 实例派发；空 = 普通 `subagent`，子会话模型跟随父会话，报告里要如实写实际模型 |
+| `subagentTools.<角色>` | 空 | 可选覆盖：留空时按 `subagent_<角色>` 约定自动找实例，找不到才回落普通 `subagent`（子会话模型跟随父会话，报告里要如实写实际模型） |
 | `reviewTiers.<档位>.route` | 空 | 该审查档位声明的模型；空 = 跟随 reviewer 角色；实际以 Reviewer 实例的 `agentOptions` 为准 |
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
 | `aiOutRoot` | 空 | 备用模块根目录；模块默认建在项目自己的仓库里（`<仓库顶层>/AIOut/<模块名>`），这里只给不在任何仓库里的模块用，`~/` 表示用户主目录 |

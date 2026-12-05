@@ -85,7 +85,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 | 设置 | 默认值 | 作用 |
 | :--- | :--- | :--- |
 | `roles.<角色>` | `deepseek-official/deepseek-flash` | 各角色该用什么模型的声明；实际以映射实例的 `agentOptions` 为准 |
-| `subagentTools.<角色>` | 空 | `designer` / `task` / `reviewer` 各派往哪个子智能体工具实例；模型由实例的 `agentOptions` 决定，空 = 普通 subagent，继承父会话模型 |
+| `subagentTools.<角色>` | 空 | 可选覆盖：`designer` / `task` / `reviewer` 各派往哪个子智能体工具实例；留空时按 `subagent_<角色>` 约定自动找，找不到才用普通 subagent（继承父会话模型）；模型都由实例的 `agentOptions` 决定 |
 | `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认 |
 | `reviewTiers.<档位>.route` | 空 | 该审查档位该用哪个模型的声明；空 = 跟随 reviewer 角色，实际以映射实例的 `agentOptions` 为准 |
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
@@ -115,7 +115,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 
 ## 使用
 
-前置条件：目标 profile 启用插件；配置好模型路由，并给各角色注册带 `agentOptions` 的子智能体实例、写进 `subagentTools`；工作区是 Git 仓库或 P4 工作区（一个模块可以有 1 到 4 个）；本机有 `git`，P4 工作区还需要本机 `p4` 命令和可用的子智能体工具。
+前置条件：目标 profile 启用插件；配置好模型路由，并按约定命名各角色的子智能体实例（`subagent_designer` / `subagent_task` / `subagent_reviewer`，provider/model 写在实例的 `agentOptions` 里）即可自动生效，名字不按约定时才需要写 `subagentTools`；工作区是 Git 仓库或 P4 工作区（一个模块可以有 1 到 4 个）；本机有 `git`，P4 工作区还需要本机 `p4` 命令和可用的子智能体工具。
 
 1. 用户说"开个模块"或"接着做某个模块"，加载 `slice-module`。
 2. 新会话先调 `slice_module` 的 `status` 看状态和下一步；新模块从 `init` 开始。
@@ -129,7 +129,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 1. 在新机器安装同一版本的 `dsh-slice-pipeline`。
 2. 先备份新机器上已有的 `~/.dsh/AGENTS.md`（如果有），再用本包的 `docs/global-agents-entry.md` 全文替换它（Windows：`C:\Users\<你>\.dsh\AGENTS.md`），作为全局轻量入口。
 3. 重新配置四个角色的 provider/model 和各档审查设置；模型路由与机器相关，不能照搬。这里的 `roles` 与 `reviewTiers` 只是声明，真正生效的模型来自第 4 步的实例。
-4. 在新机器 profile 里注册各角色的子智能体实例（`subagent_designer` / `subagent_task` / `subagent_reviewer`，provider/model 写在实例的 `agentOptions` 里），再把实例名填进设置项 `subagentTools` 的 `designer` / `task` / `reviewer`；角色要按模型路由，就得让这个角色派发时走对应实例。
+4. 在新机器 profile 里按约定注册各角色的子智能体实例：`subagent_designer` / `subagent_task` / `subagent_reviewer`，provider/model 写在实例的 `agentOptions` 里；名字就是约定名，插件会自动按角色找到它们，不用改设置。实例名不按约定时才需要把名字写进设置项 `subagentTools` 的 `designer` / `task` / `reviewer`。
 5. 模块目录不需要集中搬：新模块默认建在各自项目里（`<仓库顶层>/AIOut/<模块名>`），老模块留在原地，调用时用 `moduleDir` 显式指过去；确实要把一批不在仓库里的老模块集中放，再在设置里填备用模块根目录 `aiOutRoot`。
 
 ## 回滚
