@@ -10,7 +10,9 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkDispatch } from '../lib/slice-module/dispatch-check.js'
 import { readModule } from '../lib/slice-module/store.js'
-import { renderModuleDoc } from '../lib/slice-module/module-doc.js'
+import { decisionAlignmentOf, renderModuleDoc } from '../lib/slice-module/module-doc.js'
+import { designTaskBookPathOf } from '../lib/slice-module/slice-actions.js'
+import { confirmedDecisionLines, designerPrompt } from '../lib/slice-module/taskbook.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
@@ -144,8 +146,9 @@ test('team mode switches on by itself and the slice-start continues', async (t) 
   const result = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
   assert.equal(result.ok, true, result.text ?? result.reason)
   assert.ok(result.text.includes('已为本会话打开团队模式'))
-  // The convention instance is not registered here, so the Lead is told the child inherits the parent model.
-  assert.ok(result.text.includes('没找到 subagent_designer，回落普通 subagent，继承父会话模型'), result.text)
+  // The convention instance is not registered, but the plain `subagent` tool here takes the model per
+  // call, so the Lead is told which route this dispatch passes along instead of a missing instance.
+  assert.ok(result.text.includes('角色 designer 按次指定 deepseek/deepseek-v4.1'), result.text)
   assert.equal(world.board.enableCalls(), 1)
 
   const module = await readModule(world.moduleDir)
@@ -255,12 +258,13 @@ test('the dispatch check routes a role by its subagent instance instead of host 
   assert.deepEqual(convention.problems, [])
   assert.deepEqual(convention.notes, ['角色 designer 自动走 subagent_designer'])
 
-  // A role with no saved route still says where it lands: the convention instance is missing too, so
-  // the note names the plain-subagent fallback instead of staying silent about it.
+  // A role with no saved route still says where it lands: the convention instance is missing too, and
+  // the plain `subagent` tool takes the model per call, so the note names the instance default instead
+  // of staying silent about it.
   const noRoute = await checkDispatch({ teams, tools: fakeTools(), agent: EXEC.agent, config: pinned, role: 'reviewer' })
   assert.equal(noRoute.ok, true)
   assert.deepEqual(noRoute.problems, [])
-  assert.deepEqual(noRoute.notes, ['角色 reviewer 没找到 subagent_reviewer，回落普通 subagent，继承父会话模型'])
+  assert.deepEqual(noRoute.notes, ['没配 roles.reviewer，沿用实例默认'])
 })
 
 test('a high risk design needs an explicit confirmation', async (t) => {
@@ -835,4 +839,248 @@ test('a module that never opened a waiver reports none', async (t) => {
   assert.equal(status.waiver.moduleWaiverState, 'none')
   assert.equal(status.waiver.moduleWaiver, null)
   assert.equal(status.waiver.waivedCount, 0)
+})
+
+test('slice-start names the decision kinds a Slice still lacks and the Designer book lists the confirmed ones', async (t) => {
+  const world = await setupWorld(t)
+  const { tool, moduleDir } = world
+  /** The "本片已确认的决定" section of a Designer task book, up to the next numbered section. */
+  const decisionSectionOf = (text) => {
+    const rest = text.slice(text.indexOf('## 4. 本片已确认的决定'))
+    const end = rest.indexOf('\n## 5. ')
+    return end < 0 ? rest : rest.slice(0, end)
+  }
+  // Only `goal` and `acceptance` were discussed; the two required kinds nobody confirmed stay open.
+  await tool.execute({
+    action: 'decide', moduleDir, kind: 'goal', text: '把状态文件读写做出来', reason: '先有状态才有流程', userQuote: '目标就这样'
+  }, EXEC)
+  await tool.execute({
+    action: 'decide', moduleDir, kind: 'acceptance', text: '读写一致', reason: '用户要看得到结果', userQuote: '验收就这样'
+  }, EXEC)
+
+  const started = await tool.execute({ action: 'slice-start', moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  // A gap does not block the start: it asks the Lead to confirm the missing kinds with the user.
+  assert.equal(started.needsUser, true)
+  assert.deepEqual(started.alignment.covered.map((entry) => entry.kind), ['goal', 'acceptance'])
+  assert.deepEqual(started.alignment.missing, ['non-goal', 'constraint'])
+  const tableRows = started.alignmentTable.split('\n').filter((line) => line.startsWith('| '))
+  assert.equal(tableRows.length, 8, started.alignmentTable)
+  assert.ok(started.alignmentTable.includes('| 非目标（non-goal） | ⚠ 未对齐 | ⚠ 未对齐 |'), started.alignmentTable)
+  assert.ok(started.alignmentTable.includes('| 硬约束（constraint） | ⚠ 未对齐 | ⚠ 未对齐 |'), started.alignmentTable)
+  assert.ok(started.text.includes(
+    '本片还缺这几类对齐：非目标（non-goal）、硬约束（constraint），建议先和用户确认再派 Designer'
+  ), started.text)
+
+  // The discussion output reaches the task book: the module-level decisions of this Slice are named
+  // with their kind label, the original wording and the user's own words.
+  const book = await readFile(started.taskBookPath, 'utf8')
+  assert.ok(book.includes('## 4. 本片已确认的决定'), book)
+  assert.ok(book.includes(
+    '- D01（目标）：把状态文件读写做出来 — 理由：先有状态才有流程 — 用户原话：「目标就这样」'
+  ), book)
+  assert.ok(book.includes(
+    '- D02（验收）：读写一致 — 理由：用户要看得到结果 — 用户原话：「验收就这样」'
+  ), book)
+  // A decision that names another Slice does not reach this book's decision section (the module
+  // contract section above it still lists every decision, which is what the contract is).
+  await tool.execute({
+    action: 'decide', moduleDir, kind: 'constraint', text: '另一个 Slice 的硬约束', reason: '只管那一片',
+    userQuote: '对', affects: ['S02']
+  }, EXEC)
+  const restarted = await tool.execute({ action: 'slice-start', moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(restarted.ok, true, restarted.text ?? restarted.reason)
+  const restartedBook = await readFile(restarted.taskBookPath, 'utf8')
+  assert.equal(decisionSectionOf(restartedBook).includes('另一个 Slice 的硬约束'), false, restartedBook)
+  assert.deepEqual(restarted.alignment.missing, ['non-goal', 'constraint'])
+})
+
+test('a Slice with no recorded decision sends the Designer book back to the discussion step', async (t) => {
+  const world = await setupWorld(t)
+  const started = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  assert.equal(started.needsUser, true)
+  assert.deepEqual(started.alignment.covered, [])
+  assert.deepEqual(started.alignment.missing, ['goal', 'non-goal', 'acceptance', 'constraint'])
+  const book = await readFile(started.taskBookPath, 'utf8')
+  assert.ok(book.includes(
+    '本片还没有记录任何决定；先和用户对齐目标、非目标、验收方法与硬约束，用 `decide` 记下来（见 lead-guide 第 3 节）。'
+  ), book)
+})
+
+test('slice-start with preview reports the alignment table and writes nothing', async (t) => {
+  const world = await setupWorld(t)
+  const { tool, moduleDir } = world
+  const decided = await tool.execute({
+    action: 'decide', moduleDir, kind: 'goal', text: '把状态文件读写做出来', reason: '先有状态才有流程', userQuote: '目标就这样'
+  }, EXEC)
+  const before = await readModule(moduleDir)
+
+  const preview = await tool.execute({ action: 'slice-start', moduleDir, sliceId: 'S01', preview: true }, EXEC)
+  assert.equal(preview.ok, true, preview.text ?? preview.reason)
+  assert.equal(preview.preview, true)
+  // Every dispatch artifact of a real start stays null: nothing was written and nothing was dispatched.
+  for (const key of [
+    'board', 'designTaskId', 'taskBookPath', 'sha12', 'dispatchMessage', 'dispatchHint', 'handoff', 'externalDispatch'
+  ]) {
+    assert.equal(preview[key], null, key)
+  }
+  // The alignment is the whole answer, and the table reaches the Lead inside `text`, because that is the
+  // only field the host projects to the model.
+  assert.deepEqual(preview.alignment.missing, ['non-goal', 'acceptance', 'constraint'])
+  assert.equal(preview.needsUser, true)
+  assert.ok(preview.text.includes(`| 目标（goal） | ${decided.id} |`), preview.text)
+  assert.ok(preview.text.includes('| 非目标（non-goal） | ⚠ 未对齐 | ⚠ 未对齐 |'), preview.text)
+  for (const step of ['kind 依次填：non-goal、acceptance、constraint', '带对应的 kind 补录', '不带 preview']) {
+    assert.ok(preview.text.includes(step), preview.text)
+  }
+
+  // Zero side effects: the Slice record and the module revision are untouched, no task book was
+  // written and no team task was created.
+  const after = await readModule(moduleDir)
+  assert.equal(after.revision, before.revision)
+  assert.deepEqual(after.slices[0], before.slices[0])
+  assert.equal(after.slices[0].status, 'planned')
+  await assert.rejects(() => stat(designTaskBookPathOf(moduleDir, 'S01')), /ENOENT/)
+  assert.equal(world.teams.listTasks().length, 0)
+
+  // The real call after the preview still has its first dispatch: the preview never counted one.
+  const started = await tool.execute({ action: 'slice-start', moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  const used = await readModule(moduleDir)
+  assert.equal(used.slices[0].usage.S01.dispatches, 1)
+})
+
+test('a replaced decision stops counting as coverage, and the replacement only reaches the Slices it names', async (t) => {
+  const world = await setupWorld(t)
+  const { tool, moduleDir } = world
+  const decide = async (params) => {
+    const result = await tool.execute({ action: 'decide', moduleDir, userQuote: '就这样', ...params }, EXEC)
+    assert.equal(result.ok, true, result.text ?? result.reason)
+    return result
+  }
+  const previewOf = (sliceId) => tool.execute({ action: 'slice-start', moduleDir, sliceId, preview: true }, EXEC)
+  await decide({ kind: 'goal', text: '把状态文件读写做出来', reason: '先有状态才有流程' })
+  await decide({ kind: 'non-goal', text: '不做 P4 支持', reason: '这一轮只做 Git' })
+  await decide({ kind: 'acceptance', text: '读写一致', reason: '用户要看得到结果' })
+  const constraint = await decide({ kind: 'constraint', text: '不许动 src/legacy.js', reason: '用户自己改过这个文件' })
+  const aligned = await previewOf('S01')
+  assert.deepEqual(aligned.alignment.missing, [])
+
+  // The replacement names another Slice: on this one the constraint is still in force, so the aligned
+  // answer does not change.
+  const scoped = await decide({
+    kind: 'other', text: '硬约束改成只对另一片生效', reason: '这一片的约束不动', replaces: constraint.id, affects: ['S02']
+  })
+  const stillAligned = await previewOf('S01')
+  assert.deepEqual(stillAligned.alignment.missing, [])
+  assert.ok(stillAligned.alignment.covered.some((entry) => entry.kind === 'constraint'), stillAligned.text)
+  // On the Slice the replacement does name, the same decision is gone.
+  assert.deepEqual(decisionAlignmentOf(await readModule(moduleDir), 'S02').missing, ['constraint'])
+
+  // A replacement without `affects` takes the decision back everywhere: the only constraint is gone, so
+  // the gap is reported instead of the Slice still looking aligned.
+  const global = await decide({ kind: 'other', text: '硬约束取消', reason: '用户改主意了', replaces: constraint.id })
+  const gap = await previewOf('S01')
+  assert.deepEqual(gap.alignment.missing, ['constraint'])
+  assert.deepEqual(gap.alignment.unclassified.other, [global.id])
+  assert.deepEqual(gap.alignment.unclassified.none, [])
+  assert.ok(gap.alignmentTable.includes('| 硬约束（constraint） | ⚠ 未对齐 | ⚠ 未对齐 |'), gap.alignmentTable)
+  assert.ok(gap.text.includes(`另有 other 1 条（${global.id}）`), gap.text)
+  assert.deepEqual(decisionAlignmentOf(await readModule(moduleDir), 'S02').missing, ['constraint'])
+
+  // The Designer book keeps the void decision out of the requirements and marks it as history.
+  const started = await tool.execute({ action: 'slice-start', moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  const book = await readFile(started.taskBookPath, 'utf8')
+  const rest = book.slice(book.indexOf('## 4. 本片已确认的决定'))
+  const section = rest.slice(0, rest.indexOf('\n## 5. '))
+  assert.ok(section.includes('历史（已作废，不要执行）：'), section)
+  assert.ok(section.includes(`- ${constraint.id}（硬约束）：已被 ${global.id} 替换，不要执行。`), section)
+  assert.ok(section.includes('这些是用户确认过的决定，设计稿要逐条落实'), section)
+  assert.equal(section.includes('不许动 src/legacy.js'), false, section)
+  assert.equal(section.includes(scoped.id), false, section)
+})
+
+test('the Tasker book stops listing a decision a replacement took back', async (t) => {
+  const world = await setupWorld(t)
+  const { tool, moduleDir } = world
+  const decide = async (params) => {
+    const result = await tool.execute({ action: 'decide', moduleDir, userQuote: '就这样', ...params }, EXEC)
+    assert.equal(result.ok, true, result.text ?? result.reason)
+    return result
+  }
+  /** Section 4 of the implementation book, read straight from the function that renders it. */
+  const taskerLinesOf = async (sliceId) => {
+    const module = await readModule(moduleDir)
+    return confirmedDecisionLines(module, module.slices.find((slice) => slice.id === sliceId), [])
+  }
+  const constraint = await decide({ kind: 'constraint', text: '不许动 src/legacy.js', reason: '用户自己改过这个文件' })
+  // A replacement that names another Slice only leaves this one in force: the Tasker still has to obey
+  // the constraint, and must not be told it is gone.
+  await decide({
+    kind: 'other', text: '硬约束只对另一片生效', reason: '这一片的约束不动', replaces: constraint.id, affects: ['S02']
+  })
+  const inForce = await taskerLinesOf('S01')
+  assert.ok(inForce.includes(`- ${constraint.id}：不许动 src/legacy.js（理由：用户自己改过这个文件）`), inForce.join('\n'))
+  assert.equal(inForce.some((line) => line.includes('不要执行')), false, inForce.join('\n'))
+
+  // A replacement without `affects` takes it back everywhere: the requirement leaves the list and only
+  // the do-not-execute note stays, so the Tasker knows the decision exists without obeying it.
+  const global = await decide({ kind: 'other', text: '硬约束取消', reason: '用户改主意了', replaces: constraint.id })
+  const voided = await taskerLinesOf('S01')
+  assert.equal(voided.some((line) => line.startsWith(`- ${constraint.id}：`)), false, voided.join('\n'))
+  assert.ok(voided.includes(`- ${constraint.id}（硬约束）：已被 ${global.id} 替换，不要执行。`), voided.join('\n'))
+})
+
+test('the contract section of a Designer book only marks the replacements that reach this Slice', async (t) => {
+  const world = await setupWorld(t)
+  const { tool, moduleDir } = world
+  const decide = async (params) => {
+    const result = await tool.execute({ action: 'decide', moduleDir, userQuote: '就这样', ...params }, EXEC)
+    assert.equal(result.ok, true, result.text ?? result.reason)
+    return result
+  }
+  /** One numbered section of a task book, up to the next one. */
+  const sectionOf = (text, number) => {
+    const rest = text.slice(text.indexOf(`## ${number}. `))
+    const end = rest.indexOf(`\n## ${number + 1}. `)
+    return end < 0 ? rest : rest.slice(0, end)
+  }
+  await decide({ kind: 'goal', text: '把状态文件读写做出来', reason: '先有状态才有流程' })
+  const constraint = await decide({ kind: 'constraint', text: '不许动 src/legacy.js', reason: '用户自己改过这个文件' })
+  // The replacement names another Slice, so on this one the constraint is still in force.
+  const scoped = await decide({
+    kind: 'other', text: '硬约束只对另一片生效', reason: '这一片的约束不动', replaces: constraint.id, affects: ['S02']
+  })
+
+  const started = await tool.execute({ action: 'slice-start', moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  const book = await readFile(started.taskBookPath, 'utf8')
+  const contract = sectionOf(book, 3)
+  const decisions = sectionOf(book, 4)
+  // Section 3 lists every decision of the module, but a replacement note is a claim about this Slice: the
+  // same book must never call the constraint replaced above and require it below.
+  assert.ok(contract.includes(`- ${constraint.id}：不许动 src/legacy.js`), contract)
+  assert.equal(contract.includes('（已被 '), false, contract)
+  assert.equal(contract.includes(`（替换 ${constraint.id}）`), false, contract)
+  assert.ok(decisions.includes(
+    `- ${constraint.id}（硬约束）：不许动 src/legacy.js — 理由：用户自己改过这个文件`
+  ), decisions)
+  assert.equal(decisions.includes('不要执行'), false, decisions)
+
+  // On the Slice the replacement does name, the two sections agree that the constraint is gone.
+  const module = await readModule(moduleDir)
+  const second = designerPrompt({
+    module,
+    slice: module.slices.find((slice) => slice.id === 'S02'),
+    pluginRoot: PLUGIN_ROOT,
+    sliceDir: join(moduleDir, 'slices', 'S02')
+  })
+  const secondContract = sectionOf(second, 3)
+  const secondDecisions = sectionOf(second, 4)
+  assert.ok(secondContract.includes(`（已被 ${scoped.id} 替换）`), secondContract)
+  assert.ok(secondContract.includes(`（替换 ${constraint.id}）`), secondContract)
+  assert.equal(secondDecisions.includes(`- ${constraint.id}：不许动 src/legacy.js`), false, secondDecisions)
+  assert.ok(secondDecisions.includes(`已被 ${scoped.id} 替换，不要执行。`), secondDecisions)
 })

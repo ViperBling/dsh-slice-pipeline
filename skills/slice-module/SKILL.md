@@ -29,7 +29,7 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 
 ## 每个 Slice：固定顺序
 
-1. `slice-start`：插件建好任务链（设计稿 → 实现 → 审查）、写出 Designer 任务书。把返回的派发消息原样交给 `dispatchHint.tool` 指定的工具实例（按 `subagent_<角色>` 约定自动找，找不到才是 `subagent`）。
+1. `slice-start`：插件建好任务链（设计稿 → 实现 → 审查）、写出 Designer 任务书。想先和用户看本片六个类别的覆盖情况，就先带 `preview: true` 调一次（只算覆盖，不写任务书、不改状态、不扣派发次数），缺哪类用 `decide` 补录，再正式开工。把返回的派发消息原样交给 `dispatchHint.tool` 指定的工具实例。
 2. Designer 交回后 `design-ingest`：插件校验设计稿，把需要用户决定的问题列出来。
 3. 和用户逐条讨论；用户确认后 `design-confirm`（可带新决定列表和用户原话；风险是 high 时还必须带 `highRiskConfirmed: true`）。插件拍基线快照、写出 Tasker 任务书。
 4. 把任务书派给 Tasker。Tasker 交回后 `check`：插件生成 patch、做机器检查、跑编译和测试。
@@ -39,7 +39,7 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 
 ## 怎么派发
 
-- 派发类动作会返回 `taskBookPath`、`sha12`、`dispatchMessage`，可能还有 `dispatchHint`（该调用哪个工具实例：角色对应自动找到的子智能体工具实例 `subagent_<角色>`，设置里可覆盖；模型由实例的 `agentOptions` 决定，它点名的模型只是设置里的声明）。`dispatchMessage` **原样**交给 `dispatchHint.tool`（按约定找不到实例才是 `subagent`）；不要复制任务书全文、不要改写。
+- 派发类动作会返回 `taskBookPath`、`sha12`、`dispatchMessage`，可能还有 `dispatchHint`（该调用哪个工具实例：设置里 `subagentTools` 指定，否则按 `subagent_<角色>` 约定自动找，都没有才是 `subagent`）。这个实例支持按次选模型、且这条路由在当前会话允许时，照 `dispatchHint.example` 传有效路由和推理档位；否则以该实例的 `agentOptions` 为准（回落 `subagent` 时继承父会话模型）。两处不一致时以实际生效的为准，报告里如实写；被拒就停下说明，不要换模型。`dispatchMessage` **原样**交给 `dispatchHint.tool`；不要复制任务书全文、不要改写。
 - 派发完就结束这一轮，子智能体完成会以新回合通知你。**不要用 `wait_agent` 等子智能体**（它只等用户插话）。
 - 补信息、修复轮都用 `send_message` 发给同一个子智能体；修复轮不要重新 `subagent` 同名。
 - Designer 和 Reviewer 派出后，按 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）到点用 `send_message` 问一下进展。

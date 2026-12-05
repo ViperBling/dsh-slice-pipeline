@@ -2,7 +2,7 @@
 
 > 读者：模块流程里的 Lead。每个动作一个三级标题，下面四行：什么时候调、必填参数、返回什么、下一步。
 > 所有动作都由 Lead 调用，子智能体不调用。每个动作第一个参数是模块目录，按这个顺序定位：`moduleDir`（绝对路径）最高；其次是 `module`（模块名）加 `projectRoot`（项目目录的绝对路径，模块默认就建在 `<项目仓库真实 git 顶层>/AIOut/<模块名>`，`init` 不传 `projectRoot` 时取主工作区的根目录）；最后才是 `module` 加插件设置里的备用模块根目录（`aiOutRoot`，默认空，只在模块不在任何仓库里时成立）。都定不下来就直接报错，并说明可以补哪个参数。`moduleDir` 和 `module` 都传时以 `moduleDir` 为准，两者指的不是同一个模块会直接报错。
-> 动作成功返回 `{ ok: true, action, text, … }`；`text` 是给 Lead 看的中文摘要。需要用户决定才能继续时返回 `{ ok: false, needsUser: true, reason, text }`；交回 Tasker 修改时返回 `{ ok: false, sendBack: true, … }`。
+> 动作成功返回 `{ ok: true, action, text, … }`；`text` 是给 Lead 看的中文摘要。**判断成功还是失败只看 `ok`，判断要不要回去和用户谈只看 `needsUser`**：阻塞式是 `{ ok: false, needsUser: true, reason, text }`，动作没做成、要用户处理或决定才能继续；不阻塞式是 `{ ok: true, needsUser: true, … }`，动作本身照常完成，只是有件事得先和用户聊（`reason` 可能不带）。交回 Tasker 修改时返回 `{ ok: false, sendBack: true, … }`。
 > 有交接的动作在返回里带 `handoff`：`{ role, artifactPath, sha12, schemaVersion: 1 }`——`role` 是这一步谁交的（`designer` / `tasker` / `reviewer` / `lead`），`artifactPath` 是产物文件的绝对路径，`sha12` 是那个文件字节 SHA-256 的前 12 位。预算停下、后台检查和设计被豁免时是 `null`；`init`、`status`、`decide` 这类不做交接的动作不带这个字段。
 > `design-confirm` 和 `check` 还会看一眼同一个模块根目录下、指向同一个工作区的其他模块：有 Slice 改过同一批文件时，返回 `otherModules` 并在 `text` 里加一行提醒。这只是提醒，不拦动作、不算检查失败；读不了的模块目录会进 `otherModulesSkipped`，不会让动作失败。
 > Git 工作区的仓库里可能同时躺着模块目录（`<仓库顶层>/AIOut/<模块名>`）。快照会把仓库里认出来的模块目录整段排除在外，免得模块自己的文件进产品 patch：只看真实 `AIOut` 下的一级目录，目录本身必须是真目录（不是链接）、名字合法、`module.json` 能读出来、里面记的模块名和目录名一致、工作区就是本仓库顶层；不满足的目录不算模块，也不参与排除。这件事不看 `.gitignore`：忽略规则只是前提，排除名单来自目录识别本身。写父目录范围（例如 `AIOut/`）照常包含它下面真正的产品文件；范围或交付清单里点名模块自己的路径会直接报错。
@@ -24,7 +24,13 @@
 ### `decide`
 
 - 什么时候调：用户确认一条决定后；审查发现要改契约、用户拍板后也用它记录。
-- 必填参数：`moduleDir`（或 `module`）、`text`（决定原文，一字不改）、`reason`、`userQuote`（用户原话）；可选 `affects`（影响哪些 Slice）、`replaces`（替换哪条旧决定）、`leakExceptions`（允许出现在代码里的写法，每条不能是编号本身）、`waiveDesign`（`true` 打开模块级设计豁免、`false` 撤销，两种都要带 `userQuote`）。
+- 必填参数：`moduleDir`（或 `module`）、`text`（决定原文，一字不改）、`reason`、`userQuote`（用户原话）；可选 `kind`（决定类别，取值见下）、`affects`（影响哪些 Slice）、`replaces`（替换哪条旧决定）、`leakExceptions`（允许出现在代码里的写法，每条不能是编号本身）、`waiveDesign`（`true` 打开模块级设计豁免、`false` 撤销，两种都要带 `userQuote`）。
+- `kind` 的七种取值：`goal`（目标：这次要做成什么）、`non-goal`（非目标：这次明确不做什么）、`acceptance`（验收：怎么判断做完了）、`constraint`（硬约束：必须遵守的限制，例如接口、文件放置、兼容范围）、`edge-case`（边界情况：边界输入、失败和出错时怎么办）、`scope`（范围：会改到哪些目录、文件、调用方）、`other`（其他：不属于上面几类的记录）。
+- 覆盖检查：必需类别是 `goal`、`non-goal`、`acceptance`、`constraint`，四类都有决定才算问全；`edge-case` 和 `scope` 是建议类别，缺了不进 `missing`；`other` 只作记录，不算必需类别，也不进覆盖表。同一个类别可以记多条。
+- 覆盖统计算哪些决定：判定某一片的覆盖时，算的是不带 `affects` 的模块级决定，加上 `affects` 里点名这一片的决定；`slice-start` 返回的 `alignment` 和 `alignmentTable` 按这个规则算。
+- `replaces` 的生效范围：新记的这条决定用 `replaces` 点名一条旧决定后，旧决定按**新这条决定的 `affects`** 作废——新这条不带 `affects`（模块级）就在任何 Slice 上作废它；新这条的 `affects` 点名了某几片，就只在那几片作废，别的 Slice 照旧算它。作废只改统计和任务书的口径，旧决定仍留在 `module.json` 里、编号和原文照常显示。
+- 作废的决定不再算覆盖、也不再要求落实：`slice-start` 的 `alignment` 和 `alignmentTable` 只认有效决定（被作废的那条既不算覆盖，也不进 `unclassified`），Designer 任务书也只把有效决定列成要逐条落实的；被作废的那条单独放进任务书里「历史（已作废，不要执行）」一小节，只留编号、类别和一句「已被 Dxx 替换，不要执行」。
+- 旧数据：以前记的决定没有 `kind`，照常读、照常显示编号和原文，但不参与覆盖统计（类别未知）。要补类别就再调一次 `decide` 记一条带 `kind` 的新决定，不要改旧记录。
 - 返回什么：新的 D 编号、`revision`、`waiver`（豁免编号 `W01`……、是否生效、由哪条决定打开或撤销）；正在设计或设计好还没确认的 Slice 会被标成设计稿过期。
 - 豁免这条决定本身也记档案：打开时写进 `module.waiver`，旧的那条进 `module.waiverHistory`；撤销只把当前那条标成已撤销并记下撤销它的决定，已经豁免过的 Slice 保留原记录（豁免编号 `W01` 起，接着往后排）。
 - 下一步：`status` 看下一步；被标过期的 Slice 重新 `slice-start`，让 Designer 更新设计稿。
@@ -46,8 +52,11 @@
 ### `slice-start`
 
 - 什么时候调：用户说"做 S03"；设计稿过期或设计稿要求拆分时，也用它重新派 Designer。
-- 必填参数：`moduleDir`（或 `module`）、`sliceId`；需要从 Lead 会话调用（要拿任务板和团队状态）。可选 `waiveDesign`（`true` 时跳过 Designer 派发，必须同时带 `userQuote`；模块级豁免已经打开时可以不带原话。模块级豁免生效时对单片传 `false`，这一片照常派 Designer，旧的 `slice.waiver` 归档进 `waiverHistory`）。
-- 返回什么：`taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint`、`handoff`（`role` 是 `designer`，指向这次的设计任务书）、设计稿任务编号、`convergenceReminderMinutes`、`waiver`（没走豁免、照常派 Designer 时是 `null`）；依赖没交付会直接报错，团队模式、工具或映射实例有问题时返回 `needsUser`，P4 工作区没有允许的代码扩展名时也返回 `needsUser`（这时不派 Designer）。
+- 必填参数：`moduleDir`（或 `module`）、`sliceId`；需要从 Lead 会话调用（要拿任务板和团队状态）。可选 `preview`（布尔；`true` 时只算本片各类别的覆盖情况，不写任务书、不改状态、不扣派发次数）和 `waiveDesign`（`true` 时跳过 Designer 派发，必须同时带 `userQuote`；模块级豁免已经打开时可以不带原话。模块级豁免生效时对单片传 `false`，这一片照常派 Designer，旧的 `slice.waiver` 归档进 `waiverHistory`）。
+- 返回什么：`taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint`、`handoff`（`role` 是 `designer`，指向这次的设计任务书）、设计稿任务编号、`convergenceReminderMinutes`、`waiver`（没走豁免、照常派 Designer 时是 `null`）；依赖没交付会直接报错，团队模式、工具或映射实例有问题时返回 `needsUser`，P4 工作区没有允许的代码扩展名时也返回 `needsUser`（这时不派 Designer）。还会带本片六个类别的覆盖情况：`alignment`（`covered` 是已覆盖的类别和决定编号，`missing` 是还缺的必需类别，`unclassified` 是没进覆盖的那几条）和 `alignmentTable`（6 行 Markdown 表，列是类别、对应编号和一句话摘要）。
+- `alignment` 三个字段怎么读：`covered` **只统计六类**（`goal` / `non-goal` / `acceptance` / `constraint` / `edge-case` / `scope`），和 `alignmentTable` 的六行一一对应；`missing` 只列必需的四类里还缺的。`kind` 传的是 `other`、或者当初压根没传 `kind` 的决定**不算覆盖**，改放在 `unclassified` 里，形状是 `{ other: ['D06'], none: ['D07'] }`（记成 `other` 的进 `other`，没记类别的进 `none`）。这几条不进六行表，但不会被悄悄吞掉：返回文字里单独有一行点出它们——「另有 other N 条（编号），没有分类 N 条（编号）：它们不算覆盖，也不进上面的表」，用来分清「还没讨论」和「讨论过、但记的类别不在上面这六类里」。被 `replaces` 作废的决定两边都不出现。
+- 缺类别时怎么办：`alignment.missing` 不为空时返回里带 `needsUser`，返回文字里点出缺哪几类。这不是失败：任务书照常写，派发照常能进行。但派之前你要先把 `alignmentTable` 拿给用户，缺哪类问哪类；用户答完用 `decide` 带对应的 `kind` 记一条，不要自己补，也不要用 `other` 凑覆盖。`edge-case` 和 `scope` 是建议类别，缺了不进 `missing`，用户说这回定不下来时可以留空。
+- 只读预览：带 `preview: true` 时只算本片各类别的覆盖情况，返回 `alignment` 和 `alignmentTable`（`alignment` 同样带 `unclassified`；缺必需类别时还带 `needsUser: true`），不写任务书、不改状态、不扣派发次数。推荐流程是：先用 `preview: true` 调一次，把 `alignmentTable` 给用户看，缺哪类用 `decide` 带对应的 `kind` 补录，再不带 `preview` 调一次 `slice-start` 正式开工。
 - 设计被豁免时返回什么：`waived: true`、`dispatched: false`、`waiver`（逐片原话还是引用哪条模块级豁免）、`designPaths`（`design.md` 和 `design.json` 的绝对路径）、`designTemplate`（`design.json` 的最小模板）、`designMdTemplate`（`design.md` 的最小模板），`handoff` 和任务书都是 `null`；没派子智能体、没写任务书，也不占派发次数。
 - 豁免后怎么办：把 `designTemplate` / `designMdTemplate` 填成真实范围，写到 `designPaths` 指的那两个文件，再 `design-ingest` 交回来（回执的 `role` 写 `lead`）。基线、检查和审查照常走，`design-confirm` 不能省。
 - Designer 开着外部 CLI 时：返回里还有 `externalDispatch`（`cli` 和一份 `args`），这时没有内置的派发消息和 `send_message` 提示。把 `args` 原样交给 `external_agent_run`，成功后再用返回的 `resultPath` 调 `design-ingest`。任务书写在 `<sliceDir>/external-dispatch/<派发编号>/external/` 下，路径、指纹、角色、Schema 和 `sliceDispatch` 都由插件登记，改动会在启动前被拒；同一次派发只能执行一次，重新派发会生成新编号并让旧编号作废。
@@ -90,7 +99,7 @@
 
 - 什么时候调：`check` 通过后，要派 Reviewer 时；第 2 轮起可传 `full: true` 强制全量复审。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`；可选 `full`（布尔）。
-- 返回什么：审查材料包路径、`taskBookPath`、`sha12`、`handoff`（`role` 是 `reviewer`，指向本轮任务书）、`codeReview`（`{ reviewPath }`，内置 Reviewer 要写的审查结果文件）、`dispatchMessage`、`dispatchHint`、`resultPath`、本轮审查的档位、`convergenceReminderMinutes`、审查范围（全量还是只看增量）和原因；`dispatchHint` 的工具按 `subagent_reviewer` 约定自动找（设置里 `subagentTools.reviewer` 可覆盖，都没有才是 `subagent`）；它里面的模型和推理档位来自插件设置里该档位的配置，留空时跟 reviewer 角色。这些只是声明，实际以自动找到的实例的 `agentOptions` 为准。Reviewer 开着外部 CLI 时改给 `externalDispatch`（`cli` 和 `args`）、`codeReview` 是 `null`，把 `args` 原样交给 `external_agent_run`，返回的 `resultPath` 再交给 `review-ingest`。外部审查用完整模型 id，不传内置的推理档位和分档模型。任务书里还带用户设定的审查标准绝对路径（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就在任务书里标注"缺失，请报告这个路径"，让 Reviewer 报给你），以及代码编写标准 `docs/coding/standard.md` 的绝对路径——判架构、性能和交付纪律时以它为准。
+- 返回什么：审查材料包路径、`taskBookPath`、`sha12`、`handoff`（`role` 是 `reviewer`，指向本轮任务书）、`codeReview`（`{ reviewPath }`，内置 Reviewer 要写的审查结果文件）、`dispatchMessage`、`dispatchHint`、`resultPath`、本轮审查的档位、`convergenceReminderMinutes`、审查范围（全量还是只看增量）和原因；`dispatchHint` 的工具按 `subagent_reviewer` 约定自动找（设置里 `subagentTools.reviewer` 可覆盖，都没有才是 `subagent`）；它里面的模型和推理档位来自插件设置里该档位的配置，`route` / `effort` 留空时才跟 reviewer 角色，这一档的路由同时用于返回文字里的摘要和 `dispatchHint`，两处说的是同一个模型。那个工具实例支持按次选模型、且这条路由在当前会话允许时，就把有效路由和推理档位作为参数传下去；否则以该实例的 `agentOptions` 为准（回落普通 `subagent` 时继承父会话模型）。被拒时停下说明，让用户去 profile 的 `subagent-model-selection-settings.config.allowedModels` 确认这条路由或新开一个会话，不要换成别的模型。Reviewer 开着外部 CLI 时改给 `externalDispatch`（`cli` 和 `args`）、`codeReview` 是 `null`，把 `args` 原样交给 `external_agent_run`，返回的 `resultPath` 再交给 `review-ingest`。外部审查用完整模型 id，不传内置的推理档位和分档模型。任务书里还带用户设定的审查标准绝对路径（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就在任务书里标注"缺失，请报告这个路径"，让 Reviewer 报给你），以及代码编写标准 `docs/coding/standard.md` 的绝对路径——判架构、性能和交付纪律时以它为准。
 - 审查停在 `reviewing`、这一轮还没收到结果时，可以再调一次 `review-render` 重派：沿用原来的段、轮次、材料包和团队任务，只换新的派发编号和任务书，返回 `redispatch: true`，每次占一次派发预算。代码或检查变了要先重新 `check`，不能跳过检查重派。
 - 下一步：内置 Reviewer 就把 `dispatchMessage` 原样交给 `dispatchHint.tool` 指定的工具实例（按约定找不到实例时才是 `subagent`）；Reviewer 交回后调用 `review-ingest`。
 
@@ -100,14 +109,15 @@
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`，以及审查结果文件——以下三选一：`resultPath`（审查结果 JSON 的绝对路径）、`codeReview`（`{ reviewPath, sha12? }`，审查结果文件的另一个名字，带了指纹就要和磁盘字节一致）、`receipt`（Reviewer 交回的 JSON 回执，路径取里面的 `artifactPath`，`role` 要是 `reviewer`）。`resultPath`、`codeReview.reviewPath`、`receipt.artifactPath` 是同一份文件的三个名字：任选一个就够，也可以同时传；同时传两个以上必须指向同一个文件，指向不同文件会被拒绝。
 - 返回什么：各级问题数量、问题编号、`handoff`（通过时 `role` 是 `reviewer`、指向这轮结果文件；开修复轮时 `role` 是 `tasker`、指向修复任务书）、下一步（开修复轮、进入报告、还是停下等用户）；有 🔴 或必须修时给修复清单，开修复轮时另给 `findingsPath`、`findingsSha12`（这轮修复清单和它的指纹）和 `implPath`（Tasker 应该写的交付文件）。
 - 外部审查还要求：`resultPath` 必须是当前这次派发成功返回的那个文件，同一个目录同一个文件名，不接受复制件、子目录副本、链接或旧的 `results/` 文件；发起这次派发的会话没变才收，换了会话要重新 `review-render`。插件核对派发编号、任务书指纹、宿主写的收件凭据、当前段和轮次，并检查工作区是否还和最后一次检查一致。核对通过后走同一套问题校验和分类，结论、计数、修复轮、下一段和任务板都按原规则处理；不通过就什么都不写。团队任务没标上时返回里写明原因，再调用一次 `review-ingest` 只补办那个任务。
-- 下一步：要修就把修复任务书用 `send_message` 发给同一个 Tasker（外部审查也一样，修复不走外部 CLI）；通过就调用 `report`；需要用户决定时写明原因。
+- 下一步：收件后先逐条核实再决定修不修——把每条结论回到代码（必要时回到宿主源码）证实现象、影响和等级，三条出路是属实要修 / 属实但等级要降 / 不成立驳回；核实结论先交用户看，认可后再动手（细则见 `docs/module/lead-guide.md` 第 6 节）。有 🔴 或必须修项时，收件这一步已经当场开了修复轮：修复清单和修复任务书写好、扣一次派发次数、Slice 置为 `fixing`，不用你再调别的动作。要驳回的结论也随这条修复消息一起交给 Tasker——在消息里写明「这条不成立、依据是什么」，让它在交付文件的 `replies` 里答复 `refuted` 并附代码位置或命令输出（`refuted` 的 `evidence` 不能为空，否则检查不通过）；进了 `fixing` 之后不能改用 `resolve` 的 `issueOutcomes` 驳回。要修就把修复任务书用 `send_message` 发给同一个 Tasker（外部审查也一样，修复不走外部 CLI）；通过就调用 `report`；需要用户决定时写明原因。
 
 ### `resolve`
 
-- 什么时候调：Slice 停在"等你决定"、用户给出处理意见后。
-- 必填参数：`moduleDir`（或 `module`）、`sliceId`、`userQuote`；可选 `issueOutcomes`（`[{ id, outcome }]`，`outcome` 是 `fix` / `user-rejected` / `backlog`）、`addFixRounds`、`addDispatches`（非负整数，给这个 Slice 加预算）。
+- 什么时候调：Slice 停在"等你决定"（`blocked`）、用户给出处理意见后。它只在 Slice 停下时可用：没停下时会直接拒绝，原话是"现在的状态是……，处理停下只用于等你决定的 Slice"。所以修复轮已经开起来（Slice 是 `fixing`）时，要驳回的问题不走这里，走修复任务书里的 `refuted`（见 `review-ingest`）。
+- 必填参数：`moduleDir`（或 `module`）、`sliceId`、`userQuote`；可选 `issueOutcomes`（`[{ id, outcome }]`，`outcome` 三选一：`fix` 要修，`user-rejected` 用户否决这条，`backlog` 转进模块待办；后两种都把问题关掉，`backlog` 另外记一条待办）、`addFixRounds`、`addDispatches`（非负整数，给这个 Slice 加预算）。
 - 返回什么：解除停下后的状态，以及下一步（继续修、进入报告、或者再次停下并说明原因）；开修复轮时给 `findingsPath`、`findingsSha12`、`implPath` 和 `handoff`（`role` 是 `tasker`、指向修复任务书）。依赖的 Slice 被 `revert` 退回时，下游的停下也用 `resolve` 解除，状态回到退回前的样子。
 - 审查重派把派发预算用完的停下另算：它标着这一轮没有收到结果，`resolve` 加完次数后只把状态放回 `reviewing` 并提示 `review-render`，不动审查记录、问题数量和计数。
+- `scope`、`contract` 两类停下不能用它：`scope` 停下（改到了范围外的路径）先用 `scope-add` 把路径补进范围，`contract` 停下（要改契约）先用 `decide` 记下用户的决定；`issueOutcomes` 只处理审查相关的停下（争议、修满轮次、派发预算）。
 - 下一步：按返回的下一步继续，多半是 `send_message` 给 Tasker 或 `report`。
 
 ### `report`

@@ -31,7 +31,7 @@ import { renderIncrementPackage, renderReviewPackage } from '../lib/slice-module
 import { designTaskBookPathOf } from '../lib/slice-module/slice-actions.js'
 import {
   designerPrompt, dispatchHint, externalDesignerPrompt, externalReviewerPrompt, fixPrompt, reviewerPrompt,
-  resolveRoleTool, taskerPrompt
+  resolveRoleTool, taskerPrompt, toolSupportsModelSelection
 } from '../lib/slice-module/taskbook.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
@@ -914,6 +914,67 @@ test('a role mapped to a pinned subagent instance names that instance and no mod
   assert.ok(!unsetRoute.example.includes('这里声明的是'), unsetRoute.example)
   assert.ok(!unsetRoute.example.includes('以实例为准'), unsetRoute.example)
   for (const rejected of REJECTED_PARAMS) assert.ok(!unsetRoute.example.includes(rejected), unsetRoute.example)
+})
+
+/** A tool table whose one subagent instance declares exactly the parameter properties it is given. */
+const modelToolTableOf = (properties) => ({
+  get: (name) => (name === 'subagent_designer' ? { parameters: { type: 'object', properties } } : undefined)
+})
+
+test('a tool that takes the model per call carries the role route and the instance decides it otherwise', () => {
+  const config = {
+    ...CONFIG,
+    roles: { ...CONFIG.roles, designer: 'codex/gpt-6.2-sol' },
+    reasoningEfforts: { ...CONFIG.reasoningEfforts, designer: 'xhigh' },
+    subagentTools: { designer: 'subagent_designer' }
+  }
+  // The three parameters a newer host declares once its `modelSelection` option is on.
+  const perCall = dispatchHint({
+    config,
+    role: 'designer',
+    name: 'designer-demo',
+    tools: modelToolTableOf({
+      prompt: { type: 'string' },
+      provider: { type: 'string' },
+      model: { type: 'string' },
+      reasoning_effort: { type: 'string' }
+    })
+  })
+  // The settings are the dispatch itself, so the example carries the route and the effort.
+  assert.equal(perCall.modelSelection, true)
+  assert.ok(perCall.example.startsWith("subagent_designer({ name: 'designer-demo',"), perCall.example)
+  for (const carried of ["provider: 'codex'", "model: 'gpt-6.2-sol'", "reasoning_effort: 'xhigh'"]) {
+    assert.ok(perCall.example.includes(carried), perCall.example)
+  }
+  // Handing the route down is not a promise that the host accepts it: the session allow list is a
+  // snapshot, so the sentence has to carry the same precondition the dispatch note states, and no
+  // unconditional "takes effect by itself" claim.
+  assert.ok(
+    perCall.example.includes('按设置里的角色路由派发（codex/gpt-6.2-sol，档位 xhigh），把这条路由按次传给工具实例：'),
+    perCall.example
+  )
+  assert.ok(
+    perCall.example.includes('前提是实例支持按次选模型、且这条路由在当前会话允许；被拒就停下说明，不要换成别的模型。'),
+    perCall.example
+  )
+  assert.equal(perCall.example.includes('即可生效'), false, perCall.example)
+  // A flat author-facing parameter table is read the same way, so the probe does not depend on the
+  // JSON Schema wrapper one host version happens to use.
+  const flat = { get: () => ({ _def: { parameters: { provider: {}, model: {}, reasoning_effort: {} } } }) }
+  assert.equal(toolSupportsModelSelection(flat, 'subagent', null), true)
+
+  // The same instance without those parameters decides the model itself: the example must stay free of
+  // model parameters and the wording has to say the instance wins.
+  const instanceDecides = dispatchHint({
+    config,
+    role: 'designer',
+    name: 'designer-demo',
+    tools: modelToolTableOf({ prompt: { type: 'string' } })
+  })
+  assert.equal(instanceDecides.modelSelection, false)
+  for (const rejected of REJECTED_PARAMS) assert.ok(!instanceDecides.example.includes(rejected), instanceDecides.example)
+  assert.ok(instanceDecides.example.includes('这个实例的模型由 profile 里它的 `agentOptions` 决定'), instanceDecides.example)
+  assert.ok(instanceDecides.example.includes('不要再传 provider / model'), instanceDecides.example)
 })
 
 test('an unconfigured role uses the convention instance and falls back only when it is invisible', () => {

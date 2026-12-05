@@ -43,7 +43,7 @@ flowchart TB
 - **团队是默认工作方式**：Lead 派 Designer / Tasker / Reviewer，任务写在团队任务板上。团队模式没开时，插件在派发类动作里以 Lead 身份自动打开，并在返回文字里注明；只有自动打开失败才停下提示用户。
 - **Lead 不改代码**：Lead 只讨论、调用 `slice_module` 记录决定和状态、派发子智能体、看检查结果。代码只由 Tasker 改，设计稿和报告由子智能体写。
 - **证据由插件产生**：编译和测试命令由插件运行，记录命令、退出码和日志；Agent 自述不算证据。
-- **审查分档**：按每个 Slice 的侧重选 high / standard / light，每档的模型和推理档位在设置里配；这些只是声明，真正跑哪个模型由 `subagentTools` 映射到的工具实例的 `agentOptions` 决定。
+- **审查分档**：按每个 Slice 的侧重选 high / standard / light，每档的模型和推理档位在设置里配；派发用的工具实例支持按次选模型、且这条路由在当前会话允许时照原样传下去，否则由该实例的 `agentOptions` 决定。
 - **预算**：每个 Slice 默认最多修 2 轮、最多派发 10 次，到上限就停下问用户。
 
 ## 安装
@@ -84,10 +84,10 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 
 | 设置 | 默认值 | 作用 |
 | :--- | :--- | :--- |
-| `roles.<角色>` | `deepseek-official/deepseek-flash` | 各角色该用什么模型的声明；实际以映射实例的 `agentOptions` 为准 |
-| `subagentTools.<角色>` | 空 | 可选覆盖：`designer` / `task` / `reviewer` 各派往哪个子智能体工具实例；留空时按 `subagent_<角色>` 约定自动找，找不到才用普通 subagent（继承父会话模型）；模型都由实例的 `agentOptions` 决定 |
-| `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认 |
-| `reviewTiers.<档位>.route` | 空 | 该审查档位该用哪个模型的声明；空 = 跟随 reviewer 角色，实际以映射实例的 `agentOptions` 为准 |
+| `roles.<角色>` | `deepseek-official/deepseek-flash` | 各角色该用的模型路由；派发用的工具实例支持按次选模型、且这条路由在当前会话允许时照原样传下去，否则以该实例的 `agentOptions` 为准 |
+| `subagentTools.<角色>` | 空 | 可选覆盖：`designer` / `task` / `reviewer` 各派往哪个子智能体工具实例；留空时按 `subagent_<角色>` 约定自动找，找不到才用普通 subagent（继承父会话模型） |
+| `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认；只在按次选模型、且会话允许那条路由时传下去 |
+| `reviewTiers.<档位>.route` | 空 | 该审查档位该用的模型；空 = 跟随 reviewer 角色，`review-render` 把它同时用于派发摘要和派发参数，能不能真传下去取决于实例是否按次选模型以及当前会话的白名单 |
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
 | `aiOutRoot` | 空 | 备用模块根目录（`~/` 表示用户主目录）；模块默认建在项目自己的仓库里，这里只给不在任何仓库里的模块用 |
 | `focusDir` | 空 | 用户自己的侧重文件目录 |
@@ -111,12 +111,13 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 ### 生效方式
 
 - 设置保存后，下一次调用 `slice_module` 就按新值执行，不需要重启。
+- 模型路由例外：会话白名单是会话创建时的快照，新路由不在里面时要新开一个会话，宿主会直接拒绝不在白名单里的路由。
 - 修改 `lib/` 或 `cordis.patch.yml` 后，需要完整重启 Desktop / dsh-tui。
 - 修改 `docs/` 或 `SKILL.md` 后，下一次 Skill 加载或新会话生效。
 
 ## 使用
 
-前置条件：目标 profile 启用插件；配置好模型路由，并按约定命名各角色的子智能体实例（`subagent_designer` / `subagent_task` / `subagent_reviewer`，provider/model 写在实例的 `agentOptions` 里）即可自动生效，名字不按约定时才需要写 `subagentTools`；工作区是 Git 仓库或 P4 工作区（一个模块可以有 1 到 4 个）；本机有 `git`，P4 工作区还需要本机 `p4` 命令和可用的子智能体工具。
+前置条件：目标 profile 启用插件；配置好模型路由，并按约定命名各角色的子智能体实例（`subagent_designer` / `subagent_task` / `subagent_reviewer`）即可自动生效，名字不按约定时才需要写 `subagentTools`；模型要么写在这些实例的 `agentOptions` 里，要么让实例接受按次传 `provider` / `model` / `reasoning_effort` 且这条路由在当前会话的白名单里；工作区是 Git 仓库或 P4 工作区（一个模块可以有 1 到 4 个）；本机有 `git`，P4 工作区还需要本机 `p4` 命令和可用的子智能体工具。
 
 1. 用户说"开个模块"或"接着做某个模块"，加载 `slice-module`。
 2. 新会话先调 `slice_module` 的 `status` 看状态和下一步；新模块从 `init` 开始。
@@ -129,8 +130,8 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 
 1. 在新机器安装同一版本的 `dsh-slice-pipeline`。
 2. 先备份新机器上已有的 `~/.dsh/AGENTS.md`（如果有），再用本包的 `docs/global-agents-entry.md` 全文替换它（Windows：`C:\Users\<你>\.dsh\AGENTS.md`），作为全局轻量入口。
-3. 重新配置四个角色的 provider/model 和各档审查设置；模型路由与机器相关，不能照搬。这里的 `roles` 与 `reviewTiers` 只是声明，真正生效的模型来自第 4 步的实例。
-4. 在新机器 profile 里按约定注册各角色的子智能体实例：`subagent_designer` / `subagent_task` / `subagent_reviewer`，provider/model 写在实例的 `agentOptions` 里；名字就是约定名，插件会自动按角色找到它们，不用改设置。实例名不按约定时才需要把名字写进设置项 `subagentTools` 的 `designer` / `task` / `reviewer`。
+3. 重新配置四个角色的 provider/model 和各档审查设置；模型路由与机器相关，不能照搬。`roles` 与 `reviewTiers` 里的值能不能真的传下去，看第 4 步那个实例是否支持按次选模型、以及这条路由是否在当前会话的白名单里；不满足时以实例的 `agentOptions` 为准，需要时新开一个会话。
+4. 在新机器 profile 里按约定注册各角色的子智能体实例：`subagent_designer` / `subagent_task` / `subagent_reviewer`，模型写进实例的 `agentOptions`，或让实例接受按次传 `provider` / `model` / `reasoning_effort`；名字就是约定名，插件会自动按角色找到它们，不用改设置。实例名不按约定时才需要把名字写进设置项 `subagentTools` 的 `designer` / `task` / `reviewer`。
 5. 模块目录不需要集中搬：新模块默认建在各自项目里（`<仓库顶层>/AIOut/<模块名>`），老模块留在原地，调用时用 `moduleDir` 显式指过去；确实要把一批不在仓库里的老模块集中放，再在设置里填备用模块根目录 `aiOutRoot`。
 
 ## 回滚

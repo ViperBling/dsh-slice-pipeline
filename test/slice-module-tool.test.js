@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, readFile, rm } from 'node:fs/promises'
 import { join, sep } from 'node:path'
+import { renderModuleDoc } from '../lib/slice-module/module-doc.js'
 import { readModule } from '../lib/slice-module/store.js'
 import {
   ACTION_NAMES, SLICE_MODULE_TOOL, createSliceModuleTool, registerSliceModuleTool, sliceModuleToolStatus
@@ -207,6 +208,45 @@ test('decide marks affected designs stale and lifts a contract block', async (t)
     () => tool.execute({ action: 'decide', moduleDir, text: 'x', reason: 'y', userQuote: 'z', replaces: 'D09' }),
     (error) => String(error.message).includes('replaces 里的 D09 不存在')
   )
+})
+
+test('a decision without affects stales every design, a named one only its own Slices', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+  await tool.execute(initParams(moduleDir, repo))
+  const outlinePath = join(moduleDir, 'outline.json')
+  await writeJson(outlinePath, { slices: outlineSlices() })
+  await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath })
+  const loaded = await readModule(moduleDir)
+  for (const slice of loaded.slices) slice.status = 'designed'
+  await writeJson(join(moduleDir, 'module.json'), loaded)
+
+  // No `affects` means every Slice: a design ingested against the old contract is stale on all of them,
+  // and the ones nobody confirmed yet must not be confirmable on top of the new decision.
+  await tool.execute({ action: 'decide', moduleDir, text: '接口要保留', reason: '兼容旧调用', userQuote: '对' })
+  let updated = await readModule(moduleDir)
+  assert.deepEqual(updated.contract.decisions[0].affects, [])
+  assert.equal(updated.slices[0].designStale, true)
+  assert.equal(updated.slices[1].designStale, true)
+
+  // A contract stop is released only when the decision names the Slice: the module-wide path stays out,
+  // because resuming every stopped Slice on one decision is the risk this asymmetry buys safety from.
+  updated.slices[0].designStale = false
+  updated.slices[1].designStale = false
+  updated.slices[1].status = 'blocked'
+  updated.slices[1].blockedReason = { kind: 'contract', detail: '契约没写清' }
+  await writeJson(join(moduleDir, 'module.json'), updated)
+  await tool.execute({ action: 'decide', moduleDir, text: '只改第一片', reason: '第二片不受影响', userQuote: '对', affects: ['S01'] })
+  updated = await readModule(moduleDir)
+  assert.equal(updated.slices[0].designStale, true)
+  assert.equal(updated.slices[1].designStale, false)
+  assert.equal(updated.slices[1].status, 'blocked')
+  await tool.execute({ action: 'decide', moduleDir, text: '全模块再加一条', reason: '两片都要遵守', userQuote: '对' })
+  updated = await readModule(moduleDir)
+  assert.equal(updated.slices[1].status, 'blocked')
+  assert.deepEqual(updated.slices[1].blockedReason, { kind: 'contract', detail: '契约没写清' })
 })
 
 test('init rejects bad input with a precise reason', async (t) => {
@@ -600,4 +640,56 @@ test('a single git workspace keeps the old top-level error text and the old chec
   })
   assert.match(many.message, /workspaces\[1\]\.root 不是 git 仓库的顶层目录/)
   assert.ok(many.message.includes('这个工作区的根目录必须就是仓库顶层'))
+})
+
+test('a decision kind is stored and shows up in the status summary and module.md', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+  await tool.execute(initParams(moduleDir, repo))
+
+  const kinded = await tool.execute({
+    action: 'decide', moduleDir, kind: 'non-goal', text: '不做 P4 支持', reason: '这一轮只做 Git', userQuote: '只做 Git'
+  })
+  assert.equal(kinded.ok, true, kinded.text ?? kinded.reason)
+  // A caller that names no kind keeps working: the field is stored as an empty string.
+  const plain = await tool.execute({
+    action: 'decide', moduleDir, text: '验收看读写一致', reason: '用户这么说的', userQuote: '对'
+  })
+  assert.equal(plain.ok, true, plain.text ?? plain.reason)
+
+  const stored = await readModule(moduleDir)
+  assert.equal(stored.schemaVersion, 1)
+  assert.deepEqual(stored.contract.decisions.map((decision) => decision.kind), ['non-goal', ''])
+  // The answer names the number with the Chinese label; the numbers come from the module, so this
+  // file never spells one out.
+  const [kindedId, plainId] = stored.contract.decisions.map((decision) => decision.id)
+  assert.ok(kinded.text.includes(`${kindedId}（非目标）`), kinded.text)
+
+  const status = await tool.execute({ action: 'status', moduleDir })
+  assert.ok(status.text.includes('决定：D01（非目标）、D02'), status.text)
+
+  const doc = await readFile(join(moduleDir, 'module.md'), 'utf8')
+  assert.ok(doc.includes('| D01（非目标） | 不做 P4 支持 |'), doc)
+  // A decision with no kind prints the bare id, which is exactly how an older module renders.
+  assert.ok(doc.includes('| D02 | 验收看读写一致 |'), doc)
+
+  // A module written before kinds existed has no `kind` key at all; it still renders, without a label.
+  const oldModule = {
+    ...stored,
+    contract: {
+      ...stored.contract,
+      decisions: stored.contract.decisions.map(({ kind, ...rest }) => rest)
+    }
+  }
+  const oldDoc = renderModuleDoc(oldModule)
+  assert.ok(oldDoc.includes('| D01 | 不做 P4 支持 |'), oldDoc)
+  assert.equal(oldDoc.includes('D01（'), false, oldDoc)
+
+  // An unknown kind is refused instead of being stored as a label nobody can read.
+  await assert.rejects(
+    () => tool.execute({ action: 'decide', moduleDir, kind: 'nice-to-have', text: 'x', reason: 'y', userQuote: 'z' }),
+    /参数 kind 只能是/
+  )
 })

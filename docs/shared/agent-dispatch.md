@@ -21,11 +21,11 @@
 
 ## 派发协议
 
-1. **派发类动作返回任务书**：`slice-start`、`design-confirm`、`review-render` 返回 `taskBookPath`（任务书文件）、`sha12`（任务书正文 SHA-256 的前 12 位，用来确认子智能体读到的是同一份）、`dispatchMessage`（三行短消息）、`handoff`（这一步的交接记录，形状见下一节），可能还有 `dispatchHint`（该调用哪个 subagent 实例，以及这次派发声明的模型和档位，只用来说明文字）。
+1. **派发类动作返回任务书**：`slice-start`、`design-confirm`、`review-render` 返回 `taskBookPath`（任务书文件）、`sha12`（任务书正文 SHA-256 的前 12 位，用来确认子智能体读到的是同一份）、`dispatchMessage`（三行短消息）、`handoff`（这一步的交接记录，形状见下一节），可能还有 `dispatchHint`（该调用哪个 subagent 实例，以及这次派发的有效路由和推理档位；实例支持按次选模型、且这条路由在当前会话允许时，这两项会照 `example` 真的当参数传下去，不是只写着看看——怎么判断见下面「模型与推理档位」）。
 2. **派发**：调用 `dispatchHint.tool` 指的那个工具（没配实例时就是 `subagent`），`prompt` **原样用 `dispatchMessage`**；不要复制任务书全文——子智能体自己会 `read` 那个文件。名字按返回提示取（如 `designer-s03`、`tasker-s03`、`reviewer-s03-r1`）。
 3. **结束回合**：派发完就把本轮收尾（一句话说明在等谁），**不要紧接着 `wait_agent`**。子智能体完成会自动开新回合，届时再调用回收结果的动作用（`design-ingest`、`check`、`review-ingest`）。
 4. **中途补信息**：`send_message({ agent, message })` 后同样结束回合。运行中的子智能体在下一步收到；空闲的会被拉起来开新回合。
-5. **修复轮**：`review-ingest` 给出修复任务书后，用 `send_message` 发给**同一个** Tasker；不要重新 `subagent` 同名。
+5. **修复轮**：`review-ingest` 给出修复任务书后，不等于照着清单改——先按 `docs/module/lead-guide.md` 第 6 节逐条核实，结论给用户认可后再用 `send_message` 发给**同一个** Tasker；不要重新 `subagent` 同名。
 6. **要打断**：`interrupt_agent`；打断后要它继续做，仍用 `send_message`。
 
 任务书里还写明这一步要遵守的规范，给的都是解析后的绝对路径：
@@ -73,18 +73,21 @@ Lead 回收后至少抽查一处关键结论的源码，再把证据分成「事
 
 ## 模型与推理档位
 
-- 角色和档位来自插件设置：`roles`（default / designer / task / reviewer）和 `reasoningEfforts`。派发照抄 `dispatchHint` 的 `example`，不要自己拼参数。
-- 宿主 `subagent` 工具**不接受模型参数**：子会话的模型来自**这个工具实例注册时带的 `agentOptions`**，实例没配模型就继承父会话的模型。传 `provider` / `model` / `reasoning_effort` 不生效，还可能整次调用被拒。
-- 插件里的 `roles.*` 是「这个角色该用什么模型」的声明，不是能塞进调用的参数；落地方式是给每个角色注册一个带 `agentOptions` 的 subagent 实例。`dispatchHint` 按三步自动找工具：设置里显式写了 `subagentTools.<角色>` 就用它；没写就找工具表里可见的 `subagent_<角色>`；两者都没有才回落普通 `subagent`。返回里的 `tool` 就是该调用的工具，按约定命名实例就不需要配任何设置。
-- `dispatchHint` 里「这里声明的是 …」只是把设置里写的 `provider/model` 念一遍，**不代表实例真的跑这个模型**：两者不一致时以实例的 `agentOptions` 为准，报告里如实写实际模型；没有点名声明值的那句只讲实例，别替它补一个模型。
-- 设置里没写 `subagentTools.<角色>`、工具表里也没有按约定命名的 `subagent_<角色>` 时，才回落普通 `subagent`：这时子会话模型等于父会话的模型，报告里要如实写实际用的模型和档位，不要照抄 `roles.*`。
+- 每次派发先解析出这次用的工具实例：设置里的 `subagentTools.<角色>` 写了就用它，没写就找工具表里可见的 `subagent_<角色>`，两者都没有才回落普通 `subagent`。
+- 那个实例这次拿哪个模型，分三种情况，不要混成一种：
+  1. **实例不支持按次选模型**（工具里没有 `provider` / `model` / `reasoning_effort` 这三个参数），或者这次没解析出有效路由：不带模型参数，模型按该实例的 `agentOptions` 决定；回落到普通 `subagent` 时继承父会话模型。
+  2. **实例支持按次选模型、且这条路由在当前会话允许**：照 `dispatchHint.example` 把有效路由和推理档位作为参数传下去。有效路由是这次派发的路由（审查档位给了就用档位，没给才用角色设置），档位照同一条规则取。
+  3. **实例支持按次选模型，但宿主拒绝了这条路由**：宿主直接报错，**不会**降级到实例默认。这时停下说明原因，不自动重试、也不换一个模型接着派，让用户去 profile 的 `subagent-model-selection-settings.config.allowedModels` 确认这条路由，或者新开一个会话。
+- 「支持按次选模型」只说明工具声明了这三个参数（实例开了模型选择才会有），**不代表当前会话允许那条路由**：宿主会按会话白名单直接拒绝，原话是 `child LLM route "<provider>/<model>" is not allowed for this Session`。白名单是会话创建时的快照，之后不会追加。
+- 声明值和实际生效的不一致时，以实际生效的为准：报告里如实写模型和档位，不静默降档、也不静默换模型。`dispatchHint` 里「这里声明的是 …」只是把设置里写的 `provider/model` 念一遍，没有点名声明值的那句只讲实例，别替它补一个模型。
+- **审查按侧重分档**：每个 Slice 按侧重选 high / standard / light，每档用哪个模型和推理档位由设置里的 `reviewTiers` 决定；`route` 空着就用 reviewer 角色，`effort` 空着就用 reviewer 角色的推理档位。`review-render` 把这一档的路由同时交给派发摘要和 `dispatchHint`，两处说的是同一个模型。不要固定用某一个模型审查。
 - **Opus（`claude-opus-5-5`）只审查、不写代码**，也不承担修复；修复和实现用 task 角色。
-- **审查按侧重分档**：每个 Slice 按侧重选 high / standard / light，每档用哪个模型和推理档位由设置里的 `reviewTiers` 决定；`route` 空着就用 reviewer 角色，`effort` 空着就用 reviewer 角色的推理档位。档位的 `route` 和 `roles.*` 一样只是声明：`review-render` 把它传给派发提示，Reviewer 实例的模型仍由它的 `agentOptions` 决定，两者不一致时以实例为准。不要固定用某一个模型审查，也不要静默降档。
 - 缺 `subagent` / `send_message` / `list_agents`，或映射的实例不可见时，停下说明原因，不降级。
 
 ## 催促提醒（`convergenceReminderMinutes`）
 
 - 派出 Designer 或 Reviewer 后，按设置里的 `convergenceReminderMinutes`（默认 20 分钟，允许 0–60，0 关闭）到一个时间点用 `send_message` 问一下进展。
+- 这一问和审查者的交付方式是配成一对的：**进展由 Lead 来问，Reviewer 不主动推中途消息**。审查者只在全部核实项走完、结论定型后一次性交付，中途的进展、局部发现和初步判断都不发 `send_message`；Lead 的追问也只是催这一次完整交付，不是让它把半截结论拆开汇报。
 - 到点先用 `list_agents` 核对目标：`inactive` 不等于完成，要结合完成通知或结果产物判断；不要因为状态不明重复催促。
 - 目标仍在跑、又没有结论时，只补一条最重要的收尾要求，不复述任务书、不扩大范围；已有结论就要求立即按原格式交付。
 - 收到完成通知后取消还没触发的提醒；一个子智能体同时最多一个提醒。

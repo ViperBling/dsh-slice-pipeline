@@ -45,17 +45,86 @@ flowchart LR
 
 关键点：大纲只写每个 Slice 的目标、验收、依赖和规模，不写 `file:line`；代码细节等轮到这个 Slice 时由 Designer 按当时的代码再写。
 
-1. 和用户讨论目标、非目标、验收方法和硬约束。确认一条就用 `decide` 记一条（原文、理由、用户原话），得到新的 D 编号。
-2. 让 Designer 写阶段大纲。当前没有单独的"生成大纲任务书"动作：直接给 Designer 派任务，要求交回一个 JSON 文件（放在模块目录里），每个 Slice 带 `id`、`title`、`delivers`、`acceptance`、`dependsOn`、`size`、`focus`；已经在大纲外做完的 Slice 可以写 `doneOutside`。
-3. `outline-ingest` 导入大纲：编号必须从 `S01` 起连续，依赖只能指向前面的 Slice，每个 Slice 都要有验收方法。
-4. 和用户确认后 `outline-approve`（记用户原话）。批准后大纲不能再导入新版本；要加 Slice 用 `decide` 记一条决定，再和用户商量排期。
-5. 用户说"做 S03"时才进入下一个 Slice；不要自己连着开。
+## 3.1 讨论清单：按需求类型问全
+
+讨论定型的目的是把「做什么、不做什么、怎么算做完、受什么限制」问清楚，不是聊到没话说就开大纲。
+
+`decide` 用 `kind`（类别）标出每条决定属于哪一类。讨论定型时每条决定都带上它。覆盖表只统计六类有效决定（`goal` / `non-goal` / `acceptance` / `constraint` / `edge-case` / `scope`）；`other` 和没记类别的决定不算覆盖，会单独点出来。七种取值：
+
+| `kind` | 中文含义 | 覆盖检查 |
+| :--- | :--- | :--- |
+| `goal` | 目标：这次要做成什么 | 必需 |
+| `non-goal` | 非目标：这次明确不做什么 | 必需 |
+| `acceptance` | 验收：怎么判断做完了 | 必需 |
+| `constraint` | 硬约束：必须遵守的限制（接口、文件放置、兼容范围、性能上限、流程） | 必需 |
+| `edge-case` | 边界情况：边界输入、失败和出错时怎么办 | 建议 |
+| `scope` | 范围：会改到哪些目录、文件、调用方 | 建议 |
+| `other` | 其他：不属于上面几类的记录 | 不算必需类别 |
+
+按需求类型问下面这些必问项。每问出一条就用 `decide` 记一条：`text` 写决定原文，`reason` 写理由，`userQuote` 写用户原话，`kind` 写类别；同一个类别可以记多条。不带 `affects` 的决定算所有 Slice 的，带了 `affects` 只算它点名的那几片。
+
+**新功能**
+
+- 目标（`goal`）：做完以后用户能做什么、看到什么。
+- 非目标（`non-goal`）：这次明确不做的部分，防止讨论中途扩大范围。
+- 验收方法（`acceptance`）：怎么判断做完了——跑什么命令、看什么结果、要不要用户手动确认。
+- 硬约束（`constraint`）：接口、文件放置、兼容范围、性能上限这些不能商量的限制。
+- 边界与错误（`edge-case`）：空值、极端输入、失败和重试时分别怎么办。
+- 影响面（`scope`）：会改到哪些目录、文件，哪些调用方跟着变。
+
+**修 bug**
+
+- 复现步骤（写进 `goal` 那条决定）：什么输入或操作会出错，出错时看到什么。
+- 期望行为（`goal`）：改完以后应该是什么表现。
+- 影响面（`scope`）：这个 bug 还能从哪些入口触发，哪些调用方跟着改。
+- 是否要回归测试（`acceptance`）：要不要补一条测试守住这个 bug，补在哪个文件。
+- 硬约束（`constraint`）：不能动的接口、不能顺手重构的范围。
+- 非目标（`non-goal`）：这次不顺手做的改动、不管的相邻问题。
+
+**性能优化**
+
+- 基线数据（写进 `goal` 那条决定）：现在的耗时、内存或帧率是多少，在哪台机器、哪个提交上测的。
+- 可接受波动（`acceptance`）：多少以内算达标（例如 ±10%），超过就不收。
+- 验证手段（`acceptance`）：用什么命令或工具测、测几次、取哪个值。
+- 不能动的东西（`constraint`）：接口、数据布局、视觉表现、调用方这些不能变的部分。
+- 目标（`goal`）：哪个指标从多少降到多少。
+- 非目标（`non-goal`）：这次不碰的模块、不做的顺手优化。
+
+**重构**
+
+- 行为不变的判据（`acceptance`）：哪些测试、哪些手动对照能证明行为没变。
+- 允许改的边界（`scope`）：哪些目录和接口可以动；不能动的部分同时记一条 `constraint`。
+- 回滚方式（`constraint`）：出问题时怎么退回——退到哪个提交、哪些改动必须一起退。
+- 目标（`goal`）：结构改成什么样，为什么要这么改。
+- 非目标（`non-goal`）：这次不顺手改的相邻模块和风格问题。
+
+## 3.2 每个 Slice 开工前查覆盖
+
+模块级讨论问的是整个模块；每个 Slice 开工前还要再看一次本片六个类别（`goal`、`non-goal`、`acceptance`、`constraint`、`edge-case`、`scope`）的覆盖情况。每次 `slice-start` 都会返回：
+
+- `alignment`：`covered` 是已覆盖的类别和对应的决定编号；`missing` 是还缺的必需类别，只会是 `goal`、`non-goal`、`acceptance`、`constraint` 里缺的那几类。
+- `alignmentTable`：6 行 Markdown 表，列是类别、对应编号和一句话摘要；还没有决定的类别标出缺口。
+
+想先和用户看一遍再开工时，`slice-start` 带 `preview: true`：只算本片的类别覆盖，返回同一份 `alignment` 和 `alignmentTable`（缺必需类别时还带 `needsUser: true`），不写任务书、不改状态、不扣派发次数。推荐顺序是先用 `preview: true` 调一次 → 把 `alignmentTable` 给用户看 → 缺哪类用 `decide` 补录 → 再不带 `preview` 调一次正式开工。
+
+`alignment.missing` 不为空时返回里带 `needsUser`，返回文字里会点出缺哪几类。这不是失败：返回是 `ok: true` 加 `needsUser: true`，别把它当成 `ok: false` 的错误去重试或放弃，派 Designer 这一步也不会被拦下。但派之前你要先把这张表拿给用户，缺哪类就问哪类，用户答完用 `decide` 带对应的 `kind` 记一条；不要跳过和用户的讨论直接派，也不要自己补、不要用 `other` 凑覆盖。`edge-case` 和 `scope` 是建议类别，不进 `missing`；用户说这回定不下来时可以留空，但要写进待办并告诉用户还缺这一类。
+
+## 3.3 讨论之后
+
+1. 让 Designer 写阶段大纲。当前没有单独的"生成大纲任务书"动作：直接给 Designer 派任务，要求交回一个 JSON 文件（放在模块目录里），每个 Slice 带 `id`、`title`、`delivers`、`acceptance`、`dependsOn`、`size`、`focus`；已经在大纲外做完的 Slice 可以写 `doneOutside`。
+2. `outline-ingest` 导入大纲：编号必须从 `S01` 起连续，依赖只能指向前面的 Slice，每个 Slice 都要有验收方法。
+3. 和用户确认后 `outline-approve`（记用户原话）。批准后大纲不能再导入新版本；要加 Slice 用 `decide` 记一条决定，再和用户商量排期。
+4. 用户说"做 S03"时才进入下一个 Slice；不要自己连着开。
 
 ## 4. 每个 Slice：固定顺序
 
 ```mermaid
 flowchart TB
-  T["用户触发 S03"]:::user --> D1["Designer 读当前代码<br/>写设计稿"]:::agent
+  T["用户触发 S03"]:::user --> PV["slice-start 带 preview<br/>只看本片的类别覆盖"]:::plugin
+  PV --> PQ{"必需类别齐了吗？"}:::user
+  PQ -->|"缺"| PW["和用户谈，用 decide 补录"]:::lead
+  PW --> PV
+  PQ -->|"齐了"| D1["Designer 读当前代码<br/>写设计稿"]:::agent
   D1 --> C1{"用户确认设计？"}:::user
   C1 -->|"要改"| D1
   C1 -->|"确认，新决定得到 D 编号"| B["插件拍基线快照<br/>生成 Tasker 任务书"]:::plugin
@@ -79,7 +148,7 @@ flowchart TB
 
 一个 Slice 里 Lead 的调用顺序：
 
-`slice-start` →（派 Designer）→ `design-ingest` →（和用户讨论）→ `design-confirm` →（派 Tasker）→ `check` → `review-render` →（派 Reviewer）→ `review-ingest` →［有 🔴 或必须修：`send_message` 给同一个 Tasker → `check` → `review-render` → 再派 Reviewer → `review-ingest`］→ `report` →（用户验收）→ `accept` →（用户自己提交后）`submitted`；模块结束用 `close`。
+`slice-start`（想先和用户看覆盖就先带 `preview: true`，只算类别覆盖、不派发）→（缺的必需类别问用户，用 `decide` 带 `kind` 补录）→（派 Designer）→ `design-ingest` →（和用户讨论）→ `design-confirm` →（派 Tasker）→ `check` → `review-render` →（派 Reviewer）→ `review-ingest` →［有 🔴 或必须修：`send_message` 给同一个 Tasker → `check` → `review-render` → 再派 Reviewer → `review-ingest`］→ `report` →（用户验收）→ `accept` →（用户自己提交后）`submitted`；模块结束用 `close`。
 
 - 派发类动作返回任务书路径、指纹和一条三行的派发消息，可能还有 `dispatchHint`：里面的 `example` 照抄，`tool` 就是要调用的那个工具（没配实例时是 `subagent`）。把派发消息原样交给它，派完结束这一轮，不要用 `wait_agent` 等子智能体。
 - 修复轮用 `send_message` 发给同一个 Tasker，不要重新派一个同名的。
@@ -114,11 +183,16 @@ flowchart TB
 
 ## 6. 审查、修复和预算
 
+- **先核实，再决定修不修**：Reviewer 交回的问题清单是线索，不是判决。每一条都回到代码自己走一遍——必要时回到宿主源码——把三件事分别证实：现象是否真的存在、影响是否真的成立、等级是否合适，然后才谈修不修、怎么修。真踩过的两例：一条说某个探测函数「不可靠」，核实下来函数本身是保守正确的，真正要改的是它的说明文字；另一条要不要成立取决于宿主是否只显示 `text`，得翻到宿主返回定义里的合同注释才定得死，靠推想不算。照单直接派修的代价很实在：把本来正确的代码改坏，或者按错误前提改出一堆无用改动。
+- **核实结论逐条落到三种之一**：属实要修 / 属实但等级要降 / 不成立驳回。每条都写明依据，驳回的更要写清为什么——结论基于过时的宿主版本、把「工具声明了参数」当成「一定生效」、只看某一分支就下推论——这几种情形只能算还没核实清楚，不能当依据派修。
+- **先给用户看逐条结论，认可之后再派修**：核实完先把每条结论和依据交用户，用户认可后才派 Tasker 改代码；不要核实完就自动开工。
+- **驳回走修复轮的 `refuted`**：核实后认定不成立、或判定该降级的，不另开一条路——把「这条不成立、依据是什么」写进发给 Tasker 的那条修复消息，让它在交付文件的 `replies` 里答复 `refuted` 并附代码位置或命令输出。`refuted` 必须带 `evidence`，空证据的交付检查不通过。
+- **`resolve` 的 `issueOutcomes` 只在 Slice 停下时用**：`review-ingest` 收下有 🔴 或必须修项的结果时会当场开好修复轮（写好修复清单和任务书、扣一次派发次数、Slice 置为 `fixing`），这时 `resolve` 用不了——它整条动作只认停下的 Slice，`issueOutcomes` 只在审查相关的停下（争议两轮、修满轮次、派发预算）里生效，`scope`（要补范围）和 `contract`（要改契约）两类停下还会直接被拒。所以别把「进了 `fixing` 之后用 `resolve` 驳回」当成可行路径。
 - **🔴**：照此合入会出错的具体问题，必须写清触发路径（什么输入或操作、走到哪段代码、出什么错）。写不出触发路径的，插件改记为疑问，只写进报告，不触发修复。
 - **必须修**：不论审查者标的是几级，下面三类都单列，和 🔴 一样触发修复轮：① 用户的硬要求（代码放置和 include 顺序、patch 文件段顺序；include 顺序只有 C 族才有，`.cs` 按功能模块划分、shader 按 GPU 预算，分别见 `docs/coding/cpp.md`、`docs/coding/csharp.md`、`docs/coding/shader.md`）；② 过度修复（为一个边界情况加通用机制、配置项、不可达的防御，或顺手重构问题之外的代码）；③ 编号泄漏（代码、注释、测试名、日志里出现 Slice 编号或决定编号）。
 - **🟡 和 🟢**：已经因为 🔴 或必须修开了修复轮时，这一轮的 🟡 一起修；其余只写进报告，由用户决定要不要进待办。
 - **修复轮上限**：默认每个 Slice 最多 2 轮修复、最多派发 10 次，都在设置里改。修满 2 轮后还有 🔴 或必须修的问题就停下。
-- **审查档位**：按 Slice 的侧重选 high / standard / light；每档声明用哪个模型和推理档位在设置里配，空着就跟随 reviewer 角色；实际跑哪个模型以 Reviewer 实例的 `agentOptions` 为准。
+- **审查档位**：按 Slice 的侧重选 high / standard / light；每档用哪个模型和推理档位在设置里配，`route` / `effort` 空着就跟随 reviewer 角色。这一档的路由会作为派发参数传下去——前提是派发用的工具实例支持按次选模型、且这条路由在当前会话允许；实例不支持、或这次没有有效路由时不带模型参数，按该实例的 `agentOptions` 决定（回落普通 `subagent` 时继承父会话模型），**宿主拒绝这条路由时停下说明、不重试也不换模型**；报告里写实际生效的模型和档位，不静默降档或换模型。
 - **问题结局**：修了、反驳成立、用户否决、转待办，都记进模块状态，用来以后调整检查项和档位。
 
 ## 7. 编号规则
@@ -137,14 +211,14 @@ flowchart TB
 
 ## 8. 设置项
 
-都在 Web / Desktop 设置页或 dsh-tui 的 Slice Pipeline 区里改；改完下一次调用就生效，不用重启。
+都在 Web / Desktop 设置页或 dsh-tui 的 Slice Pipeline 区里改；改完下一次调用就生效，不用重启。只有模型路由要留个心眼：会话白名单是会话创建时的快照，改完如果新路由不在里面，得新开一个会话才用得上。
 
 | 设置 | 默认值 | 作用 |
 | :--- | :--- | :--- |
-| `roles.<角色>` | `deepseek-official/deepseek-flash` | designer / task / reviewer 各自该用的模型路由；是声明，落地靠该角色自动找到的工具实例（`subagent_<角色>`，设置里可覆盖） |
-| `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认 |
+| `roles.<角色>` | `deepseek-official/deepseek-flash` | designer / task / reviewer 各自该用的模型路由；派发用的工具实例支持按次选模型、且这条路由在当前会话允许时照原样传给它；实例不支持、或这次没有有效路由时以该实例的 `agentOptions` 为准；宿主拒绝这条路由时停下说明、不换模型 |
+| `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认；和 `roles` 一样，只在按次选模型且会话允许那条路由时传下去 |
 | `subagentTools.<角色>` | 空 | 可选覆盖：留空时按 `subagent_<角色>` 约定自动找实例，找不到才回落普通 `subagent`（子会话模型跟随父会话，报告里要如实写实际模型） |
-| `reviewTiers.<档位>.route` | 空 | 该审查档位声明的模型；空 = 跟随 reviewer 角色；实际以 Reviewer 实例的 `agentOptions` 为准 |
+| `reviewTiers.<档位>.route` | 空 | 该审查档位该用的模型；空 = 跟随 reviewer 角色；`review-render` 把它同时用于派发摘要和派发参数，能不能真的传下去取决于实例是否按次选模型、以及当前会话是否允许这条路由 |
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
 | `aiOutRoot` | 空 | 备用模块根目录；模块默认建在项目自己的仓库里（`<仓库顶层>/AIOut/<模块名>`），这里只给不在任何仓库里的模块用，`~/` 表示用户主目录 |
 | `focusDir` | 空 | 用户自己的侧重文件目录，放在这里和模块目录 `focus/` 下的同名文件优先 |
