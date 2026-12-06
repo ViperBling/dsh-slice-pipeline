@@ -30,8 +30,8 @@ import { focusForPath } from '../lib/slice-module/focus.js'
 import { renderIncrementPackage, renderReviewPackage } from '../lib/slice-module/review-pack.js'
 import { designTaskBookPathOf } from '../lib/slice-module/slice-actions.js'
 import {
-  designerPrompt, dispatchHint, externalDesignerPrompt, externalReviewerPrompt, fixPrompt, reviewerPrompt,
-  resolveRoleTool, taskerPrompt, toolSupportsModelSelection
+  designerPrompt, dispatchHint, externalDesignerPrompt, externalReviewerPrompt, externalSchemaOf,
+  fixPrompt, reviewerPrompt, resolveRoleTool, taskerPrompt, toolSupportsModelSelection
 } from '../lib/slice-module/taskbook.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
@@ -1204,4 +1204,56 @@ test('the old focusRules setting bridges into codeProfiles and keeps the focus i
   const restored = resolveFileProfile('Runtime/Shaders/Lit.shader', { profiles: moreSpecific, pluginRoot: ROOT, exists: () => true })
   assert.equal(restored.focus, 'shader')
   assert.deepEqual(restored.standardKeys, ['shader'])
+})
+
+test('both Reviewer books and the external schema carry the fields a finding has to answer plus the reachability clue', () => {
+  const book = {
+    module: MODULE,
+    slice: SLICE,
+    partId: 'S01',
+    round: 1,
+    reviewTaskId: 'T1',
+    pluginRoot: PLUGIN_ROOT,
+    commonPath: `${ROOT}/lib/slice-module/focus/common.md`,
+    focusPath: FOCUS.path,
+    packagePath: '/module/S01/S01-R1-package.md',
+    resultPath: '/module/S01/S01-R1-result.json',
+    scope: SLICE.scope,
+    reason: '这一段的首轮'
+  }
+  for (const text of [reviewerPrompt(book), externalReviewerPrompt(book)]) {
+    // The shape and the rules both have to name the fields, or a Reviewer never learns to write them.
+    for (const field of ['failureCondition', 'continues', 'whyNotClosed', 'reachability']) {
+      assert.ok(text.includes(field), `${field} 不在任务书里：${text}`)
+    }
+    assert.ok(text.includes('"when": "触发条件"'), text)
+    assert.ok(text.includes('不是延续就写 `null`'), text)
+    // A clue has to be stated as a clue, or a Reviewer reads the four levels as a verdict.
+    for (const meaning of ['certain', 'conditional', 'contrived', 'unreachable', '只是线索', '判不判由 Lead 实测后决定']) {
+      assert.ok(text.includes(meaning), `${meaning} 不在任务书里：${text}`)
+    }
+  }
+  const schema = externalSchemaOf('reviewer')
+  const finding = schema.properties.findings.items
+  for (const field of ['failureCondition', 'continues', 'whyNotClosed']) {
+    assert.equal(finding.properties[field] !== undefined, true, `${field} 不在 schema 里`)
+  }
+  assert.equal(finding.properties.failureCondition.properties.when.type, 'string')
+  assert.deepEqual(finding.properties.continues.anyOf, [{ type: 'string' }, { type: 'null' }])
+  assert.equal(finding.properties.whyNotClosed.type, 'string')
+  // The external channel takes the same round a built-in Reviewer may hand over: the judgement fields and
+  // the two clues are asked for by the task book, never by the schema, so a missing or misspelled one
+  // reaches the same classifier instead of refusing the whole round here.
+  for (const field of ['triggerPath', 'failureCondition', 'continues', 'whyNotClosed']) {
+    assert.equal(finding.required.includes(field), false, `${field} 不该进 required`)
+  }
+  assert.deepEqual(finding.properties.failureCondition.required, undefined)
+  // A clue is text only: the four levels and the five entrances are not an enum, so a value written with
+  // another capitalisation or another word is taken and marked on the checklist instead of being refused.
+  assert.equal(finding.properties.reachability.type, 'string')
+  assert.equal(finding.properties.reachability.enum, undefined)
+  assert.equal(finding.properties.entry.type, 'string')
+  assert.equal(finding.properties.entry.enum, undefined)
+  assert.equal(finding.required.includes('reachability'), false, 'reachability 不该进 required')
+  assert.equal(finding.required.includes('entry'), false, 'entry 不该进 required')
 })

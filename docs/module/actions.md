@@ -107,17 +107,36 @@
 
 - 什么时候调：Reviewer 交回审查结果后。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`，以及审查结果文件——以下三选一：`resultPath`（审查结果 JSON 的绝对路径）、`codeReview`（`{ reviewPath, sha12? }`，审查结果文件的另一个名字，带了指纹就要和磁盘字节一致）、`receipt`（Reviewer 交回的 JSON 回执，路径取里面的 `artifactPath`，`role` 要是 `reviewer`）。`resultPath`、`codeReview.reviewPath`、`receipt.artifactPath` 是同一份文件的三个名字：任选一个就够，也可以同时传；同时传两个以上必须指向同一个文件，指向不同文件会被拒绝。
-- 返回什么：各级问题数量、问题编号、`handoff`（通过时 `role` 是 `reviewer`、指向这轮结果文件；开修复轮时 `role` 是 `tasker`、指向修复任务书）、下一步（开修复轮、进入报告、还是停下等用户）；有 🔴 或必须修时给修复清单，开修复轮时另给 `findingsPath`、`findingsSha12`（这轮修复清单和它的指纹）和 `implPath`（Tasker 应该写的交付文件）。
+- 返回什么：各级问题数量、问题编号、`handoff`（通过时 `role` 是 `reviewer`、指向这轮结果文件）、下一步（逐条核实、进入报告、还是停下等用户）；有 🔴 或必须修时给一张核实清单（见下一条）。修复清单的 `findingsPath`、`findingsSha12` 和 `implPath` 改由 `review-verify` 判定还有要修的项时给出。
 - 外部审查还要求：`resultPath` 必须是当前这次派发成功返回的那个文件，同一个目录同一个文件名，不接受复制件、子目录副本、链接或旧的 `results/` 文件；发起这次派发的会话没变才收，换了会话要重新 `review-render`。插件核对派发编号、任务书指纹、宿主写的收件凭据、当前段和轮次，并检查工作区是否还和最后一次检查一致。核对通过后走同一套问题校验和分类，结论、计数、修复轮、下一段和任务板都按原规则处理；不通过就什么都不写。团队任务没标上时返回里写明原因，再调用一次 `review-ingest` 只补办那个任务。
-- 下一步：收件后先逐条核实再决定修不修——把每条结论回到代码（必要时回到宿主源码）证实现象、影响和等级，三条出路是属实要修 / 属实但等级要降 / 不成立驳回；核实结论先交用户看，认可后再动手（细则见 `docs/module/lead-guide.md` 第 6 节）。有 🔴 或必须修项时，收件这一步已经当场开了修复轮：修复清单和修复任务书写好、扣一次派发次数、Slice 置为 `fixing`，不用你再调别的动作。要驳回的结论也随这条修复消息一起交给 Tasker——在消息里写明「这条不成立、依据是什么」，让它在交付文件的 `replies` 里答复 `refuted` 并附代码位置或命令输出（`refuted` 的 `evidence` 不能为空，否则检查不通过）；进了 `fixing` 之后不能改用 `resolve` 的 `issueOutcomes` 驳回。要修就把修复任务书用 `send_message` 发给同一个 Tasker（外部审查也一样，修复不走外部 CLI）；通过就调用 `report`；需要用户决定时写明原因。
+- 外审结果文件的 Schema 比内置通道宽：`triggerPath`、`failureCondition`、`continues`、`whyNotClosed` 已经不在必填项里，`entry`、`reachability` 也不再限定枚举。判据缺失的条目不再整轮拒收，而是和内置通道落到同一个疑问分类器上——缺 `triggerPath`、`failureCondition` 三要素不齐、没显式给出 `continues` 的 🔴 或必须修项照样只当疑问、不开修复轮；`entry` / `reachability` 写了别的值也不拒收，只在核实清单里标出来。
+- 上面这段放宽有个例外要记清：类型约束还在。外置通道里 `triggerPath`、`whyNotClosed`、`entry`、`reachability` 必须是字符串，`continues` 必须是字符串或 `null`，`failureCondition` 必须是对象；写成数字这类对不上的值会被宿主 Schema 直接拒收，走不到疑问分类器。内置通道对 `failureCondition`、`continues`、`whyNotClosed`、`entry`、`reachability` 的类型错误是照收的（当疑问或线索处理），只有 `triggerPath` 不是字符串时也会退回整轮。所以「两条通道一样宽」只在判据缺失这件事上成立。
+- 每条问题要带的字段：`entry`（这条问题从哪个真实入口进来，五值见 `docs/review/review-standard.md` 第 4 节；它只当核实时的入口线索，不决定开不开修复轮）、`reachability`（这条分支走不走得到，四档见 `docs/review/review-standard.md` 第 4 节；阻塞项要写，缺了不拦它进核实清单）、`failureCondition`（`when` 触发条件 / `actual` 实际表现 / `expected` 期望表现，三要素缺一不可，要能判真假，只写「存在风险」「理论上可能」的不算）、`continues`（这条是不是前面某一轮同一个洞的延续，不是延续就写 `null`，不能省略这个字段）、`whyNotClosed`（`continues` 点名了编号时必填，写清上一轮那次修复为什么没堵住这个洞）。降级口径：🔴 或必须修项缺 `triggerPath`、`failureCondition` 三要素不齐、或者没有显式给出 `continues` 的，一律按疑问处理——只写进结果，不开新修复轮；`reachability` 不在这个口径里，缺了或写错只让清单那行显示「审查者没写可达性」，不影响这条算不算疑问。
+- 有 🔴 或必须修项时停在 `verifying`，不直接开修复轮：插件把 Slice 置成 `verifying`，不扣派发次数、不写修复任务书、也不派修复，返回一张核实清单，逐条列出这一轮要核实的阻塞项——编号、级别、审查者原话、影响、`failureCondition` 三要素、触发路径、`entry`、`reachability`（缺了或不在四档里时照样进清单，那行显示「审查者没写可达性」）、`continues`（这一项点名了已经关闭的问题时，清单里写明「接的是已关闭的 X，多半是老洞换个说法——复现不了就判 `refuted`」）。清单是给 Lead 实测用的线索：去跑命令、构造输入、读代码，看这条在现实中到底会不会发生。没有 🔴 或必须修项时照旧置 `reviewed`。
+- `entry` 缺失或不在五个值里、`reachability` 缺失或不在四档里，都不另设停下：它们只进核实清单，要不要修由接下来的实测决定（`review-verify` 的写法见下一个动作条目）。
+- 其他停下照旧：派发预算用尽（`budget`）、争议两轮（`dispute`）、要改契约（`review-contract`）三种和以前一样；修满轮次（`fix-limit`）这一步不会再出现——每条阻塞项都得先有本轮的实测结论，读修复轮上限的动作因此落在 `review-verify` 和 `resolve` 上。
+- 新提出的阻塞项、或者 `continues` 指向一条已关闭问题的（原来叫 `same-root` 停下，这个停下已经取消）：这一类不再停下，照常进 `verifying` 的核实清单，那行写明「接的是已关闭的 X，多半是老洞换个说法——复现不了就判 `refuted`」，由 Lead 实测决定，不自动开修复轮，也不问用户。
+- 下一步：有 🔴 或必须修项时状态是 `verifying`——先逐条实测核实，再用 `review-verify` 交回每条结论和证据（实测办法见 `docs/module/lead-guide.md` 第 6 节）；还有 `confirmed` 的项才开修复轮，全被 `refuted` / `downgrade` 就进 `reviewed`。`review-verify` 判定还有 `confirmed` 的项、开好修复轮之后，把修复任务书用 `send_message` 发给同一个 Tasker（外部审查也一样，修复不走外部 CLI），Tasker 交回后 `check`、再 `review-render`。修复轮里 Tasker 反过来驳某条时，它在交付文件的 `replies` 里答复 `refuted` 并附代码位置或命令输出（`refuted` 的 `evidence` 不能为空，否则检查不通过）；进了 `fixing` 之后不能改用 `resolve` 的 `issueOutcomes` 驳回。进 `reviewed` 就调用 `report`；需要用户决定时写明原因。
+
+### `review-verify`
+
+- 什么时候调：`review-ingest` 把 Slice 置成 `verifying` 并给了核实清单之后，Lead 逐条实测完就调它交回结论。
+- 必填参数：`moduleDir`（或 `module`）、`sliceId`、`verdicts`（`[{ id, result, evidence }]`；`id` 是核实清单里的问题编号；`result` 三选一——`confirmed` 复现了、确实要修，`refuted` 复现不了、关掉，`downgrade` 能复现但后果不严重、降成 🟡 且不再是阻塞项；`evidence` 必填且不能是空串，写实际跑的命令和输出，或者代码位置）。
+- 核对什么：Slice 必须停在 `verifying`；`verdicts` 必须正好覆盖这一轮的核实清单——缺一条、多一条、编号重复都直接报错，一条结论都不记。已经交出结论的项不用再交一次，只需给还没有结论的那几条（全都有结论时不传 `verdicts` 也能调）。
+- 落结论前先确认工作区还是被审的那一版：插件再比一次工作区，和最后一次 `check` 对不上就拒绝这次核实，并当场作废这一轮的审查记录和核实清单（这一轮的问题一并关掉，结论记 `invalidated`），状态按最后一次 `check` 的来源回到 `implementing`（那次 `check` 来自修复轮则回 `fixing`）。重检路径写在报错里：让 Tasker 把改动重新交回来 → `check` → `review-render` 开新的一轮，不要拿旧清单交结论。
+- 预算不够不丢结论：结论先写进问题记录，再去看派发额度。额度不够时结论照样留着，只把待核实清单收窄——`verify.issueIds` 清空并标 `pendingDispatch`，Slice 停在预算停下；用户同意加次数后用 `resolve` 回到 `verifying`，再调一次 `review-verify` 就只用补还没结论的项，已经交过的不会再问一遍。已经关掉的问题不会被后来的结论改写：用户判 `backlog` 或 `user-rejected` 关掉的那条，即使本轮的结论是 `refuted` 也不会变成 `refuted-by-verify`，它保留用户给的结局。
+- 返回什么：每条结论的结局和还剩几条要修；还有 `confirmed` 的项时当场开修复轮——扣一次派发次数、写修复清单和修复任务书，给 `findingsPath`、`findingsSha12`（这轮修复清单和它的指纹）、`implPath`（Tasker 应该写的交付文件）、`taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint` 和 `handoff`（`role` 是 `tasker`、指向修复任务书），Slice 置为 `fixing`；全被打回或降级时这一轮算过，Slice 进 `reviewed`，`handoff` 是 `reviewer`、指向这一轮的审查结果文件。这一段后面还有下一段时，返回的是下一段的实现任务书和派发消息。
+- 停下：修满轮次（`fix-limit`）只在每条阻塞项都有本轮结论之后才判定，预算不足也先留住结论再停；两种情况都不开修复轮，等用户决定。
+- 下一步：开了修复轮就把 `dispatchMessage` 原样发给同一个 Tasker，交回后 `check`、再 `review-render`；进 `reviewed` 就调用 `report`；还有下一段就按 `dispatchHint` 派下一次实现。
 
 ### `resolve`
 
-- 什么时候调：Slice 停在"等你决定"（`blocked`）、用户给出处理意见后。它只在 Slice 停下时可用：没停下时会直接拒绝，原话是"现在的状态是……，处理停下只用于等你决定的 Slice"。所以修复轮已经开起来（Slice 是 `fixing`）时，要驳回的问题不走这里，走修复任务书里的 `refuted`（见 `review-ingest`）。
-- 必填参数：`moduleDir`（或 `module`）、`sliceId`、`userQuote`；可选 `issueOutcomes`（`[{ id, outcome }]`，`outcome` 三选一：`fix` 要修，`user-rejected` 用户否决这条，`backlog` 转进模块待办；后两种都把问题关掉，`backlog` 另外记一条待办）、`addFixRounds`、`addDispatches`（非负整数，给这个 Slice 加预算）。
+- 什么时候调：Slice 停在"等你决定"（`blocked`）、用户给出处理意见后。它只在 Slice 停下时可用：没停下时会直接拒绝，原话是"现在的状态是……，处理停下只用于等你决定的 Slice"。所以要驳回的问题不走这里：核实时用 `review-verify` 判 `refuted`；修复轮已经开起来（Slice 是 `fixing`）时走修复任务书里的 `refuted`（见 `review-ingest`）。
+- 必填参数：`moduleDir`（或 `module`）、`sliceId`、`userQuote`；可选 `issueOutcomes`（`[{ id, outcome }]`，`outcome` 三选一：`fix` 要修，`user-rejected` 用户否决这条，`backlog` 转进模块待办；后两种都把问题关掉，`backlog` 另外记一条待办）、`addFixRounds`、`addDispatches`（非负整数，给这个 Slice 加预算）。停下时用 `issueOutcomes` 表态：`user-rejected` 判定这条不成立、把问题关掉，`fix` 判定还要修、接着开修复轮。
 - 返回什么：解除停下后的状态，以及下一步（继续修、进入报告、或者再次停下并说明原因）；开修复轮时给 `findingsPath`、`findingsSha12`、`implPath` 和 `handoff`（`role` 是 `tasker`、指向修复任务书）。依赖的 Slice 被 `revert` 退回时，下游的停下也用 `resolve` 解除，状态回到退回前的样子。
+- 加预算不等于放行：只传 `addFixRounds` / `addDispatches`、不传 `issueOutcomes` 时，插件只把预算加回去，不会顺势开修复轮。这一轮还没有实测结论的阻塞项会带着核实清单回到 `verifying`——返回 `next: "verify"`、`round` 和 `verifyIds`，下一步是先调 `review-verify` 交结论。内部那个跳过核实的开关（`skipVerify`）只对「这一轮已经实测出结论」的项、或者「用户用 `issueOutcomes` 逐项裁决成 `fix`」的项生效；加轮次、加派发次数都不算对某条问题表过态，所以它们挡不住那几条回去核实。
 - 审查重派把派发预算用完的停下另算：它标着这一轮没有收到结果，`resolve` 加完次数后只把状态放回 `reviewing` 并提示 `review-render`，不动审查记录、问题数量和计数。
-- `scope`、`contract` 两类停下不能用它：`scope` 停下（改到了范围外的路径）先用 `scope-add` 把路径补进范围，`contract` 停下（要改契约）先用 `decide` 记下用户的决定；`issueOutcomes` 只处理审查相关的停下（争议、修满轮次、派发预算）。
+- `scope`、`contract` 两类停下不能用它：`scope` 停下（改到了范围外的路径）先用 `scope-add` 把路径补进范围，`contract` 停下（要改契约）先用 `decide` 记下用户的决定；`issueOutcomes` 只处理审查相关的停下（争议、修满轮次、派发预算这三种）。
 - 下一步：按返回的下一步继续，多半是 `send_message` 给 Tasker 或 `report`。
 
 ### `report`

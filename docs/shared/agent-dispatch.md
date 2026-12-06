@@ -25,7 +25,7 @@
 2. **派发**：调用 `dispatchHint.tool` 指的那个工具（没配实例时就是 `subagent`），`prompt` **原样用 `dispatchMessage`**；不要复制任务书全文——子智能体自己会 `read` 那个文件。名字按返回提示取（如 `designer-s03`、`tasker-s03`、`reviewer-s03-r1`）。
 3. **结束回合**：派发完就把本轮收尾（一句话说明在等谁），**不要紧接着 `wait_agent`**。子智能体完成会自动开新回合，届时再调用回收结果的动作用（`design-ingest`、`check`、`review-ingest`）。
 4. **中途补信息**：`send_message({ agent, message })` 后同样结束回合。运行中的子智能体在下一步收到；空闲的会被拉起来开新回合。
-5. **修复轮**：`review-ingest` 给出修复任务书后，不等于照着清单改——先按 `docs/module/lead-guide.md` 第 6 节逐条核实，结论给用户认可后再用 `send_message` 发给**同一个** Tasker；不要重新 `subagent` 同名。
+5. **修复轮**：有 🔴 或必须修项时 Slice 停在 `verifying`，不等于照着清单改——先按 `docs/module/lead-guide.md` 第 6 节逐条实测核实，再用 `review-verify` 交结论和证据；还有 `confirmed` 的项时插件才写修复任务书，这时用 `send_message` 发给**同一个** Tasker。不要停下来问用户，也不要重新 `subagent` 同名。
 6. **要打断**：`interrupt_agent`；打断后要它继续做，仍用 `send_message`。
 
 任务书里还写明这一步要遵守的规范，给的都是解析后的绝对路径：
@@ -45,9 +45,9 @@
 | 字段 | 谁给 | 形状与用途 |
 | :--- | :--- | :--- |
 | `handoff` | 有交接的动作都带 | `{ role, artifactPath, sha12, schemaVersion: 1 }`：`role` 是这一步的交付方（`designer` 交设计稿，`tasker` 交实现或检查，`reviewer` 交审查结果，`lead` 交报告或被豁免的设计稿），`artifactPath` 是产物文件的绝对路径，`sha12` 是那个文件字节的前 12 位；设计被豁免、后台检查和没有交接的停下返回 `null` |
-| `implPath` | `design-confirm`、`review-ingest`、`resolve` 的修复轮返回，`check` 也认这个参数名 | Tasker 应该写的交付文件绝对路径；`resultPath`、`implPath`、`receipt.artifactPath` 是同一份文件的三个名字，同时传就必须指向同一个文件 |
+| `implPath` | `design-confirm`、`review-ingest`（收件后进入下一段）、`review-verify`（判定要修、或进入下一段时）、`resolve` 的修复轮返回，`check` 也认这个参数名 | Tasker 应该写的交付文件绝对路径；`resultPath`、`implPath`、`receipt.artifactPath` 是同一份文件的三个名字，同时传就必须指向同一个文件 |
 | `codeReview` | `review-render` 返回、`review-ingest` 认 | `{ reviewPath, sha12? }`：这一轮审查结果文件；`sha12` 可以不带，带了就要和磁盘字节一致 |
-| `findingsPath` + `findingsSha12` | `review-ingest`、`resolve` 返回，`check` 在修复轮认 | 本轮修复清单的绝对路径和它的指纹；`check` 只收正好是本轮那一份 |
+| `findingsPath` + `findingsSha12` | `review-verify` 判定还有要修的项时、`resolve` 的修复轮返回，`check` 在修复轮认 | 本轮修复清单的绝对路径和它的指纹；`check` 只收正好是本轮那一份 |
 
 三条原则：
 

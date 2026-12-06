@@ -133,7 +133,9 @@ flowchart TB
   K -->|"不通过"| I
   K -->|"通过"| R["Reviewer 审查"]:::agent
   R --> G{"有 🔴 或必须修的问题？"}:::plugin
-  G -->|"有"| F["Tasker 修，或附证据反驳"]:::agent
+  G -->|"有"| V["Lead 实测核实<br/>逐条给结论与证据"]:::lead
+  V -->|"confirmed"| F["Tasker 修，或附证据反驳"]:::agent
+  V -->|"refuted / downgrade"| P
   F --> K
   G -->|"没有"| P["插件生成阶段报告"]:::plugin
   P --> U{"用户验收？"}:::user
@@ -148,7 +150,7 @@ flowchart TB
 
 一个 Slice 里 Lead 的调用顺序：
 
-`slice-start`（想先和用户看覆盖就先带 `preview: true`，只算类别覆盖、不派发）→（缺的必需类别问用户，用 `decide` 带 `kind` 补录）→（派 Designer）→ `design-ingest` →（和用户讨论）→ `design-confirm` →（派 Tasker）→ `check` → `review-render` →（派 Reviewer）→ `review-ingest` →［有 🔴 或必须修：`send_message` 给同一个 Tasker → `check` → `review-render` → 再派 Reviewer → `review-ingest`］→ `report` →（用户验收）→ `accept` →（用户自己提交后）`submitted`；模块结束用 `close`。
+`slice-start`（想先和用户看覆盖就先带 `preview: true`，只算类别覆盖、不派发）→（缺的必需类别问用户，用 `decide` 带 `kind` 补录）→（派 Designer）→ `design-ingest` →（和用户讨论）→ `design-confirm` →（派 Tasker）→ `check` → `review-render` →（派 Reviewer）→ `review-ingest` →［有 🔴 或必须修：`review-verify` 逐条交结论和证据 → 还有 `confirmed` 时才 `send_message` 给同一个 Tasker → `check` → `review-render` → 再派 Reviewer → `review-ingest`］→ `report` →（用户验收）→ `accept` →（用户自己提交后）`submitted`；模块结束用 `close`。
 
 - 派发类动作返回任务书路径、指纹和一条三行的派发消息，可能还有 `dispatchHint`：里面的 `example` 照抄，`tool` 就是要调用的那个工具（没配实例时是 `subagent`）。把派发消息原样交给它，派完结束这一轮，不要用 `wait_agent` 等子智能体。
 - 修复轮用 `send_message` 发给同一个 Tasker，不要重新派一个同名的。
@@ -185,13 +187,19 @@ flowchart TB
 
 - **先核实，再决定修不修**：Reviewer 交回的问题清单是线索，不是判决。每一条都回到代码自己走一遍——必要时回到宿主源码——把三件事分别证实：现象是否真的存在、影响是否真的成立、等级是否合适，然后才谈修不修、怎么修。真踩过的两例：一条说某个探测函数「不可靠」，核实下来函数本身是保守正确的，真正要改的是它的说明文字；另一条要不要成立取决于宿主是否只显示 `text`，得翻到宿主返回定义里的合同注释才定得死，靠推想不算。照单直接派修的代价很实在：把本来正确的代码改坏，或者按错误前提改出一堆无用改动。
 - **核实结论逐条落到三种之一**：属实要修 / 属实但等级要降 / 不成立驳回。每条都写明依据，驳回的更要写清为什么——结论基于过时的宿主版本、把「工具声明了参数」当成「一定生效」、只看某一分支就下推论——这几种情形只能算还没核实清楚，不能当依据派修。
-- **先给用户看逐条结论，认可之后再派修**：核实完先把每条结论和依据交用户，用户认可后才派 Tasker 改代码；不要核实完就自动开工。
-- **驳回走修复轮的 `refuted`**：核实后认定不成立、或判定该降级的，不另开一条路——把「这条不成立、依据是什么」写进发给 Tasker 的那条修复消息，让它在交付文件的 `replies` 里答复 `refuted` 并附代码位置或命令输出。`refuted` 必须带 `evidence`，空证据的交付检查不通过。
-- **`resolve` 的 `issueOutcomes` 只在 Slice 停下时用**：`review-ingest` 收下有 🔴 或必须修项的结果时会当场开好修复轮（写好修复清单和任务书、扣一次派发次数、Slice 置为 `fixing`），这时 `resolve` 用不了——它整条动作只认停下的 Slice，`issueOutcomes` 只在审查相关的停下（争议两轮、修满轮次、派发预算）里生效，`scope`（要补范围）和 `contract`（要改契约）两类停下还会直接被拒。所以别把「进了 `fixing` 之后用 `resolve` 驳回」当成可行路径。
-- **🔴**：照此合入会出错的具体问题，必须写清触发路径（什么输入或操作、走到哪段代码、出什么错）。写不出触发路径的，插件改记为疑问，只写进报告，不触发修复。
+- **核实完把结论交回插件，不停下来问用户**：每条结论用 `review-verify` 交回，`result` 三选一——`confirmed`（复现了、确实要修）、`refuted`（复现不了、关掉）、`downgrade`（能复现但后果没那么重、降级），`evidence` 必填且不能为空。还有 `confirmed` 的项时插件当场开修复轮，全被打回或降级就进 `reviewed`；这一路不用找人拍板。
+- **`refuted` 和 `downgrade` 都要写清试了什么**：`evidence` 里写实际跑的命令和它的输出，或者读到的 `file:line`，并说清为什么复现不出来、后果为什么没那么重。空证据的结论交不上去；凭推想驳回和凭推想认账一样，都不算核实过。修复轮里 Tasker 反过来驳某条时走交付文件的 `replies`：答复 `refuted` 也要带 `evidence`，空证据的检查不通过。
+- **`resolve` 的 `issueOutcomes` 只在 Slice 停下时用**：`review-ingest` 收下有 🔴 或必须修项的结果时只把 Slice 置成 `verifying` 并给核实清单，不动预算、不开修复轮；等 `review-verify` 交回带 `confirmed` 的结论才开修复轮（写好修复清单和任务书、扣一次派发次数、Slice 置为 `fixing`），这时 `resolve` 用不了——它整条动作只认停下的 Slice，`issueOutcomes` 只在审查相关的停下（争议两轮、修满轮次、派发预算）三种里生效，`scope`（要补范围）和 `contract`（要改契约）两类停下还会直接被拒。所以别把「进了 `fixing` 之后用 `resolve` 驳回」当成可行路径。
+- **`resolve` 加预算不等于放行**：只传 `addFixRounds` / `addDispatches`、不传 `issueOutcomes` 时，插件只把预算加回去，不会顺手开修复轮。这一轮还没实测出结论的阻塞项会带着核实清单回到 `verifying`（返回 `next: "verify"`、`round` 和 `verifyIds`），下一步是先调 `review-verify` 交结论，再谈修不修。插件内部那个跳过核实的开关（`skipVerify`）只对「这一轮已经实测出结论」的项、或者「用户用 `issueOutcomes` 逐项判成 `fix`」的项生效；加轮次、加次数都不算对某条问题表过态，挡不住那几条回去核实。
+- **`continues` 接的是已关闭的问题（原来叫 `same-root` 停下，这个停下已经取消）：不停下，带着标注进核实清单，你实测决定**：本轮有 🔴 或必须修项、而它的 `continues` 点名了一条已经关闭的问题时，插件不停，照样放进核实清单并在那行标「接的是已关闭的 X，多半是老洞换个说法——复现不了就判 `refuted`」。判断办法是把新问题的 `failureCondition` 和那条老问题当时的 `failureCondition` 并排比：`when` 是同一组输入 / 状态 / 操作顺序，`actual` 是同一个可观察后果，只是换了说法或者深了一层代码位置，那就是同一个洞换个说法；`when` 或 `actual` 确实不同、在老修复之外能独立复现，才算更深处的新漏洞，这时判 `confirmed`。也看一眼 `whyNotClosed`：说不出上一轮修法为什么没堵住这个洞的，更像同一个洞。结论照常用 `review-verify` 交回（`confirmed` / `refuted` / `downgrade` 加证据），不另找用户拍板。
+- **`verifying` 的核实清单：逐条实测，别拿推想顶替**：清单里每条带编号、级别、审查者原话、影响、`failureCondition` 三要素、触发路径、`entry`、`reachability` 和 `continues`。`entry` 只是入口线索——告诉你该从哪条动作、哪份回执、哪个数据文件、哪句用户原话入手复现；`continues` 点名了已关闭的问题时，多半是老洞换个说法，先比对新老两条的 `failureCondition`。`reachability` 是审查者对这条走不走得到的先验判断（四档见 `docs/review/review-standard.md` 第 4 节），只用来定先验哪条：`contrived` / `unreachable` 的重点验，按文档正常调用复现不出来就判 `refuted`；标 `certain` 的也照样实测，别拿它顶替结论。逐条给结论：复现到、确实要修的写 `confirmed`；能复现但后果没到那个级别的写 `downgrade`；命令跑了、输入也构造了还是复现不出来的写 `refuted`。不要停下来问用户，也不要凭推想认账或者驳回。
+- **`review-verify` 落结论前会再对一次工作区**：和最后一次 `check` 对不上就拒绝这次核实，并当场作废这一轮的审查记录和核实清单（这一轮的问题一并关掉，结论记 `invalidated`），状态按那次检查的来源回到 `implementing`（来自修复轮就回 `fixing`）。报错里给的重检路径是：Tasker 重新交改动 → `check` → `review-render` 开新的一轮，别拿旧清单交结论。
+- **预算不够时结论也不丢**：核实结论先写进问题记录，再去看派发额度；额度不够时只把待核实清单收窄并标 `pendingDispatch`，Slice 停在预算停下。用户同意加次数后用 `resolve` 回到 `verifying`，再调 `review-verify` 只补还没有结论的项，交过的不会再问一遍，全都有结论时甚至不用再传 `verdicts`。已经关掉的问题（`backlog`、`user-rejected`）不会被后来的结论改写。
+- **材料包里的「已经关掉的问题（历史）」表**：`review-render` 生成的材料包会在上一轮问题表后面多一张表，列出这一段已经关掉的问题——编号、级别、问题、当时的失效条件、结论（修了 / Reviewer 的反驳成立 / 用户否决 / 转待办 / 没修但写进报告 / 实测驳回 / 作废）和证据。这些编号不进 `previous`，Reviewer 也不用为它们表态；这张表的用处是让 Reviewer 知道哪些洞已经关过，别换个说法当成新问题重报。核实清单里带这一栏的条目会多一行「上次没堵住的原因」（`whyNotClosed`），用来判断是同一个洞换个说法还是更深处的新问题。
+- **🔴**：照此合入会出错的具体问题，必须写清触发路径（什么输入或操作、走到哪段代码、出什么错）。缺 `triggerPath`、`failureCondition` 三要素不齐、或者没有显式给出 `continues` 的，插件一律改记为疑问，只写进报告，不触发修复（字段要求见 `docs/review/review-standard.md` 第 3、4 节）。
 - **必须修**：不论审查者标的是几级，下面三类都单列，和 🔴 一样触发修复轮：① 用户的硬要求（代码放置和 include 顺序、patch 文件段顺序；include 顺序只有 C 族才有，`.cs` 按功能模块划分、shader 按 GPU 预算，分别见 `docs/coding/cpp.md`、`docs/coding/csharp.md`、`docs/coding/shader.md`）；② 过度修复（为一个边界情况加通用机制、配置项、不可达的防御，或顺手重构问题之外的代码）；③ 编号泄漏（代码、注释、测试名、日志里出现 Slice 编号或决定编号）。
 - **🟡 和 🟢**：已经因为 🔴 或必须修开了修复轮时，这一轮的 🟡 一起修；其余只写进报告，由用户决定要不要进待办。
-- **修复轮上限**：默认每个 Slice 最多 2 轮修复、最多派发 10 次，都在设置里改。修满 2 轮后还有 🔴 或必须修的问题就停下。
+- **修复轮上限**：默认每个 Slice 最多 2 轮修复、最多派发 10 次，都在设置里改。这个上限是在每条阻塞项都核实出结论之后才读的——先核实、后判上限，核实本身不占修复轮次；修满 2 轮后还有 🔴 或必须修的问题就停下。
 - **审查档位**：按 Slice 的侧重选 high / standard / light；每档用哪个模型和推理档位在设置里配，`route` / `effort` 空着就跟随 reviewer 角色。这一档的路由会作为派发参数传下去——前提是派发用的工具实例支持按次选模型、且这条路由在当前会话允许；实例不支持、或这次没有有效路由时不带模型参数，按该实例的 `agentOptions` 决定（回落普通 `subagent` 时继承父会话模型），**宿主拒绝这条路由时停下说明、不重试也不换模型**；报告里写实际生效的模型和档位，不静默降档或换模型。
 - **问题结局**：修了、反驳成立、用户否决、转待办，都记进模块状态，用来以后调整检查项和档位。
 

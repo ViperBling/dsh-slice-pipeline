@@ -1,6 +1,6 @@
 ---
 name: slice-review
-description: 单独审查：不走模块流程时审代码、Diff 或设计；按侧重给出分级问题、触发路径和证据，codegraph 检索约定也在这里
+description: 单独审查：不走模块流程时审代码、Diff 或设计；按侧重给出分级问题、入口、可达性、触发路径、失效条件、延续表态和证据，codegraph 检索约定也在这里
 whenToUse: 用户要单独审一段代码、一个 Diff 或一份设计时加载；模块流程里的审查由 slice_module 生成任务书，不用加载
 ---
 
@@ -18,7 +18,7 @@ Lead 加载这个 Skill 后，按注入块里的「派发角色」派一个 Revi
 2. 指南第 2 节是 codegraph 检索约定（命令、路径口径、索引维护），检索代码结构时按它执行；grep 只用于字面量文本。
 3. 把审查范围先写清楚：审哪几个文件 / 哪份设计、按什么侧重（引擎运行时、编辑器工具、Shader、验证工具、插件开发）。
 4. 审完给出分级结论：🔴 严重、🟡 中等、🟢 轻微；"必须修"三类（用户硬要求、过度修复、编号泄漏）不论级别都单列。
-5. 每条问题写"现象 → 影响 → 建议"并附证据（代码位置或命令输出）；🔴 必须写触发路径，写不出的记为疑问，不触发修复。
+5. 每条问题写"现象 → 影响 → 建议"并附证据（代码位置或命令输出），再加五样：`triggerPath`（什么输入或操作、走到哪段代码、出什么错）、`failureCondition` 三要素（`when` 触发条件 / `actual` 实际表现 / `expected` 期望表现，缺一不可）、`continues`（是不是前面某一轮同一个洞的延续，不是延续就写 `null`，不能省略）、`entry`（从哪个真实入口进来：`tool-action` 是 `slice_module` 的某个动作、`teammate-receipt` 是子智能体交回的回执或交付文件、`external-result` 是外部 CLI 的结果文件、`user-input` 是用户直接给的内容、`existing-data` 是工作区里已有的数据，只有这五个值）、`reachability`（这条分支走不走得到，四档：`certain` 按文档正常调用就会触发、`conditional` 特定合法的数据或状态组合下触发且要指出是哪一组、`contrived` 要先违反已写明的前提或极端组合才触发、`unreachable` 插件自己走不到）。🔴 和必须修项缺前三样里任意一样的，记为疑问，不触发修复；`entry` 或 `reachability` 缺失或不在各自取值表里的不挡这一条，Lead 会实测核实，复现不了的会被驳回。口径见 `docs/review/review-standard.md` 第 3、4 节。
 
 ## 边界
 

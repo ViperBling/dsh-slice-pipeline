@@ -34,7 +34,7 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 3. 和用户逐条讨论；用户确认后 `design-confirm`（可带新决定列表和用户原话；风险是 high 时还必须带 `highRiskConfirmed: true`）。插件拍基线快照、写出 Tasker 任务书。
 4. 把任务书派给 Tasker。Tasker 交回后 `check`：插件生成 patch、做机器检查、跑编译和测试。
 5. 检查通过后 `review-render` 生成审查材料包和 Reviewer 任务书，派 Reviewer；交回后 `review-ingest`。
-6. 有 🔴 或"必须修"的问题：`send_message` 把修复任务书发给**同一个** Tasker；它改完再 `check`、再出下一轮审查。
+6. 有 🔴 或"必须修"的问题：Slice 停在 `verifying`，你逐条实测验证后调 `review-verify` 交结论和证据（`result` 三选一：`confirmed` 复现了要修、`refuted` 复现不了关掉、`downgrade` 降成 🟡）；**还有 `confirmed` 的项时**插件才写修复任务书，用 `send_message` 发给**同一个** Tasker，它改完再 `check`、再出下一轮审查。
 7. 审查通过后 `report` 生成阶段报告；用户验收后 `accept`；用户自己提交后再 `submitted`（整个模块结束用 `close`）。
 
 ## 怎么派发
