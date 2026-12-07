@@ -33,12 +33,15 @@ import {
   tempDir,
   writeDelivery,
   writeFileIn,
+  fakeP4State,
   reviewFinding,
   reviewResult,
   writeReview
 } from './helpers/slice-module.js'
 import { runGit } from '../lib/slice-module/git.js'
-import { snapshotDir } from '../lib/slice-module/snapshot-git.js'
+import {
+  ensureSnapshotRepo, publishedRefCommit, snapshotCommit, snapshotDir
+} from '../lib/slice-module/snapshot-git.js'
 
 const EXEC = { agent: { id: 'lead-1' } }
 
@@ -2321,4 +2324,240 @@ test('the next review package carries the problems that are already closed', asy
   }, EXEC)
   // previous only has to cover the fix list of round 1, which never named the refuted problem.
   assert.equal(round2.ok, true, round2.text ?? round2.reason)
+})
+
+/**
+ * The empty-snapshot gate and the shapes it has to let through.
+ *
+ * The reported failure was a Slice whose baseline and both check snapshots came out with zero entries
+ * while the range named files that were really on disk, so every later diff compared two empty trees
+ * and reported "nothing changed". The fix refuses exactly that shape - a named path that is an
+ * ordinary file on disk while the tree is empty - and keeps every empty tree that is simply what the
+ * range is: a deletion taking the last file away, folders made ahead of time, a parent that only holds
+ * module directories, and files the ignore rules keep out on purpose.
+ */
+
+/** Fixture Slice id, read from the outline instead of being spelled out in the test. */
+const FIXTURE_SLICE = outlineSlices()[0].id
+
+test('a range that really is empty gives an empty snapshot instead of an error', async (t) => {
+  const world = await setupWorld(t)
+  const sliceId = FIXTURE_SLICE
+  // Deleting the last file of a range is the case the old rule got wrong: the directory shell stays on
+  // disk, the staging records the removal, `write-tree` answers with the empty tree - and the patch has
+  // to describe that deletion instead of the whole check stopping.
+  await writeFileIn(world.repo, 'gone/only.js', 'export const only = 1\n')
+  const started = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  await claimTask(world.teams, started.designTaskId)
+  await writeDesign(world.moduleDir, sliceId, { scope: ['gone/'] })
+  const ingested = await world.tool.execute({ action: 'design-ingest', moduleDir: world.moduleDir, sliceId }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  const confirmed = await world.tool.execute({
+    action: 'design-confirm', moduleDir: world.moduleDir, sliceId, userQuote: '按设计做'
+  }, EXEC)
+  assert.equal(confirmed.ok, true, confirmed.text ?? confirmed.reason)
+  await claimTask(world.teams, confirmed.implTaskId)
+  await rm(join(world.repo, 'gone', 'only.js'))
+  await writeDelivery(resultPathOf(world.moduleDir, sliceId), { filesTouched: ['gone/only.js'] })
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId, resultPath: resultPathOf(world.moduleDir, sliceId)
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  const record = JSON.parse(await readFile(checked.checkFile, 'utf8'))
+  const patch = await readFile(record.patchPath, 'latin1')
+  assert.ok(patch.includes('deleted file mode 100644'), patch)
+  assert.ok(patch.includes('-export const only = 1'), patch)
+  // "This check found nothing changed" and "this snapshot has no entries" may not read the same: the
+  // answer says which range produced the empty tree, because a silent empty answer is what made the
+  // reported failure look like an untouched Slice.
+  assert.ok(checked.text.includes('本次快照为空'), checked.text)
+
+  // The same question one snapshot at a time, for the three further shapes whose tree is legitimately
+  // empty. None of them may throw; each one comes back with the note instead.
+  const gitDir = snapshotDir(world.moduleDir, 'main')
+  await ensureSnapshotRepo(gitDir)
+  const snapshotOf = (paths, options = {}) => snapshotCommit({
+    gitDir, workTree: world.repo, sliceId, paths, message: '检查', vcs: 'git', ...options
+  })
+  // A range that names a file nobody has created yet: an ordinary green-field baseline.
+  const absent = await snapshotOf(['src/green/new.js'])
+  assert.equal(typeof absent.emptyNote, 'string', absent.tree)
+  // Folders that were made ahead of time: git stores no directory of its own, so nothing can enter.
+  await mkdir(join(world.repo, 'empty'), { recursive: true })
+  const emptyFolder = await snapshotOf(['empty/'])
+  assert.equal(typeof emptyFolder.emptyNote, 'string', emptyFolder.tree)
+  // The parent of a module directory, holding nothing but that module: the module directory is covered
+  // by `.git/info/exclude` the way `init` writes it, and the range states it as excluded as well.
+  await writeFileIn(world.repo, 'AIOut/mod-x/module.json', '{}\n')
+  await writeFileIn(world.repo, '.git/info/exclude', '/AIOut/mod-x/\n')
+  const onlyModuleContent = await snapshotOf(['AIOut/'], { excludes: ['AIOut/mod-x'] })
+  assert.equal(typeof onlyModuleContent.emptyNote, 'string', onlyModuleContent.tree)
+  // A file the ignore rules keep out: the staging reports it as skipped, so nothing was lost even though
+  // the name is an ordinary file and the tree stays empty.
+  await writeFileIn(world.repo, '.gitignore', 'local/\n')
+  await writeFileIn(world.repo, 'local/secret.txt', 'not product content\n')
+  const ignoredFile = await snapshotOf(['local/secret.txt'])
+  assert.equal(typeof ignoredFile.emptyNote, 'string', ignoredFile.tree)
+  assert.deepEqual(ignoredFile.ignored, ['local/secret.txt'])
+  assert.ok(absent.emptyNote.includes('本次快照为空'), absent.emptyNote)
+
+  // And the confirmation of a green-field Slice passes that note on instead of leaving the Lead with a
+  // baseline nobody can explain: a report that reads like an untouched Slice is what hid the failure.
+  const greenRun = await startAndConfirm(await setupWorld(t), sliceId, { design: { scope: ['src/green/new.js'] } })
+  assert.ok(greenRun.confirmed.text.includes('本次快照为空'), greenRun.confirmed.text)
+})
+
+test('a named file that stayed out of the snapshot is refused before anything moves', async (t) => {
+  const sliceId = FIXTURE_SLICE
+  const world = await setupWorld(t)
+  // The reported shape, at the moment it is still cheap to refuse: the range names a regular file that
+  // is on disk, the staging drops that content without a word, and the tree comes out empty. Content
+  // below a nested `.git` is dropped by `git add` exactly like that, in every workspace and without any
+  // ignore rule, which is why it stands in for the failure that really happened in a P4 workspace.
+  await writeFileIn(world.repo, 'nested/.git/inner.js', 'export const inner = 1\n')
+  const started = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  await claimTask(world.teams, started.designTaskId)
+  await writeDesign(world.moduleDir, sliceId, { scope: ['nested/.git/inner.js'] })
+  const ingested = await world.tool.execute({ action: 'design-ingest', moduleDir: world.moduleDir, sliceId }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  const before = await readModule(world.moduleDir)
+  await assert.rejects(
+    () => world.tool.execute({
+      action: 'design-confirm', moduleDir: world.moduleDir, sliceId, userQuote: '按设计做'
+    }, EXEC),
+    (error) => {
+      // Everything a person needs to act on it without reading the code: the Slice, the workspace vcs,
+      // the counts, the file that is on disk yet not in the tree, and what to check.
+      assert.ok(error.message.includes(sliceId), error.message)
+      assert.ok(error.message.includes('vcs：git'), error.message)
+      assert.ok(error.message.includes('1 个路径'), error.message)
+      assert.ok(error.message.includes('0 个条目'), error.message)
+      assert.ok(error.message.includes('nested/.git/inner.js'), error.message)
+      assert.ok(error.message.includes('重新取基线'), error.message)
+      return true
+    }
+  )
+  // A refused baseline moves nothing: no ref, no new revision, and the Slice still waits for the
+  // implementation to start.
+  const ref = await publishedRefCommit(snapshotDir(world.moduleDir, 'main'), `refs/slices/${sliceId}/base`)
+  assert.equal(ref.ok, true, ref.reason ?? '')
+  assert.equal(ref.commit, null)
+  const after = await readModule(world.moduleDir)
+  assert.equal(after.revision, before.revision)
+  assert.equal(after.slices[0].status, 'designed')
+
+  // A name whose presence cannot be read at all is refused as well, and that question is only asked of
+  // a name that would have to be a file: "nobody could read it" may never pass as "not created yet",
+  // because the very same silence turns work that exists into "nothing changed".
+  await assert.rejects(
+    () => snapshotCommit({
+      gitDir: snapshotDir(world.moduleDir, 'main'),
+      workTree: world.repo,
+      sliceId,
+      paths: ['nested/.git/inner.js'],
+      message: '检查',
+      vcs: 'git',
+      probeEntry: async () => {
+        const error = new Error('EACCES: permission denied, lstat')
+        error.code = 'EACCES'
+        throw error
+      }
+    }),
+    (error) => {
+      assert.ok(error.message.includes('EACCES'), error.message)
+      assert.ok(error.message.includes('nested/.git/inner.js'), error.message)
+      return true
+    }
+  )
+
+  // The same gate one stage later: the baseline of this range may be empty on purpose, but the check
+  // that cannot hold a file which is on disk has to stop before that check gets a name, a ref or a
+  // record - the reported failure had a baseline and both check snapshots come out empty.
+  const later = await setupWorld(t)
+  const laterRun = await startAndConfirm(later, sliceId, { design: { scope: ['nested/.git/inner.js'] } })
+  await claimTask(later.teams, laterRun.confirmed.implTaskId)
+  await writeFileIn(later.repo, 'nested/.git/inner.js', 'export const inner = 1\n')
+  await writeDelivery(resultPathOf(later.moduleDir, sliceId), { filesTouched: ['nested/.git/inner.js'] })
+  await assert.rejects(
+    () => later.tool.execute({
+      action: 'check', moduleDir: later.moduleDir, sliceId, resultPath: resultPathOf(later.moduleDir, sliceId)
+    }, EXEC),
+    (error) => {
+      assert.ok(error.message.includes('0 个条目'), error.message)
+      assert.ok(error.message.includes('nested/.git/inner.js'), error.message)
+      return true
+    }
+  )
+  const laterAfter = await readModule(later.moduleDir)
+  assert.equal(laterAfter.slices[0].status, 'implementing')
+  assert.deepEqual(laterAfter.slices[0].checks ?? [], [])
+  assert.equal(laterAfter.slices[0].pendingCheck ?? null, null)
+
+  // A P4 workspace, where the same refusal has to land before the changelist exists: a changelist left
+  // on the server by a baseline that never happened cannot be retried away.
+  const p4Root = join(world.root, 'p4ws')
+  await writeFileIn(p4Root, 'nested/.git/inner.js', 'export const inner = 1\n')
+  const p4 = await fakeP4State(world.root, {
+    info: { clientName: 'test-client', clientRoot: p4Root, unicode: 'enabled', clientCase: '0' },
+    opened: []
+  })
+  const p4Board = fakeAgentTeams()
+  const p4Tool = toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: PLUGIN_ROOT,
+    getConfig: () => CONFIG,
+    getTeams: () => p4Board.teams,
+    getTools: () => fakeTools(),
+    p4: p4.override,
+    now: () => '2026-02-03T04:05:06.000Z'
+  }).definition)
+  const p4ModuleDir = join(world.root, 'p4-module')
+  const p4Inited = await p4Tool.execute(initParams(p4ModuleDir, p4Root, {
+    workspaces: [{ name: 'main', vcs: 'p4', root: p4Root, build: [], tests: [] }]
+  }), EXEC)
+  assert.equal(p4Inited.ok, true, p4Inited.text ?? p4Inited.reason)
+  const outlinePath = join(p4ModuleDir, 'outline.json')
+  await writeFile(outlinePath, JSON.stringify({ slices: outlineSlices() }), 'utf8')
+  await p4Tool.execute({ action: 'outline-ingest', moduleDir: p4ModuleDir, outlinePath }, EXEC)
+  await p4Tool.execute({ action: 'outline-approve', moduleDir: p4ModuleDir, userQuote: '大纲可以' }, EXEC)
+  const p4Started = await p4Tool.execute({ action: 'slice-start', moduleDir: p4ModuleDir, sliceId }, EXEC)
+  assert.equal(p4Started.ok, true, p4Started.text ?? p4Started.reason)
+  await claimTask(p4Board.teams, p4Started.designTaskId)
+  await writeDesign(p4ModuleDir, sliceId, { scope: ['nested/.git/inner.js'] })
+  const p4Ingested = await p4Tool.execute({ action: 'design-ingest', moduleDir: p4ModuleDir, sliceId }, EXEC)
+  assert.equal(p4Ingested.ok, true, p4Ingested.text ?? p4Ingested.reason)
+  const p4Before = await readModule(p4ModuleDir)
+  await assert.rejects(
+    () => p4Tool.execute({
+      action: 'design-confirm', moduleDir: p4ModuleDir, sliceId, userQuote: '按设计做'
+    }, EXEC),
+    (error) => {
+      // The same failure spelled in P4 terms: "sync it / open it for edit" is what a P4 user can do.
+      assert.ok(error.message.includes('vcs：p4'), error.message)
+      assert.ok(error.message.includes('p4 edit'), error.message)
+      return true
+    }
+  )
+  // Nothing reached the server and nothing reached the module document: no changelist, no create
+  // request, and neither a new revision nor a CL record.
+  const p4State = await p4.read()
+  assert.equal(p4State.changes ?? null, null)
+  assert.equal(p4State.calls.some((call) => call.includes('-i')), false, JSON.stringify(p4State.calls))
+  const p4After = await readModule(p4ModuleDir)
+  assert.equal(p4After.revision, p4Before.revision)
+  assert.equal(p4After.cls ?? null, null)
+  // With the content that could not be snapshotted gone, the same confirmation goes through and creates
+  // exactly one changelist - the pre-check above must not have spent that privilege.
+  await rm(join(p4Root, 'nested'), { recursive: true, force: true })
+  const p4Confirmed = await p4Tool.execute({
+    action: 'design-confirm', moduleDir: p4ModuleDir, sliceId, userQuote: '按设计做'
+  }, EXEC)
+  assert.equal(p4Confirmed.ok, true, p4Confirmed.text ?? p4Confirmed.reason)
+  const created = await p4.read()
+  assert.deepEqual(Object.keys(created.changes ?? {}), ['100'])
+  assert.equal((await readModule(p4ModuleDir)).cls.main.number, 100)
+  // The create request does happen on the retry, which is what makes the "no create request above"
+  // assertion mean something instead of holding for every call.
+  assert.equal(created.calls.some((call) => call.includes('-i')), true, JSON.stringify(created.calls))
 })
