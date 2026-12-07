@@ -12,15 +12,15 @@
 
 | 用途 | 命令 |
 | :--- | :--- |
-| 全量测试 | `npm test`（= `node --test --test-timeout=120000 "test/**/*.test.js"`；16 个文件、231 个用例全部跑完（230 通过、1 跳过；新增回归用例后总数会变，以实跑结果为准），本机实测 29–37 秒，随机器负载波动；单条用例超过 120 秒算失败） |
-| 快测 | `npm run test:fast`（11 个文件、144 个用例的快速子集，本机实测约 2 秒，用来小步自检） |
+| 全量测试 | `npm test`（= `node --test --test-timeout=120000 "test/**/*.test.js"`；全量跑完所有 `test/**/*.test.js`，通过 / 失败 / 跳过以实跑结果为准，耗时随机器负载波动；单条用例超过 120 秒算失败） |
+| 快测 | `npm run test:fast`（门禁加骨架里最快的那批构成的快速子集，用来小步自检；比全量快得多，耗时随机器负载波动） |
 | 单文件测试 | `node --test test/config.test.js` |
 | 开发机加载插件 | `dsh plugin --profile refactor add <本目录>`，之后完整重启 Desktop / dsh-tui |
 | 确认组合层 | `dsh --profile refactor --dump-config` |
 
 - **默认只跑骨架测试**（`npm run test:fast` 加单文件测试）。默认测试集是骨架：只守门禁和主链路，不覆盖每个功能的每条分支。
-- **功能开发过程中可以写临时测试，但该功能交付前必须清理**：要么删除，要么降级成 1 条最小回归用例并并入骨架文件。临时测试命名用 `test/tmp-*.test.js`（已在 `.gitignore` 里忽略）；交付前 `ls test/*.test.js` 必须只剩 16 个文件（9 个门禁 + 7 个骨架）。
-- **如无必要不准跑全量测试，只跑自己模块特定的测试；全量 `npm test` 只在最后交付时跑一次。** 全量一次约 37 秒，但仍是验收门禁，不能拿单文件结果代替。
+- **功能开发过程中可以写临时测试，但该功能交付前必须清理**：要么删除，要么降级成 1 条最小回归用例并并入骨架文件。临时测试命名用 `test/tmp-*.test.js`（已在 `.gitignore` 里忽略）。
+- **如无必要不准跑全量测试，只跑自己模块特定的测试；全量 `npm test` 只在最后交付时跑一次。** 全量跑得慢，但仍是验收门禁，不能拿单文件结果代替。
   - 按影响面挑命令：改 `lib/slice-module/` → 先跑 `node --test test/slice-module-*.test.js`，再用 `npm run test:fast` 复核；改文档 → `node --test test/docs.test.js`；改 `lib/config.js` → `node --test test/config.test.js`；改 `skills/` → `node --test test/skills-files.test.js`；改 `package.json` → `node --test test/package.test.js`。
   - 只有出现「单文件测试通过但全量才复现」的交叉失败嫌疑，或用户明确要求时，才跑全量，并在验证结论里写明为什么非跑不可。
   - 交付前的那一次全量是门禁：必须真跑完并以它的结果为准，不能用单文件结果代替。
@@ -85,7 +85,7 @@
 
 ## 6. 测试里的硬门禁（改文档前先看）
 
-默认测试集只剩 9 个门禁文件加 7 个骨架文件，门禁全在这 9 个里：
+全量测试里有若干门禁文件，它们守住不可回退的硬约束，列在下面：
 
 - `test/docs.test.js`：文档必须存在；除 `INDEX.md` 外禁止 `§`；相对 Markdown 链接必须能解析；`rule-anchors.json` 每条锚点必须仍在指定文档；`global-agents-entry.md` ≤3500 B 且点名 3 个 Skill；`review-standard.md` ≤12000 B 且保留「现象 / 建议」；每个 `slice_module` 动作在 `docs/module/actions.md` 里恰好有一个标题；**正文没有禁用词**（范围 = `DOCS` + `skills/*/SKILL.md` + `README.md`，去掉代码块和行内代码、跳过以 `- 禁用词：` 开头的行；词表来自 `lib/config.js` 的 `DEFAULT_PLAIN_WORDS`）；**每张 Mermaid 图首行是合法图类型关键字**（`graph`、`%%{init}%%`、`---`、`block-beta` 都不合法，测试里有反例自测）。
 - `test/skills-files.test.js`：`skills/` 恰好 3 个目录；frontmatter 三键且值单行；`slice-module/SKILL.md` ≤100 行、其余 ≤80 行；description+whenToUse 每个 ≤400 B、合计 ≤2400 B；`slice-module` 注入块 ≤3500 B 且含「工具 slice_module」，另外两个含「状态：ok」且块 ≤15 行 / ≤1500 B；README 与 `INDEX.md` 必须描述模块工具与包布局。
@@ -97,7 +97,7 @@
 - `test/inject.test.js`：注入块的字数/行数预算与内容，改 `lib/inject.js` 先跑它。
 - `test/paths.test.js`：路径解析的优先级、别名回退、内容型取值的 warning 文案。
 
-- 7 个 `test/slice-module-{config,tool,receipt,wiring,standards,project-local-init,flow-design}.test.js` 是留下的骨架，守 `lib/slice-module/` 主链路；改 `lib/slice-module/` 先跑 `node --test test/slice-module-*.test.js`，细节分支不再有测试覆盖，交付前按第 2 节口径决定是否补 1 条最小回归用例。
+- `test/slice-module-*.test.js` 是留下的骨架文件，守 `lib/slice-module/` 主链路；改 `lib/slice-module/` 先跑 `node --test test/slice-module-*.test.js`，细节分支不再有测试覆盖，交付前按第 2 节口径决定是否补 1 条最小回归用例。
 
 ## 7. 代码风格与依赖
 
