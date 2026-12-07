@@ -19,6 +19,7 @@
 - 什么时候调：每个新会话开头；用户问"现在到哪了"时。
 - 必填参数：`moduleDir`（或 `module`）。
 - 返回什么：模块版本、契约版本、大纲状态、设计豁免（本模块已豁免几片，括号里点名其中已退回的片——退回的片也算在片数里；模块级豁免是有、已撤销还是无）、每个 Slice 的状态和依赖、每个 P4 工作区的模块 CL、预算用量、快照库大小（超过设置里的提醒值时才提醒）、建议下一步；团队模式开着时会顺手补建还需要的任务。
+- 看表那一行：摘要里固定有一行「在途派发」，逐个列出还等着子智能体的 Slice、是哪个子智能体、已经派出多少分钟、有没有超过 `convergenceReminderMinutes`；没有在途就写「没有」，这一项设成 0 时每条后面标「超时提醒已关闭」。超时不只在 `status` 里出现：其他动作返回的 `text` 最前面会插 ⏰ 横幅，并带 `overdue: { role, name, minutes, part, round }`（同时超时几条横幅就逐条列，字段给等得最久的那条）。看表怎么写、收件怎么清，见 `docs/shared/agent-dispatch.md` 的「催促提醒」一节。
 - 下一步：按"建议下一步"里说的动作继续。
 
 ### `decide`
@@ -54,6 +55,7 @@
 - 什么时候调：用户说"做 S03"；设计稿过期或设计稿要求拆分时，也用它重新派 Designer。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`；需要从 Lead 会话调用（要拿任务板和团队状态）。可选 `preview`（布尔；`true` 时只算本片各类别的覆盖情况，不写任务书、不改状态、不扣派发次数）和 `waiveDesign`（`true` 时跳过 Designer 派发，必须同时带 `userQuote`；模块级豁免已经打开时可以不带原话。模块级豁免生效时对单片传 `false`，这一片照常派 Designer，旧的 `slice.waiver` 归档进 `waiverHistory`）。
 - 返回什么：`taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint`、`handoff`（`role` 是 `designer`，指向这次的设计任务书）、设计稿任务编号、`convergenceReminderMinutes`、`waiver`（没走豁免、照常派 Designer 时是 `null`）；依赖没交付会直接报错，团队模式、工具或映射实例有问题时返回 `needsUser`，P4 工作区没有允许的代码扩展名时也返回 `needsUser`（这时不派 Designer）。还会带本片六个类别的覆盖情况：`alignment`（`covered` 是已覆盖的类别和决定编号，`missing` 是还缺的必需类别，`unclassified` 是没进覆盖的那几条）和 `alignmentTable`（6 行 Markdown 表，列是类别、对应编号和一句话摘要）。
+- 看表和超时提醒：真正派出 Designer 时，这次写操作会在 Slice 上记一条看表 `dispatchWatch = { role, name, part, round, at }`（角色、子智能体名字、哪一段、第几轮、什么时候派出）；任务书写不进去就直接报错、不记看表，所以不会出现「其实没人可等却报了超时」。从派出那一刻起，只要超过 `convergenceReminderMinutes` 还没被 `design-ingest` 收件，之后每次动作返回的 `text` 最前面就插 ⏰ 横幅并带 `overdue: { role, name, minutes, part, round }`，`status` 的「在途派发」行也一直列着它；`design-ingest` 收到设计稿就按角色清掉这条。带 `preview: true` 和设计被豁免时都不派 Designer，也不写看表。其余角色（Tasker、Reviewer）的看表规则见 `docs/shared/agent-dispatch.md` 的「催促提醒」一节。
 - `alignment` 三个字段怎么读：`covered` **只统计六类**（`goal` / `non-goal` / `acceptance` / `constraint` / `edge-case` / `scope`），和 `alignmentTable` 的六行一一对应；`missing` 只列必需的四类里还缺的。`kind` 传的是 `other`、或者当初压根没传 `kind` 的决定**不算覆盖**，改放在 `unclassified` 里，形状是 `{ other: ['D06'], none: ['D07'] }`（记成 `other` 的进 `other`，没记类别的进 `none`）。这几条不进六行表，但不会被悄悄吞掉：返回文字里单独有一行点出它们——「另有 other N 条（编号），没有分类 N 条（编号）：它们不算覆盖，也不进上面的表」，用来分清「还没讨论」和「讨论过、但记的类别不在上面这六类里」。被 `replaces` 作废的决定两边都不出现。
 - 缺类别时怎么办：`alignment.missing` 不为空时返回里带 `needsUser`，返回文字里点出缺哪几类。这不是失败：任务书照常写，派发照常能进行。但派之前你要先把 `alignmentTable` 拿给用户，缺哪类问哪类；用户答完用 `decide` 带对应的 `kind` 记一条，不要自己补，也不要用 `other` 凑覆盖。`edge-case` 和 `scope` 是建议类别，缺了不进 `missing`，用户说这回定不下来时可以留空。
 - 只读预览：带 `preview: true` 时只算本片各类别的覆盖情况，返回 `alignment` 和 `alignmentTable`（`alignment` 同样带 `unclassified`；缺必需类别时还带 `needsUser: true`），不写任务书、不改状态、不扣派发次数。推荐流程是：先用 `preview: true` 调一次，把 `alignmentTable` 给用户看，缺哪类用 `decide` 带对应的 `kind` 补录，再不带 `preview` 调一次 `slice-start` 正式开工。
@@ -75,7 +77,7 @@
 
 - 什么时候调：用户确认设计稿后。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`、`userQuote`；可选 `decisions`（`[{ text, reason }]`，每条会得到新的 D 编号）、`highRiskConfirmed`（风险等级 high 时必须传 `true`）。
-- 返回什么：拍好的基线、`taskBookPath`、`sha12`、`handoff`（`role` 是 `tasker`，指向这次写出的实现任务书）、`implPath`（Tasker 应该写的交付文件绝对路径）、`dispatchMessage`、`dispatchHint`、实现任务编号、新 D 编号、P4 工作区的模块 CL；设计范围和其他模块改过的文件重叠时给 `otherModules` 和一行提醒。
+- 返回什么：拍好的基线、`taskBookPath`、`sha12`、`handoff`（`role` 是 `tasker`，指向这次写出的实现任务书）、`implPath`（Tasker 应该写的交付文件绝对路径）、`dispatchMessage`、`dispatchHint`、实现任务编号、新 D 编号、P4 工作区的模块 CL；这一派同样是真派发，会在 Slice 上写一条 Tasker 看表（规则见 `docs/shared/agent-dispatch.md` 的「催促提醒」一节）；设计范围和其他模块改过的文件重叠时给 `otherModules` 和一行提醒。
 - 实现任务书带什么：这一片已确认的决定，以及交付规范（`docs/patch-delivery/standard.md`）、代码编写标准（`docs/coding/standard.md`，设计原则、架构简洁、性能、diff 段序和交付要求）和用语规范（`docs/shared/plain-language.md`）的绝对路径；Tasker 按这三份规范写代码和写给人看的文字。
 - 下一步：把 `dispatchMessage` 原样交给 `dispatchHint.tool` 指定的 Tasker 工具实例（按约定找不到实例时才是 `subagent`）；Tasker 交回后调用 `check`。
 
@@ -92,6 +94,7 @@
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`，以及交付文件——以下三选一：`resultPath`（绝对路径，必须在 `<sliceDir>/results/` 下、且是 `.json`）、`implPath`（同一份交付文件的另一个名字）、`receipt`（Tasker 交回的 JSON 回执，路径取里面的 `artifactPath`）；可选 `findingsPath` 加 `findingsSha12`（修复轮传本轮修复清单的路径和指纹，只收正好是本轮那一份）、`userOwned`（用户确认是自己的范围外改动，必须同时给 `userQuote`）、`run_in_background`（编译和测试放到后台跑，跑完通过任务通知回来）。
 - 返回什么：通过时给 `checkFile`、patch 文件数与增删行数；不通过时给 `checkFile` 和失败原因列表；两种情况都带 `handoff`（`role` 是 `tasker`，指向这次留下的检查文件）；后台跑时先返回 `jobId`、`handoff` 是 `null`，结果随后从任务通知里来；需要用户决定（要补范围、要改契约、文件已经开在别的 CL 里）时返回 `needsUser`，Slice 停在等你决定。patch 和其他模块改过的文件重叠时给 `otherModules` 和一行提醒，不影响判断。
 - `resultPath`、`implPath`、`receipt.artifactPath` 是同一份交付文件的三个名字：任选一个就够，也可以同时传；同时传两个以上必须指向同一个文件，指向不同文件会被拒绝。传了 `receipt` 就按完整回执核对（`role` 要是 `tasker`、指纹要和磁盘字节一致、`taskBookSha12` 要和这次的任务书对上）。
+- 收件和打回都动看表：这次收件按 `role` 加 `part` 清掉 Tasker 的那条看表；不通过把活打回 Tasker 时，打回本身也是一次派发，会建一条新看表，超时后照样在返回最前面插 ⏰ 横幅并带 `overdue` 字段（见 `docs/shared/agent-dispatch.md` 的「催促提醒」一节）。
 - 下一步：通过就调用 `review-render`；不通过就把 `checkFile` 路径用 `send_message` 发给 Tasker，改完重新 `check`。
 - 仓库里有模块目录时还有几条额外前提：交付清单里不能点名模块自己的路径；每个模块目录都得仍被按目录忽略、没有被暂存、也没进当前提交。这个忽略规则由 `init` 在项目内建模块时自动写进仓库自己的 `.git/info/exclude`（写 `/AIOut/<模块名>/`，已有等价规则就不重复写，然后当场复核一遍；不改项目的 `.gitignore`），之后只要那条规则或等价的 `.gitignore` / 全局排除文件还生效就算数；P4 工作区没有可写的忽略文件，改查 `p4 opened` 里有没有打开模块自己的路径。以前留下的基线、上一次检查的快照或审查引用的快照如果已经混进了模块文件，`check` 和 `review-render` 会直接拒绝并说明是哪几条路径。检查阶段不会替你改写已有快照、取消暂存或补忽略规则；按提示修好后重新 `check` 即可，被拒绝的那次不算一次检查。
 
@@ -99,7 +102,7 @@
 
 - 什么时候调：`check` 通过后，要派 Reviewer 时；第 2 轮起可传 `full: true` 强制全量复审。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`；可选 `full`（布尔）。
-- 返回什么：审查材料包路径、`taskBookPath`、`sha12`、`handoff`（`role` 是 `reviewer`，指向本轮任务书）、`codeReview`（`{ reviewPath }`，内置 Reviewer 要写的审查结果文件）、`dispatchMessage`、`dispatchHint`、`resultPath`、本轮审查的档位、`convergenceReminderMinutes`、审查范围（全量还是只看增量）和原因；`dispatchHint` 的工具按 `subagent_reviewer` 约定自动找（设置里 `subagentTools.reviewer` 可覆盖，都没有才是 `subagent`）；它里面的模型和推理档位来自插件设置里该档位的配置，`route` / `effort` 留空时才跟 reviewer 角色，这一档的路由同时用于返回文字里的摘要和 `dispatchHint`，两处说的是同一个模型。那个工具实例支持按次选模型、且这条路由在当前会话允许时，就把有效路由和推理档位作为参数传下去；否则以该实例的 `agentOptions` 为准（回落普通 `subagent` 时继承父会话模型）。被拒时停下说明，让用户去 profile 的 `subagent-model-selection-settings.config.allowedModels` 确认这条路由或新开一个会话，不要换成别的模型。Reviewer 开着外部 CLI 时改给 `externalDispatch`（`cli` 和 `args`）、`codeReview` 是 `null`，把 `args` 原样交给 `external_agent_run`，返回的 `resultPath` 再交给 `review-ingest`。外部审查用完整模型 id，不传内置的推理档位和分档模型。任务书里还带用户设定的审查标准绝对路径（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就在任务书里标注"缺失，请报告这个路径"，让 Reviewer 报给你），以及代码编写标准 `docs/coding/standard.md` 的绝对路径——判架构、性能和交付纪律时以它为准。
+- 返回什么：审查材料包路径、`taskBookPath`、`sha12`、`handoff`（`role` 是 `reviewer`，指向本轮任务书）、`codeReview`（`{ reviewPath }`，内置 Reviewer 要写的审查结果文件）、`dispatchMessage`、`dispatchHint`、`resultPath`、本轮审查的档位、`convergenceReminderMinutes`、审查范围（全量还是只看增量）和原因；`dispatchHint` 的工具按 `subagent_reviewer` 约定自动找（设置里 `subagentTools.reviewer` 可覆盖，都没有才是 `subagent`）；它里面的模型和推理档位来自插件设置里该档位的配置，`route` / `effort` 留空时才跟 reviewer 角色，这一档的路由同时用于返回文字里的摘要和 `dispatchHint`，两处说的是同一个模型。那个工具实例支持按次选模型、且这条路由在当前会话允许时，就把有效路由和推理档位作为参数传下去；否则以该实例的 `agentOptions` 为准（回落普通 `subagent` 时继承父会话模型）。被拒时停下说明，让用户去 profile 的 `subagent-model-selection-settings.config.allowedModels` 确认这条路由或新开一个会话，不要换成别的模型。Reviewer 开着外部 CLI 时改给 `externalDispatch`（`cli` 和 `args`）、`codeReview` 是 `null`，把 `args` 原样交给 `external_agent_run`，返回的 `resultPath` 再交给 `review-ingest`。外部审查用完整模型 id，不传内置的推理档位和分档模型。任务书里还带用户设定的审查标准绝对路径（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就在任务书里标注"缺失，请报告这个路径"，让 Reviewer 报给你），以及代码编写标准 `docs/coding/standard.md` 的绝对路径——判架构、性能和交付纪律时以它为准。派出（含重派）时会在 Slice 上写一条按 `part` 加 `round` 认人的 Reviewer 看表，交回后由 `review-ingest` 清掉，超时提醒见 `docs/shared/agent-dispatch.md` 的「催促提醒」一节。
 - 审查停在 `reviewing`、这一轮还没收到结果时，可以再调一次 `review-render` 重派：沿用原来的段、轮次、材料包和团队任务，只换新的派发编号和任务书，返回 `redispatch: true`，每次占一次派发预算。代码或检查变了要先重新 `check`，不能跳过检查重派。
 - 下一步：内置 Reviewer 就把 `dispatchMessage` 原样交给 `dispatchHint.tool` 指定的工具实例（按约定找不到实例时才是 `subagent`）；Reviewer 交回后调用 `review-ingest`。
 
@@ -107,7 +110,7 @@
 
 - 什么时候调：Reviewer 交回审查结果后。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`，以及审查结果文件——以下三选一：`resultPath`（审查结果 JSON 的绝对路径）、`codeReview`（`{ reviewPath, sha12? }`，审查结果文件的另一个名字，带了指纹就要和磁盘字节一致）、`receipt`（Reviewer 交回的 JSON 回执，路径取里面的 `artifactPath`，`role` 要是 `reviewer`）。`resultPath`、`codeReview.reviewPath`、`receipt.artifactPath` 是同一份文件的三个名字：任选一个就够，也可以同时传；同时传两个以上必须指向同一个文件，指向不同文件会被拒绝。
-- 返回什么：各级问题数量、问题编号、`handoff`（通过时 `role` 是 `reviewer`、指向这轮结果文件）、下一步（逐条核实、进入报告、还是停下等用户）；有 🔴 或必须修时给一张核实清单（见下一条）。修复清单的 `findingsPath`、`findingsSha12` 和 `implPath` 改由 `review-verify` 判定还有要修的项时给出。
+- 返回什么：各级问题数量、问题编号、`handoff`（通过时 `role` 是 `reviewer`、指向这轮结果文件）、下一步（逐条核实、进入报告、还是停下等用户）；有 🔴 或必须修时给一张核实清单（见下一条）。收件成功后按 `role` 加 `part` 加 `round` 清掉这一轮 Reviewer 的看表，别的轮次、别的角色不动。修复清单的 `findingsPath`、`findingsSha12` 和 `implPath` 改由 `review-verify` 判定还有要修的项时给出。
 - 外部审查还要求：`resultPath` 必须是当前这次派发成功返回的那个文件，同一个目录同一个文件名，不接受复制件、子目录副本、链接或旧的 `results/` 文件；发起这次派发的会话没变才收，换了会话要重新 `review-render`。插件核对派发编号、任务书指纹、宿主写的收件凭据、当前段和轮次，并检查工作区是否还和最后一次检查一致。核对通过后走同一套问题校验和分类，结论、计数、修复轮、下一段和任务板都按原规则处理；不通过就什么都不写。团队任务没标上时返回里写明原因，再调用一次 `review-ingest` 只补办那个任务。
 - 外审结果文件的 Schema 比内置通道宽：`triggerPath`、`failureCondition`、`continues`、`whyNotClosed` 已经不在必填项里，`entry`、`reachability` 也不再限定枚举。判据缺失的条目不再整轮拒收，而是和内置通道落到同一个疑问分类器上——缺 `triggerPath`、`failureCondition` 三要素不齐、没显式给出 `continues` 的 🔴 或必须修项照样只当疑问、不开修复轮；`entry` / `reachability` 写了别的值也不拒收，只在核实清单里标出来。
 - 上面这段放宽有个例外要记清：类型约束还在。外置通道里 `triggerPath`、`whyNotClosed`、`entry`、`reachability` 必须是字符串，`continues` 必须是字符串或 `null`，`failureCondition` 必须是对象；写成数字这类对不上的值会被宿主 Schema 直接拒收，走不到疑问分类器。内置通道对 `failureCondition`、`continues`、`whyNotClosed`、`entry`、`reachability` 的类型错误是照收的（当疑问或线索处理），只有 `triggerPath` 不是字符串时也会退回整轮。所以「两条通道一样宽」只在判据缺失这件事上成立。
@@ -125,7 +128,7 @@
 - 核对什么：Slice 必须停在 `verifying`；`verdicts` 必须正好覆盖这一轮的核实清单——缺一条、多一条、编号重复都直接报错，一条结论都不记。已经交出结论的项不用再交一次，只需给还没有结论的那几条（全都有结论时不传 `verdicts` 也能调）。
 - 落结论前先确认工作区还是被审的那一版：插件再比一次工作区，和最后一次 `check` 对不上就拒绝这次核实，并当场作废这一轮的审查记录和核实清单（这一轮的问题一并关掉，结论记 `invalidated`），状态按最后一次 `check` 的来源回到 `implementing`（那次 `check` 来自修复轮则回 `fixing`）。重检路径写在报错里：让 Tasker 把改动重新交回来 → `check` → `review-render` 开新的一轮，不要拿旧清单交结论。
 - 预算不够不丢结论：结论先写进问题记录，再去看派发额度。额度不够时结论照样留着，只把待核实清单收窄——`verify.issueIds` 清空并标 `pendingDispatch`，Slice 停在预算停下；用户同意加次数后用 `resolve` 回到 `verifying`，再调一次 `review-verify` 就只用补还没结论的项，已经交过的不会再问一遍。已经关掉的问题不会被后来的结论改写：用户判 `backlog` 或 `user-rejected` 关掉的那条，即使本轮的结论是 `refuted` 也不会变成 `refuted-by-verify`，它保留用户给的结局。
-- 返回什么：每条结论的结局和还剩几条要修；还有 `confirmed` 的项时当场开修复轮——扣一次派发次数、写修复清单和修复任务书，给 `findingsPath`、`findingsSha12`（这轮修复清单和它的指纹）、`implPath`（Tasker 应该写的交付文件）、`taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint` 和 `handoff`（`role` 是 `tasker`、指向修复任务书），Slice 置为 `fixing`；全被打回或降级时这一轮算过，Slice 进 `reviewed`，`handoff` 是 `reviewer`、指向这一轮的审查结果文件。这一段后面还有下一段时，返回的是下一段的实现任务书和派发消息。
+- 返回什么：每条结论的结局和还剩几条要修；还有 `confirmed` 的项时当场开修复轮——扣一次派发次数、写修复清单和修复任务书，给 `findingsPath`、`findingsSha12`（这轮修复清单和它的指纹）、`implPath`（Tasker 应该写的交付文件）、`taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint` 和 `handoff`（`role` 是 `tasker`、指向修复任务书），Slice 置为 `fixing`；全被打回或降级时这一轮算过，Slice 进 `reviewed`，`handoff` 是 `reviewer`、指向这一轮的审查结果文件。这一段后面还有下一段时，返回的是下一段的实现任务书和派发消息。开了修复轮（或交出下一段）就是又真的派给 Tasker 一次，会写一条新的 Tasker 看表，超时提醒见 `docs/shared/agent-dispatch.md` 的「催促提醒」一节。
 - 停下：修满轮次（`fix-limit`）只在每条阻塞项都有本轮结论之后才判定，预算不足也先留住结论再停；两种情况都不开修复轮，等用户决定。
 - 下一步：开了修复轮就把 `dispatchMessage` 原样发给同一个 Tasker，交回后 `check`、再 `review-render`；进 `reviewed` 就调用 `report`；还有下一段就按 `dispatchHint` 派下一次实现。
 
@@ -133,7 +136,7 @@
 
 - 什么时候调：Slice 停在"等你决定"（`blocked`）、用户给出处理意见后。它只在 Slice 停下时可用：没停下时会直接拒绝，原话是"现在的状态是……，处理停下只用于等你决定的 Slice"。所以要驳回的问题不走这里：核实时用 `review-verify` 判 `refuted`；修复轮已经开起来（Slice 是 `fixing`）时走修复任务书里的 `refuted`（见 `review-ingest`）。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`、`userQuote`；可选 `issueOutcomes`（`[{ id, outcome }]`，`outcome` 三选一：`fix` 要修，`user-rejected` 用户否决这条，`backlog` 转进模块待办；后两种都把问题关掉，`backlog` 另外记一条待办）、`addFixRounds`、`addDispatches`（非负整数，给这个 Slice 加预算）。停下时用 `issueOutcomes` 表态：`user-rejected` 判定这条不成立、把问题关掉，`fix` 判定还要修、接着开修复轮。
-- 返回什么：解除停下后的状态，以及下一步（继续修、进入报告、或者再次停下并说明原因）；开修复轮时给 `findingsPath`、`findingsSha12`、`implPath` 和 `handoff`（`role` 是 `tasker`、指向修复任务书）。依赖的 Slice 被 `revert` 退回时，下游的停下也用 `resolve` 解除，状态回到退回前的样子。
+- 返回什么：解除停下后的状态，以及下一步（继续修、进入报告、或者再次停下并说明原因）；开修复轮时给 `findingsPath`、`findingsSha12`、`implPath` 和 `handoff`（`role` 是 `tasker`、指向修复任务书）。补发这一次、或者派下一段，都是真的又交给 Tasker 一次，会建一条新看表；只把预算加回去、没有真派发的停下不建表。之后超过 `convergenceReminderMinutes` 没交回，动作返回的 `text` 最前面会插 ⏰ 横幅并带 `overdue` 字段（见 `docs/shared/agent-dispatch.md` 的「催促提醒」一节）。依赖的 Slice 被 `revert` 退回时，下游的停下也用 `resolve` 解除，状态回到退回前的样子。
 - 加预算不等于放行：只传 `addFixRounds` / `addDispatches`、不传 `issueOutcomes` 时，插件只把预算加回去，不会顺势开修复轮。这一轮还没有实测结论的阻塞项会带着核实清单回到 `verifying`——返回 `next: "verify"`、`round` 和 `verifyIds`，下一步是先调 `review-verify` 交结论。内部那个跳过核实的开关（`skipVerify`）只对「这一轮已经实测出结论」的项、或者「用户用 `issueOutcomes` 逐项裁决成 `fix`」的项生效；加轮次、加派发次数都不算对某条问题表过态，所以它们挡不住那几条回去核实。
 - 审查重派把派发预算用完的停下另算：它标着这一轮没有收到结果，`resolve` 加完次数后只把状态放回 `reviewing` 并提示 `review-render`，不动审查记录、问题数量和计数。
 - `scope`、`contract` 两类停下不能用它：`scope` 停下（改到了范围外的路径）先用 `scope-add` 把路径补进范围，`contract` 停下（要改契约）先用 `decide` 记下用户的决定；`issueOutcomes` 只处理审查相关的停下（争议、修满轮次、派发预算这三种）。

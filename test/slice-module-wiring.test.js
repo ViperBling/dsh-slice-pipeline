@@ -7,7 +7,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -44,13 +44,14 @@ const FULL_CONFIG = {
   plainWords: [...DEFAULT_PLAIN_WORDS]
 }
 
-function makeTool({ teams, tools, config = FULL_CONFIG } = {}) {
+function makeTool({ teams, tools, config = FULL_CONFIG, clock = null } = {}) {
   return toCanonicalDefinition(createSliceModuleTool({
     pluginRoot: PLUGIN_ROOT,
     getConfig: () => config,
     getTeams: () => teams,
     getTools: () => tools,
-    now: () => '2026-02-03T04:05:06.000Z'
+    // The clock a test can move: every watch and every reminder reads this one value.
+    now: typeof clock === 'function' ? clock : () => '2026-02-03T04:05:06.000Z'
   }).definition)
 }
 
@@ -127,7 +128,7 @@ async function writeNeighbourModule(dir, { workspaceRoot, sliceId = 'S03', statu
 }
 
 /** A repository with one source file, plus an initialised module and an approved two-slice outline. */
-async function setupModule(t, { config = FULL_CONFIG, teams = null, tools = null, neighbour = null } = {}) {
+async function setupModule(t, { config = FULL_CONFIG, teams = null, tools = null, neighbour = null, clock = null } = {}) {
   const root = await tempDir(t)
   const repo = await initRepo(join(root, 'repo'))
   await writeFileIn(repo, 'src/logic.cpp', 'int Compute(int value) { return value + 1; }\n')
@@ -142,7 +143,8 @@ async function setupModule(t, { config = FULL_CONFIG, teams = null, tools = null
   const tool = makeTool({
     teams: teams === null ? board.teams : teams,
     tools: tools === null ? fakeTools() : tools,
-    config: effective
+    config: effective,
+    clock
   })
   await tool.execute(initParams(moduleDir, repo, {
     workspaces: [{ name: 'main', vcs: 'git', root: repo, build: [], tests: [] }]
@@ -164,11 +166,8 @@ async function claimNewest(board, word) {
   return taskId
 }
 
-/** Take the Slice to `implementing` with a changed file and a delivered result file. */
-async function designAndImplement(world, { design = {}, delivery = {}, designMd = '# 设计稿\n' } = {}) {
-  const started = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
-  assert.equal(started.ok, true, started.text ?? started.reason)
-  await claimNewest(world.board, '设计')
+/** Write the two design files the built-in Designer delivers. */
+async function writeDesignFiles(world, { design = {}, designMd = '# 设计稿\n' } = {}) {
   await writeFileIn(world.moduleDir, 'S01/design.md', designMd)
   await writeFile(join(world.moduleDir, 'S01', 'design.json'), `${JSON.stringify({
     focus: 'plugin-dev',
@@ -181,6 +180,14 @@ async function designAndImplement(world, { design = {}, delivery = {}, designMd 
     questions: [],
     ...design
   }, null, 2)}\n`, 'utf8')
+}
+
+/** Take the Slice to `implementing` with a changed file and a delivered result file. */
+async function designAndImplement(world, { design = {}, delivery = {}, designMd = '# 设计稿\n' } = {}) {
+  const started = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  await claimNewest(world.board, '设计')
+  await writeDesignFiles(world, { design, designMd })
   const ingested = await world.tool.execute({ action: 'design-ingest', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
   const confirmed = await world.tool.execute({
     action: 'design-confirm', moduleDir: world.moduleDir, sliceId: 'S01', userQuote: '按设计做'
@@ -318,6 +325,252 @@ test('the convergence reminder is part of the dispatch answer', async (t) => {
   const quiet = await off.tool.execute({ action: 'slice-start', moduleDir: off.moduleDir, sliceId: 'S01' }, EXEC)
   assert.equal(quiet.convergenceReminderMinutes, 0)
   assert.equal(/还没交回/.test(quiet.text), false, quiet.text)
+})
+
+test('every dispatch is watched until its receipt comes back, and a silent child is reported on every later answer', async (t) => {
+  // The reminder sentence is only a mechanism if the dispatch is remembered: the clock below is moved by
+  // the test, so "2 minutes passed" is a fact of the module document instead of a promise in a sentence.
+  const clock = { at: '2026-02-03T04:05:06.000Z' }
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 1 }, clock: () => clock.at
+  })
+
+  // A task book that could not be written hands the Lead no dispatch parameters at all, so nothing may be
+  // left waiting for a Designer that was never sent anywhere: the watch is written only after the book is.
+  await mkdir(join(world.moduleDir, 'S01'), { recursive: true })
+  await writeFile(join(world.moduleDir, 'S01', 'tasks'), 'not a folder\n', 'utf8')
+  await assert.rejects(
+    () => world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC),
+    /任务书 .* 写不进去/
+  )
+  // A watch that was not really handed out would turn every later answer into a false alarm, so the same
+  // question is asked with the clock already past the reminder setting.
+  clock.at = '2026-02-03T04:07:06.000Z'
+  const nobody = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.equal((await readModule(world.moduleDir)).slices[0].dispatchWatch, undefined)
+  assert.match(nobody.text, /在途派发：没有/)
+  assert.equal(nobody.overdue, undefined)
+  assert.equal(/已超时/.test(nobody.text), false, nobody.text)
+  await rm(join(world.moduleDir, 'S01', 'tasks'), { force: true })
+
+  // The dispatch answer is never its own alarm: the watch only starts counting from the dispatch.
+  clock.at = '2026-02-03T04:30:00.000Z'
+  const started = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  assert.equal(started.overdue, undefined)
+  assert.deepEqual((await readModule(world.moduleDir)).slices[0].dispatchWatch, {
+    role: 'designer', name: 'designer-s01', part: null, round: null, at: '2026-02-03T04:30:00.000Z'
+  })
+
+  // Still inside the setting: status names what is out and for how long, and no answer carries a banner.
+  clock.at = '2026-02-03T04:30:36.000Z'
+  const waiting = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.equal(waiting.overdue, undefined)
+  assert.match(waiting.text, /在途派发：Subagent `designer-s01` 已经派出 0 分钟，设定 1 分钟，还没超时/)
+
+  // Past the setting: the banner is the first thing in the text and the facts come back as a field.
+  clock.at = '2026-02-03T04:32:00.000Z'
+  const late = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.match(late.text, /^⏰ 已超时：Subagent `designer-s01` 自 2026-02-03T04:30:00\.000Z 派出后已 2 分钟没有交回（设定 1 分钟）。/u)
+  assert.match(late.text, /先用 `send_message` 问一下进展/)
+  assert.deepEqual(late.overdue, { role: 'designer', name: 'designer-s01', minutes: 2, part: null, round: null })
+
+  // The delivery clears the watch, and the answer that took it back is not also an alarm about it.
+  await claimNewest(world.board, '设计')
+  // A Slice in two parts: the passing review below is what hands the next part to the same Tasker.
+  await writeDesignFiles(world, { design: { split: { needed: false, parts: ['先做状态', '再做动作'] } } })
+  const ingested = await world.tool.execute({ action: 'design-ingest', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  assert.equal(ingested.overdue, undefined)
+  assert.equal(/已超时/.test(ingested.text), false, ingested.text)
+  assert.equal((await readModule(world.moduleDir)).slices[0].dispatchWatch, undefined)
+  const settled = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.equal(settled.overdue, undefined)
+  assert.match(settled.text, /在途派发：没有/)
+
+  // Every other dispatch is watched the same way, in the very write that counts it, and every receipt
+  // drops only its own watch: the Tasker of design-confirm, then the Reviewer of round 1 of this part.
+  const confirmed = await world.tool.execute({
+    action: 'design-confirm', moduleDir: world.moduleDir, sliceId: 'S01', userQuote: '按设计做'
+  }, EXEC)
+  assert.equal(confirmed.ok, true, confirmed.text ?? confirmed.reason)
+  assert.deepEqual((await readModule(world.moduleDir)).slices[0].dispatchWatch, {
+    role: 'tasker', name: 'tasker-s01', part: 'S01-a', round: null, at: '2026-02-03T04:32:00.000Z'
+  })
+  await claimNewest(world.board, '实现')
+  await writeFileIn(world.repo, 'src/logic.cpp', 'int Compute(int value) { return value + 2; }\n')
+  await writeDelivery(resultPathOf(world.moduleDir), { filesTouched: ['src/logic.cpp'] })
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  assert.equal((await readModule(world.moduleDir)).slices[0].dispatchWatch, undefined)
+
+  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  assert.deepEqual((await readModule(world.moduleDir)).slices[0].dispatchWatch, {
+    role: 'reviewer', name: 'reviewer-s01-a-r1', part: 'S01-a', round: 1, at: '2026-02-03T04:32:00.000Z'
+  })
+  await writeReview(rendered.resultPath, reviewResult({ checklistSize: rendered.checklistSize }))
+  const ingestedReview = await world.tool.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath
+  }, EXEC)
+  assert.equal(ingestedReview.ok, true, ingestedReview.text ?? ingestedReview.reason)
+  assert.equal(ingestedReview.partId, 'S01-b')
+  // The next part goes out with the same Tasker in that very write, so it is watched from here on.
+  assert.deepEqual((await readModule(world.moduleDir)).slices[0].dispatchWatch, {
+    role: 'tasker', name: 'tasker-s01', part: 'S01-b', round: null, at: '2026-02-03T04:32:00.000Z'
+  })
+
+  // Zero switches the whole mechanism off, as it always switched the sentence off.
+  const offClock = { at: '2026-02-03T04:05:06.000Z' }
+  const off = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 0 }, clock: () => offClock.at
+  })
+  await off.tool.execute({ action: 'slice-start', moduleDir: off.moduleDir, sliceId: 'S01' }, EXEC)
+  offClock.at = '2026-02-04T04:05:06.000Z'
+  const quiet = await off.tool.execute({ action: 'status', moduleDir: off.moduleDir }, EXEC)
+  assert.equal(quiet.overdue, undefined)
+  assert.equal(/已超时/.test(quiet.text), false, quiet.text)
+  assert.match(quiet.text, /超时提醒已关闭/)
+})
+
+test('the watch follows the part that is really out, and an earlier delivery cannot settle it', async (t) => {
+  // No fix round is left, so the reproduced blocker below stops the round and the user decides what
+  // happens to it; that is the shortest way to the write that hands the next part to the Tasker.
+  const world = await setupModule(t, { config: { ...FULL_CONFIG, budget: { fixRounds: 0, dispatches: 10 } } })
+  // A Slice in two parts: every part is dispatched, checked and reviewed on its own.
+  const { confirmed } = await designAndImplement(world, {
+    design: { split: { needed: false, parts: ['先做状态', '再做动作'] } }
+  })
+  assert.equal(confirmed.ok, true, confirmed.text ?? confirmed.reason)
+  const runCheck = () => world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  const first = await runCheck()
+  assert.equal(first.ok, true, first.text ?? first.reason)
+  // The check settles the watch of the part the delivery answers and keeps that part on the record.
+  const afterFirst = (await readModule(world.moduleDir)).slices[0]
+  assert.equal(afterFirst.dispatchWatch, undefined)
+  assert.equal(afterFirst.checks.at(-1).part, 'S01-a')
+
+  // The Reviewer of this part and round is watched exactly, and its receipt drops exactly that one watch.
+  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  assert.deepEqual((await readModule(world.moduleDir)).slices[0].dispatchWatch, {
+    role: 'reviewer', name: 'reviewer-s01-a-r1', part: 'S01-a', round: 1, at: '2026-02-03T04:05:06.000Z'
+  })
+  await writeReview(rendered.resultPath, reviewResult({
+    checklistSize: rendered.checklistSize,
+    findings: [{
+      severity: 'red',
+      category: 'bug',
+      file: 'src/logic.cpp',
+      line: 1,
+      issue: '读数为空时结算会崩',
+      impact: '结算直接失败',
+      fix: '补上空读数',
+      evidence: 'int Compute(int value)',
+      triggerPath: '读数为空时调用结算',
+      checkItem: null,
+      continues: null,
+      failureCondition: { when: '读数为空且带取消标记时调用结算', actual: '抛出 TypeError', expected: '返回 0' }
+    }]
+  }))
+  const ingested = await world.tool.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath
+  }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  assert.equal(ingested.status, 'verifying')
+  assert.equal((await readModule(world.moduleDir)).slices[0].dispatchWatch, undefined)
+
+  // The one blocker reproduced and there is no fix round left: the user decides what happens to it.
+  const verified = await world.tool.execute({
+    action: 'review-verify',
+    moduleDir: world.moduleDir,
+    sliceId: 'S01',
+    verdicts: [{ id: 'S01-a-R1-1', result: 'confirmed', evidence: 'node -e "settle(null)" 抛出 TypeError' }]
+  }, EXEC)
+  assert.equal(verified.ok, false)
+  assert.equal(verified.kind, 'fix-limit')
+
+  // The user says this one will not be fixed: the part passes and the next part goes out with the same
+  // Tasker, in the very write that counts that dispatch, so it is watched too.
+  const lifted = await world.tool.execute({
+    action: 'resolve',
+    moduleDir: world.moduleDir,
+    sliceId: 'S01',
+    userQuote: '这条不改了，先往下走',
+    issueOutcomes: [{ id: 'S01-a-R1-1', outcome: 'user-rejected' }]
+  }, EXEC)
+  assert.equal(lifted.ok, true, lifted.text ?? lifted.reason)
+  assert.equal(lifted.partId, 'S01-b')
+  const nextPart = (await readModule(world.moduleDir)).slices[0]
+  assert.equal(nextPart.currentPart, 1)
+  assert.deepEqual(nextPart.dispatchWatch, {
+    role: 'tasker', name: 'tasker-s01', part: 'S01-b', round: null, at: '2026-02-03T04:05:06.000Z'
+  })
+
+  // The Lead passes the delivery file of the part that is already finished. Those very bytes were checked
+  // for the first part, so this check is not the answer to the dispatch that is open now: the Tasker of
+  // the running part keeps being reported as in flight instead of going silent for good.
+  const replay = await runCheck()
+  assert.equal(replay.ok, true, replay.text ?? replay.reason)
+  const afterReplay = (await readModule(world.moduleDir)).slices[0]
+  assert.deepEqual(afterReplay.dispatchWatch, {
+    role: 'tasker', name: 'tasker-s01', part: 'S01-b', round: null, at: '2026-02-03T04:05:06.000Z'
+  })
+  assert.equal(afterReplay.checks.at(-1).part, 'S01-a')
+  const status = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.match(status.text, /在途派发：Subagent `tasker-s01` 已经派出 \d+ 分钟/)
+
+  // A new line naming another Slice's number is a leak: the check refuses it and sends the work back, and
+  // a send-back is one more dispatch of this part, so it is watched like the first one.
+  await writeFileIn(world.repo, 'src/logic.cpp', 'int Compute(int value) { return value + 2; } // S02\n')
+  await writeDelivery(resultPathOf(world.moduleDir), {
+    filesTouched: ['src/logic.cpp'], report: { done: '改好了', issues: '没有', next: '没有' }
+  })
+  const beforeSendBack = (await readModule(world.moduleDir)).slices[0].usage['S01-b'].dispatches
+  const failed = await runCheck()
+  assert.equal(failed.ok, false, failed.text ?? String(failed.reason))
+  assert.match(String(failed.text), /不该出现的编号/)
+  const sentBack = (await readModule(world.moduleDir)).slices[0]
+  assert.equal(sentBack.status, 'implementing')
+  assert.deepEqual(sentBack.dispatchWatch, {
+    role: 'tasker', name: 'tasker-s01', part: 'S01-b', round: null, at: '2026-02-03T04:05:06.000Z'
+  })
+  assert.equal(sentBack.usage['S01-b'].dispatches, beforeSendBack + 1)
+
+  // The Tasker fixes it and hands in a new delivery, so this check is the answer to the dispatch that is
+  // open now: that watch is settled again.
+  await writeFileIn(world.repo, 'src/logic.cpp', 'int Compute(int value) { return value + 3; }\n')
+  await writeDelivery(resultPathOf(world.moduleDir), {
+    filesTouched: ['src/logic.cpp'], report: { done: '改好了', issues: '没有', next: '接着做下一段' }
+  })
+  const passed = await runCheck()
+  assert.equal(passed.ok, true, passed.text ?? passed.reason)
+  assert.equal((await readModule(world.moduleDir)).slices[0].dispatchWatch, undefined)
+
+  // A failed external build is the other way a check turns into a send-back, and that one is a dispatch too.
+  const stored = await readModule(world.moduleDir)
+  stored.workspaces.main.build = [{ name: 'unity', command: 'Unity -batchmode -quit', external: true }]
+  await writeFile(join(world.moduleDir, 'module.json'), `${JSON.stringify(stored, null, 2)}\n`, 'utf8')
+  const built = await world.tool.execute({
+    action: 'evidence-add',
+    moduleDir: world.moduleDir,
+    sliceId: 'S01',
+    evidenceKind: 'build',
+    by: 'lead',
+    name: 'unity',
+    passed: false,
+    output: 'Build finished with 3 errors'
+  }, EXEC)
+  assert.equal(built.ok, false, built.text ?? String(built.reason))
+  const afterEvidence = (await readModule(world.moduleDir)).slices[0]
+  assert.equal(afterEvidence.status, 'implementing')
+  assert.deepEqual(afterEvidence.dispatchWatch, {
+    role: 'tasker', name: 'tasker-s01', part: 'S01-b', round: null, at: '2026-02-03T04:05:06.000Z'
+  })
 })
 
 test('the review tier decides the route and the reasoning effort of the reviewer', async (t) => {

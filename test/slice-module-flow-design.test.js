@@ -40,7 +40,8 @@ import {
 } from './helpers/slice-module.js'
 import { runGit } from '../lib/slice-module/git.js'
 import {
-  ensureSnapshotRepo, publishedRefCommit, snapshotCommit, snapshotDir
+  currentTree, diffCommits, ensureSnapshotRepo, listTreeFiles, publishedRefCommit, readSnapshotFile,
+  restoreSnapshotOptions, snapshotCommit, snapshotDir
 } from '../lib/slice-module/snapshot-git.js'
 
 const EXEC = { agent: { id: 'lead-1' } }
@@ -148,6 +149,16 @@ async function startAndConfirm(world, sliceId, options = {}) {
 /** Delivery file path for one slice. */
 function resultPathOf(moduleDir, sliceId) {
   return join(moduleDir, sliceId, 'results', `${sliceId}-impl.json`)
+}
+
+/** The mode and blob id one snapshot tree holds for one path, as git wrote them. */
+async function treeEntryOf(gitDir, commit, path) {
+  const listed = await runGit(['--git-dir=' + gitDir, 'ls-tree', '-z', commit, '--', path], { encoding: 'utf8' })
+  const record = String(listed.stdout).split('\0').find((item) => item !== '')
+  assert.ok(record !== undefined, `快照树里没有 ${path}`)
+  const [meta, name] = record.split('\t')
+  const [mode, , oid] = meta.split(' ')
+  return { mode, oid, name }
 }
 
 test('team mode switches on by itself and the slice-start continues', async (t) => {
@@ -2034,6 +2045,8 @@ test('a failed external build with no dispatch left records the send-back instea
   assert.equal(stopped.status, 'blocked')
   assert.equal(stopped.blockedReason.kind, 'budget')
   assert.equal(stopped.blockedReason.pendingDispatch, true)
+  // Nothing was handed out, so no child may be waited for: the stop asks the user, it is not a dispatch.
+  assert.equal(stopped.dispatchWatch, undefined)
   assert.equal(stopped.reviews[1].invalidated, true)
   assert.equal(stopped.issues.find((issue) => issue.round === 2).outcome, 'invalidated')
   assert.ok(failed.text.includes('没有派给 Tasker'), failed.text)
@@ -2048,6 +2061,10 @@ test('a failed external build with no dispatch left records the send-back instea
   assert.equal(after.usage.S01.dispatches, 11)
   assert.equal(after.blockedReason, null)
   assert.ok(after.board.tasks.fix?.id, 'the fix slot the review render dropped is rebuilt')
+  // The send-back this call paid for is a real dispatch, so the Tasker that has to answer it is watched.
+  assert.deepEqual(after.dispatchWatch, {
+    role: 'tasker', name: 'tasker-s01', part: 'S01', round: null, at: '2026-02-03T04:05:06.000Z'
+  })
 })
 
 test('a clue field the Reviewer wrote wrong is a hint, not a reason to refuse the round', async (t) => {
@@ -2340,6 +2357,9 @@ test('the next review package carries the problems that are already closed', asy
 /** Fixture Slice id, read from the outline instead of being spelled out in the test. */
 const FIXTURE_SLICE = outlineSlices()[0].id
 
+/** Tree id git answers for an index without one entry: a snapshot that came out as this lost its range. */
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+
 test('a range that really is empty gives an empty snapshot instead of an error', async (t) => {
   const world = await setupWorld(t)
   const sliceId = FIXTURE_SLICE
@@ -2408,6 +2428,212 @@ test('a range that really is empty gives an empty snapshot instead of an error',
   assert.ok(greenRun.confirmed.text.includes('本次快照为空'), greenRun.confirmed.text)
 })
 
+test('a range without ignore rules keeps every file when module directories stay out', async (t) => {
+  const sliceId = FIXTURE_SLICE
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  // The module directory sits inside the product work tree, and the product's own exclude file hides it
+  // from git exactly the way `init` writes it. A snapshot that reads no ignore rules still may not lose
+  // one named file to that rule, and it may not pull the module directory in either. `AIOut/other.txt` is
+  // ignored by that same file although it is a product file that belongs in the snapshot: it is what tells
+  // `applyIgnoreRules: false` apart from the default, because the module directory alone is already kept
+  // out by the protected-directory check and would not notice the flag being wrong.
+  await writeFileIn(repo, '.git/info/exclude', '/AIOut/Mod/\nAIOut/other.txt\n')
+  await writeFileIn(repo, 'AIOut/Mod/notes.txt', 'module content\n')
+  await writeFileIn(repo, 'AIOut/other.txt', 'product note\n')
+  await writeFileIn(repo, 'AIOut/odd [1] note.txt', 'odd product name\n')
+  // Two shapes the parent range below has to settle later: a product file that is gone by then, and a
+  // product file whose place then holds a directory. A staging that only records the names it can still
+  // see would leave both base entries in the tree and miss the new folder.
+  await writeFileIn(repo, 'AIOut/gone-note.txt', 'gone product note\n')
+  await writeFileIn(repo, 'AIOut/shape', 'one file for now\n')
+  // A product folder that the bulk range below turns into a plain file. The baseline holds it, so this
+  // index starts with an entry below that name, and the name is what a later staging batch must not still
+  // carry once the file on it is added. It is spelled so that it sorts before the bulk names: the plain
+  // file is written in the first batch, the entry it drops is only named at the very end.
+  await writeFileIn(repo, 'AIOut/ab-flip/old.txt', 'a file in a folder for now\n')
+  // A product file with a line ending the product repository converts on the way in: it is the same file
+  // either way, and the two ways of writing a range have to store it as the same entry.
+  await writeFileIn(repo, '.gitattributes', 'AIOut/crlf.txt text eol=crlf\n')
+  await writeFileIn(repo, 'AIOut/crlf.txt', 'first line\r\nsecond line\r\n')
+  await writeFileIn(repo, 'src/deep/keep.js', 'export const keep = 1\n')
+  await writeFileIn(repo, 'src/deep/gone.js', 'export const gone = 1\n')
+  await writeFileIn(repo, 'src/deep/odd [1] keep.js', 'export const odd = 1\n')
+  const moduleDir = join(repo, 'AIOut/Mod')
+  const gitDir = snapshotDir(moduleDir, 'main')
+  await ensureSnapshotRepo(gitDir)
+  const excludes = ['AIOut/Mod']
+  const snapshotOf = (options) => snapshotCommit({
+    gitDir, workTree: repo, sliceId, ignoreRules: 'none', excludes, vcs: 'p4', ...options
+  })
+
+  // The baseline names a directory of product files and, next to it, the parent of the module
+  // directory: the second one may only contribute the product files below it.
+  const baseline = await snapshotOf({ paths: ['src/', 'AIOut/'], message: '基线' })
+  const baselineFiles = await listTreeFiles(gitDir, baseline.commit)
+  assert.ok(baselineFiles.includes('src/deep/keep.js'), baselineFiles.join(', '))
+  assert.ok(baselineFiles.includes('src/deep/gone.js'), baselineFiles.join(', '))
+  assert.ok(baselineFiles.includes('src/deep/odd [1] keep.js'), baselineFiles.join(', '))
+  assert.ok(baselineFiles.includes('AIOut/other.txt'), baselineFiles.join(', '))
+  assert.ok(baselineFiles.includes('AIOut/odd [1] note.txt'), baselineFiles.join(', '))
+  assert.deepEqual(baselineFiles.filter((name) => name.startsWith('AIOut/Mod/')), [])
+  assert.notEqual(baseline.tree, EMPTY_TREE, '基线快照不应该是空树')
+
+  // The same file, written as one name of a normal range: this goes through `git add` instead of the exact
+  // writes the parent directory above used. A snapshot may not depend on how its range was spelled down to
+  // the blob and the mode, so the two trees have to hold the very same entry.
+  const oneFile = await snapshotCommit({
+    gitDir,
+    workTree: repo,
+    sliceId,
+    paths: ['AIOut/crlf.txt'],
+    message: '基线',
+    vcs: 'git',
+    ignoreRules: 'git'
+  })
+  const fromParent = await treeEntryOf(gitDir, baseline.commit, 'AIOut/crlf.txt')
+  const fromName = await treeEntryOf(gitDir, oneFile.commit, 'AIOut/crlf.txt')
+  assert.equal(fromParent.mode, fromName.mode, `${fromParent.mode} / ${fromName.mode}`)
+  assert.equal(fromParent.oid, fromName.oid, `${fromParent.oid} / ${fromName.oid}`)
+  // The blob is the one `git add` stores, not the bytes of the disk: `.gitattributes` converts these line
+  // endings on the way in, and a snapshot that skipped that would describe a state no commit has.
+  assert.equal(await readSnapshotFile(gitDir, baseline.commit, 'AIOut/crlf.txt'), 'first line\nsecond line\n')
+
+  // The check names the exact files that changed, with no directory next to them. That is the shape that
+  // used to stage nothing at all: `git add -A -f` with those names plus one `:(exclude)` pathspec exited 0
+  // and left the index as it was, so the modification, the deletion and the new file all read as
+  // "nothing changed" - the empty diff of the reported failure.
+  await writeFileIn(repo, 'src/deep/keep.js', 'export const keep = 2\n')
+  await rm(join(repo, 'src/deep/gone.js'))
+  await writeFileIn(repo, 'src/deep/new/late.js', 'export const late = 1\n')
+  await writeFileIn(repo, 'src/deep/odd [1] keep.js', 'export const odd = 2\n')
+  // A product file that sits next to the module directory answers the same question one level up: it is
+  // not inside the protected directory, so it belongs in the tree.
+  await writeFileIn(repo, 'AIOut/other.txt', 'checked product note\n')
+  const check = await snapshotOf({
+    parent: baseline.commit,
+    base: baseline.commit,
+    paths: [
+      'src/deep/keep.js', 'src/deep/gone.js', 'src/deep/new/late.js', 'src/deep/odd [1] keep.js',
+      'AIOut/other.txt'
+    ],
+    message: '检查'
+  })
+  const checkFiles = await listTreeFiles(gitDir, check.commit)
+  assert.notEqual(check.tree, EMPTY_TREE, '检查快照不应该是空树')
+  assert.ok(checkFiles.includes('src/deep/new/late.js'), checkFiles.join(', '))
+  assert.ok(!checkFiles.includes('src/deep/gone.js'), checkFiles.join(', '))
+  assert.ok(checkFiles.includes('AIOut/other.txt'), checkFiles.join(', '))
+  assert.deepEqual(checkFiles.filter((name) => name.startsWith('AIOut/Mod/')), [])
+  assert.deepEqual(check.ignored, [])
+  assert.equal(await readSnapshotFile(gitDir, check.commit, 'src/deep/keep.js'), 'export const keep = 2\n')
+  assert.equal(await readSnapshotFile(gitDir, check.commit, 'AIOut/other.txt'), 'checked product note\n')
+  assert.equal(await readSnapshotFile(gitDir, check.commit, 'src/deep/odd [1] keep.js'), 'export const odd = 2\n')
+  const patch = await diffCommits(gitDir, baseline.commit, check.commit)
+  for (const expected of [
+    'a/src/deep/keep.js', '+export const keep = 2',
+    'a/src/deep/gone.js', '-export const gone = 1',
+    'a/src/deep/new/late.js', '+export const late = 1',
+    'a/src/deep/odd [1] keep.js', '+export const odd = 2',
+    'a/AIOut/other.txt', '+checked product note'
+  ]) {
+    assert.ok(patch.includes(expected), expected + '\n' + patch)
+  }
+  assert.equal(patch.includes('AIOut/Mod'), false, patch)
+
+  // The parent of the module directory keeps working when the base index already holds product files
+  // below it, and a change inside the module directory is still left out of the snapshot. It also has to
+  // record the removal of a product file and the file-to-directory change of another name: the range is
+  // staged as ordinary paths, so both of those come from the enumeration the range is split into.
+  await writeFileIn(repo, 'AIOut/other.txt', 'edited product note\n')
+  await writeFileIn(repo, 'AIOut/Mod/notes.txt', 'edited module content\n')
+  await rm(join(repo, 'AIOut/gone-note.txt'))
+  await rm(join(repo, 'AIOut/shape'))
+  await writeFileIn(repo, 'AIOut/shape/inner.txt', 'export const inner = 1\n')
+  const parentScope = await snapshotOf({
+    parent: check.commit,
+    base: baseline.commit,
+    paths: ['AIOut/'],
+    message: '检查'
+  })
+  const parentFiles = await listTreeFiles(gitDir, parentScope.commit)
+  assert.ok(parentFiles.includes('AIOut/other.txt'), parentFiles.join(', '))
+  assert.ok(parentFiles.includes('AIOut/odd [1] note.txt'), parentFiles.join(', '))
+  assert.deepEqual(parentFiles.filter((name) => name.startsWith('AIOut/Mod/')), [])
+  assert.equal(parentFiles.includes('AIOut/gone-note.txt'), false, parentFiles.join(', '))
+  assert.equal(parentFiles.includes('AIOut/shape'), false, parentFiles.join(', '))
+  assert.ok(parentFiles.includes('AIOut/shape/inner.txt'), parentFiles.join(', '))
+  assert.equal(await readSnapshotFile(gitDir, parentScope.commit, 'AIOut/other.txt'), 'edited product note\n')
+  const parentPatch = await diffCommits(gitDir, baseline.commit, parentScope.commit)
+  assert.ok(parentPatch.includes('+edited product note'), parentPatch)
+  assert.ok(parentPatch.includes('-gone product note'), parentPatch)
+  assert.ok(parentPatch.includes('+export const inner = 1'), parentPatch)
+  assert.equal(parentPatch.includes('AIOut/Mod'), false, parentPatch)
+
+  // `.` is the whole work tree and therefore the widest parent of the module directory there is: it may
+  // not become one plain `git add -A -f .` either, which would force the module content in.
+  const wholeTree = await snapshotOf({
+    parent: parentScope.commit,
+    base: baseline.commit,
+    paths: ['.'],
+    message: '检查'
+  })
+  const wholeFiles = await listTreeFiles(gitDir, wholeTree.commit)
+  assert.ok(wholeFiles.includes('AIOut/other.txt'), wholeFiles.join(', '))
+  assert.ok(wholeFiles.includes('src/deep/new/late.js'), wholeFiles.join(', '))
+  assert.ok(wholeFiles.includes('AIOut/shape/inner.txt'), wholeFiles.join(', '))
+  assert.equal(wholeFiles.includes('AIOut/gone-note.txt'), false, wholeFiles.join(', '))
+  assert.deepEqual(wholeFiles.filter((name) => name.startsWith('AIOut/Mod/')), [])
+  assert.deepEqual(wholeFiles.filter((name) => name.startsWith('.git/')), [])
+
+  // The folder the baseline held becomes a plain file. One `git add` that adds `AIOut/ab-flip` takes the
+  // index entry of `AIOut/ab-flip/old.txt` with it, so a later batch that still names that entry as a
+  // positive pathspec is refused by git ("did not match any files") and the snapshot never gets its tree.
+  // The bulk names below are what puts the file and the entry it dropped into different batches.
+  await rm(join(repo, 'AIOut/ab-flip'), { recursive: true, force: true })
+  await writeFileIn(repo, 'AIOut/ab-flip', 'one plain file now\n')
+
+  // A parent range is enumerated file by file, and those names add up: a real `AIOut/` range measured 707
+  // names and 33651 characters of paths, which is more than the 32767 characters a Windows command line can
+  // carry, so asking git for the mode of `ls-files -s -- <every candidate>` failed with `ENAMETOOLONG`
+  // before git ever started - the snapshot never got a tree, and `design-confirm` / `scope-add` / `check`
+  // stopped on it. The count and the width below reproduce that length on this work tree: the names are
+  // read out of the whole index in one call now, so how many of them there are cannot matter any more.
+  const bulkDir = 'AIOut/bulk'
+  // Every name ends up this wide, which puts every absolute path at 239 characters - inside the 260 the
+  // file system gives us whatever the work tree root of the day is - and the count is what it takes to get
+  // past the command-line cap with names of that width.
+  const bulkWidth = Math.max(40, 238 - repo.length - bulkDir.length - 1)
+  const bulkCount = Math.min(240, Math.ceil(33500 / (bulkDir.length + 1 + bulkWidth)))
+  const bulkNames = []
+  for (let index = 0; index < bulkCount; index += 1) {
+    const name = `${bulkDir}/${String(index).padStart(3, '0')}-${'n'.repeat(bulkWidth - 8)}.txt`
+    await writeFileIn(repo, name, `product file ${index}\n`)
+    bulkNames.push(name)
+  }
+  const bulkChars = bulkNames.reduce((total, name) => total + name.length, 0)
+  assert.ok(bulkChars > 32767, `这批路径合计 ${bulkChars} 字符，不足以复现命令行长度上限`)
+  const bulk = await snapshotOf({
+    parent: wholeTree.commit,
+    base: baseline.commit,
+    paths: ['AIOut/'],
+    message: '检查'
+  })
+  const bulkFiles = await listTreeFiles(gitDir, bulk.commit)
+  assert.deepEqual(bulkNames.filter((name) => !bulkFiles.includes(name)), [])
+  assert.deepEqual(bulkFiles.filter((name) => name.startsWith('AIOut/Mod/')), [])
+  // The name that turned from a folder into a file is in the tree as a file, the entry it dropped is gone,
+  // and both of them were settled by different staging batches of this one snapshot.
+  assert.ok(bulkFiles.includes('AIOut/ab-flip'), bulkFiles.join(', '))
+  assert.equal(bulkFiles.includes('AIOut/ab-flip/old.txt'), false, bulkFiles.join(', '))
+  assert.equal(await readSnapshotFile(gitDir, bulk.commit, 'AIOut/ab-flip'), 'one plain file now\n')
+  assert.equal(await readSnapshotFile(gitDir, bulk.commit, bulkNames[0]), 'product file 0\n')
+  assert.equal(
+    await readSnapshotFile(gitDir, bulk.commit, bulkNames[bulkNames.length - 1]),
+    `product file ${bulkCount - 1}\n`
+  )
+})
+
 test('a named file that stayed out of the snapshot is refused before anything moves', async (t) => {
   const sliceId = FIXTURE_SLICE
   const world = await setupWorld(t)
@@ -2470,6 +2696,33 @@ test('a named file that stayed out of the snapshot is refused before anything mo
       assert.ok(error.message.includes('nested/.git/inner.js'), error.message)
       return true
     }
+  )
+
+  // The other half of the same question, and the one that must **not** be refused: a name the product
+  // repository's own ignore rules skip. `.git/info/exclude` is read by the product repository and by
+  // nothing else, so the private store cannot tell such a name from one the staging lost - it has to be
+  // told, or a range that is perfectly good is refused as missing its files. `src/legacy.js` is the other
+  // side of it: the user's own index tracks that file, so no ignore rule may keep it out of the tree even
+  // though this very file hides it as well.
+  const guardedGitDir = snapshotDir(world.moduleDir, 'main')
+  await writeFileIn(world.repo, '.git/info/exclude', 'local/\nsrc/legacy.js\n')
+  await writeFileIn(world.repo, 'local/secret.txt', 'local setting\n')
+  await writeFileIn(world.repo, 'src/fresh.txt', 'export const fresh = 1\n')
+  const productIgnoredRun = await snapshotCommit({
+    gitDir: guardedGitDir,
+    workTree: world.repo,
+    sliceId,
+    paths: ['local/secret.txt', 'src/fresh.txt', 'src/legacy.js'],
+    message: '检查',
+    vcs: 'git',
+    excludes: ['AIOut/Mod']
+  })
+  const productIgnoredFiles = await listTreeFiles(guardedGitDir, productIgnoredRun.commit)
+  assert.equal(productIgnoredFiles.includes('local/secret.txt'), false, productIgnoredFiles.join(', '))
+  assert.ok(productIgnoredFiles.includes('src/fresh.txt'), productIgnoredFiles.join(', '))
+  assert.equal(
+    await readSnapshotFile(guardedGitDir, productIgnoredRun.commit, 'src/legacy.js'),
+    'export const legacy = 2\n'
   )
 
   // The same gate one stage later: the baseline of this range may be empty on purpose, but the check
@@ -2560,4 +2813,50 @@ test('a named file that stayed out of the snapshot is refused before anything mo
   // The create request does happen on the retry, which is what makes the "no create request above"
   // assertion mean something instead of holding for every call.
   assert.equal(created.calls.some((call) => call.includes('-i')), true, JSON.stringify(created.calls))
+})
+
+test('a snapshot takes the mode from the disk when core.filemode is on, and the restore tree keeps the base mode', async (t) => {
+  const sliceId = FIXTURE_SLICE
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  await writeFileIn(repo, 'tools/run.sh', 'echo second\n')
+  await mkdir(join(repo, 'AIOut', 'mod'), { recursive: true })
+  const gitDir = snapshotDir(join(root, 'module'), 'main')
+  await ensureSnapshotRepo(gitDir)
+  // The store is asked to take the mode from the file system, the way a POSIX work tree behaves. The base
+  // is built with plumbing because no work tree on this machine can hand an execute bit to git: it records
+  // `tools/run.sh` as an executable entry.
+  await runGit(['--git-dir=' + gitDir, 'config', 'core.filemode', 'true'])
+  const blob = (await runGit(['--git-dir=' + gitDir, 'hash-object', '-w', '--', 'tools/run.sh'], { cwd: repo }))
+    .stdout.trim()
+  const seedEnv = { GIT_INDEX_FILE: join(gitDir, 'seed.index') }
+  await runGit([
+    '--git-dir=' + gitDir, 'update-index', '--add', '--cacheinfo', `100755,${blob},tools/run.sh`
+  ], { env: seedEnv })
+  const seedTree = (await runGit(['--git-dir=' + gitDir, 'write-tree'], { env: seedEnv })).stdout.trim()
+  const base = (await runGit(['--git-dir=' + gitDir, 'commit-tree', seedTree, '-m', '基线'])).stdout.trim()
+  await rm(join(gitDir, 'seed.index'), { force: true })
+  assert.equal((await treeEntryOf(gitDir, base, 'tools/run.sh')).mode, '100755')
+
+  // The work-tree file is not executable: with `core.filemode` on, `git add` would store it as a plain file,
+  // so the snapshot has to say the same instead of repeating the mode the base happens to hold.
+  const snapshot = await snapshotCommit({
+    gitDir,
+    workTree: repo,
+    sliceId,
+    paths: ['tools/run.sh'],
+    parent: base,
+    base,
+    message: '检查',
+    vcs: 'git',
+    excludes: ['AIOut/mod']
+  })
+  assert.equal((await treeEntryOf(gitDir, snapshot.commit, 'tools/run.sh')).mode, '100644')
+
+  // The tree a failed revert is restored from is the exception: those very bytes are put back on disk, so
+  // the mode stays the one the base recorded, which is also how the revert finds its blobs again.
+  const restoreTree = await currentTree({
+    gitDir, workTree: repo, sliceId, base, ...restoreSnapshotOptions({ vcs: 'git' }, ['tools/run.sh'])
+  })
+  assert.equal((await treeEntryOf(gitDir, restoreTree, 'tools/run.sh')).mode, '100755')
 })

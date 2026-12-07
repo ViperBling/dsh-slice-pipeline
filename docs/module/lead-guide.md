@@ -154,7 +154,7 @@ flowchart TB
 
 - 派发类动作返回任务书路径、指纹和一条三行的派发消息，可能还有 `dispatchHint`：里面的 `example` 照抄，`tool` 就是要调用的那个工具（没配实例时是 `subagent`）。把派发消息原样交给它，派完结束这一轮，不要用 `wait_agent` 等子智能体。
 - 修复轮用 `send_message` 发给同一个 Tasker，不要重新派一个同名的。
-- Designer、Reviewer 派出后，按 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）到点用 `send_message` 问一句进展。
+- 子智能体派出后有没有动静，由插件看表：真正派出去的那次动作会在 Slice 上记一条 `dispatchWatch`，之后只要超过 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）还没交回，后面每次动作返回的 `text` 最前面就会插 ⏰ 横幅，并带 `overdue` 字段；`status` 的「在途派发」行随时能看还有谁在跑、已经派出多久、有没有超时。**Lead 不需要自己盯表或掐时间**：收件时插件按角色、段和轮次自动清掉对应的那条，只有被横幅提醒了、又确实该催的时候才用 `send_message` 问一句进展。
 - 子智能体自己写设计稿、代码、报告和审查结果；Lead 不代写，也不直接改代码。
 
 ## 4.1 设计豁免（只按用户明确要求）
@@ -237,7 +237,7 @@ flowchart TB
 | `snapshotWarnMB` | 500 | 快照库超过多少 MB 时 `status` 提醒；0 = 不提醒 |
 | `p4CodeExtensions` | `.cs`、`.shader` 等 | P4 下允许 check out 的代码文件扩展名 |
 | `plainWords` | 20 个词 | 报告和设计稿的用语检查词表 |
-| `convergenceReminderMinutes` | 20 | 派出 Designer / Reviewer 后多少分钟没交回就提醒 Lead 问一句；0 关闭 |
+| `convergenceReminderMinutes` | 20 | 看表的超时阈值：子智能体派出后超过这么多分钟还没交回，之后每次动作返回的 `text` 最前面插 ⏰ 横幅并带 `overdue` 字段，`status` 的「在途派发」行也标超时；0 关闭提醒（不插横幅、不带字段，也没有那句提醒话） |
 | `reviewStandard` | `docs/review/review-standard.md` | 审查标准路径：单独审查时的指南，派 Reviewer 时这个路径也写进任务书（读不到就标注缺失） |
 | `modules.<模块>.enabled` | true | 是否加载对应 Skill |
 | `externalAgents.<角色>.*` | 关闭 | 两个外部角色各自保存 `enabled` / `cli`（`claude` 或 `antigravity`）/ `model`；开了的那个角色在切片流程里改走本机 CLI |
@@ -266,7 +266,7 @@ Designer 或 Reviewer 开着外部 CLI 时，Lead 的步骤还是那几步，只
 
 ## 9. 换会话怎么接上
 
-1. 新会话加载 Skill 后先调 `status`：看契约版本、每个 Slice 的状态、预算用量、下一步建议、快照库大小。
+1. 新会话加载 Skill 后先调 `status`：看契约版本、每个 Slice 的状态、预算用量、下一步建议、快照库大小，以及「在途派发」那一行——上一个会话派出去还没交回的子智能体、已经派出多久、有没有超时都写在里面，没有在途就写「没有」。
 2. 上一个会话如果在一个 Slice 中途结束，`status` 会说明剩下的步骤，并把没做完的任务重建到新会话的任务板上；上一个会话的子智能体不能续用，重新派即可——新子智能体读任务书、交付文件和审查结果就能接上。
 3. 推荐每个 Slice 一个新会话；同一个会话里做两个 Slice 不禁止，但上下文会更长。
 
