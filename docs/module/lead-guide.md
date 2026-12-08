@@ -154,7 +154,7 @@ flowchart TB
 
 - 派发类动作返回任务书路径、指纹和一条三行的派发消息，可能还有 `dispatchHint`：里面的 `example` 照抄，`tool` 就是要调用的那个工具（没配实例时是 `subagent`）。把派发消息原样交给它，派完结束这一轮，不要用 `wait_agent` 等子智能体。
 - 修复轮用 `send_message` 发给同一个 Tasker，不要重新派一个同名的。
-- 子智能体派出后有没有动静，由插件看表：真正派出去的那次动作会在 Slice 上记一条 `dispatchWatch`，之后只要超过 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）还没交回，后面每次动作返回的 `text` 最前面就会插 ⏰ 横幅，并带 `overdue` 字段；`status` 的「在途派发」行随时能看还有谁在跑、已经派出多久、有没有超时。**Lead 不需要自己盯表或掐时间**：收件时插件按角色、段和轮次自动清掉对应的那条，只有被横幅提醒了、又确实该催的时候才用 `send_message` 问一句进展。
+- 子智能体派出后有没有动静，由插件看表：真正派出去的那次动作会在 Slice 上记一条 `dispatchWatch`，并用宿主的 `schedule` 服务安排一条一次性到点提醒——超过 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）还没交回时，Lead 所在会话到点会被主动叫醒，提醒你该用 `send_message` 问进展还是重派；之后每次动作返回的 `text` 最前面也会插 ⏰ 横幅并带 `overdue` 字段，`status` 的「在途派发」行随时能看还有谁在跑、已经派出多久、有没有超时。**Lead 不需要自己盯表或掐时间**：收件时插件按角色、段和轮次自动取消提醒并清掉对应的那条，只有收到提醒、又确实该催的时候才用 `send_message` 问一句进展。外部 CLI 派发不安排到点提醒；宿主没有 `schedule` 服务或提醒安排失败时，退回只在这些返回里出现的被动横幅。
 - 子智能体自己写设计稿、代码、报告和审查结果；Lead 不代写，也不直接改代码。
 
 ## 4.1 设计豁免（只按用户明确要求）
@@ -237,7 +237,7 @@ flowchart TB
 | `snapshotWarnMB` | 500 | 快照库超过多少 MB 时 `status` 提醒；0 = 不提醒 |
 | `p4CodeExtensions` | `.cs`、`.shader` 等 | P4 下允许 check out 的代码文件扩展名 |
 | `plainWords` | 20 个词 | 报告和设计稿的用语检查词表 |
-| `convergenceReminderMinutes` | 20 | 看表的超时阈值：子智能体派出后超过这么多分钟还没交回，之后每次动作返回的 `text` 最前面插 ⏰ 横幅并带 `overdue` 字段，`status` 的「在途派发」行也标超时；0 关闭提醒（不插横幅、不带字段，也没有那句提醒话） |
+| `convergenceReminderMinutes` | 20 | 内置子智能体派出后超过这么多分钟还没交回，宿主就用 `schedule` 到点主动提醒 Lead（用 `send_message` 问进展或重派）；收件、重派、豁免设计、作废在途审查和退回时自动取消，外部 CLI 派发不安排。0 关闭（不安排、不插横幅、不带 `overdue` 字段）；宿主没有 `schedule` 服务或安排失败时退回 ⏰ 被动横幅与 `status` 的「在途派发」行 |
 | `reviewStandard` | `docs/review/review-standard.md` | 审查标准路径：单独审查时的指南，派 Reviewer 时这个路径也写进任务书（读不到就标注缺失） |
 | `modules.<模块>.enabled` | true | 是否加载对应 Skill |
 | `externalAgents.<角色>.*` | 关闭 | 两个外部角色各自保存 `enabled` / `cli`（`claude` 或 `antigravity`）/ `model`；开了的那个角色在切片流程里改走本机 CLI |

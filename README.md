@@ -98,7 +98,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 | `snapshotWarnMB` | 500 | 快照库超过多少 MB 时 `status` 提醒；0 = 不提醒 |
 | `p4CodeExtensions` | 代码扩展名白名单 | P4 下允许 check out 的代码文件类型 |
 | `plainWords` | 20 个词 | 报告和设计稿的用语检查词表 |
-| `convergenceReminderMinutes` | 20 | 派出 Designer / Reviewer 后多少分钟没交回就提醒 Lead 问一句；0 关闭 |
+| `convergenceReminderMinutes` | 20 | 内置 Designer / Tasker / Reviewer 派出后多少分钟还没交回，宿主就用 `schedule` 到点主动提醒 Lead 用 `send_message` 问进展或重派；收件自动取消，外部 CLI 派发不安排；0 关闭，宿主没有 `schedule` 服务或安排失败时退回原来的 ⏰ 横幅 |
 | `reviewStandard` | `docs/review/review-standard.md` | 单独审查时给审查者的指南 |
 | `modules.<模块>.enabled` | true | 是否加载对应 Skill |
 | `externalAgents.<角色>.*` | 关闭 | 两个外部角色各自保存 `enabled` / `cli`（`claude` 或 `antigravity`）/ `model`；开了的那个角色在切片流程里改走本机 CLI |

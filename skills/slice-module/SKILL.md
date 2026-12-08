@@ -42,7 +42,7 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 - 派发类动作会返回 `taskBookPath`、`sha12`、`dispatchMessage`，可能还有 `dispatchHint`（该调用哪个工具实例：设置里 `subagentTools` 指定，否则按 `subagent_<角色>` 约定自动找，都没有才是 `subagent`）。这个实例支持按次选模型、且这条路由在当前会话允许时，照 `dispatchHint.example` 传有效路由和推理档位；否则以该实例的 `agentOptions` 为准（回落 `subagent` 时继承父会话模型）。两处不一致时以实际生效的为准，报告里如实写；被拒就停下说明，不要换模型。`dispatchMessage` **原样**交给 `dispatchHint.tool`；不要复制任务书全文、不要改写。
 - 派发完就结束这一轮，子智能体完成会以新回合通知你。**不要用 `wait_agent` 等子智能体**（它只等用户插话）。
 - 补信息、修复轮都用 `send_message` 发给同一个子智能体；修复轮不要重新 `subagent` 同名。
-- 子智能体派出后由插件看表：超过 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）还没交回，之后每次动作返回的 `text` 最前面会插 ⏰ 横幅并带 `overdue` 字段，`status` 的「在途派发」行随时能看还有谁在跑、跑了多久；你不需要自己掐时间——收件时插件按角色、段和轮次自动清掉，只有被提醒了才用 `send_message` 问一句进展。
+- 子智能体派出后由插件看表：超过 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）还没交回，插件会用宿主的 `schedule` 到点主动叫醒你并说明该用 `send_message` 问进展还是重派；之后每次动作返回的 `text` 最前面也会插 ⏰ 横幅并带 `overdue` 字段，`status` 的「在途派发」行随时能看还有谁在跑、跑了多久。收件时插件按角色、段和轮次自动取消提醒、清掉看表，你不需要自己掐时间，也不用记着取消；宿主没有 `schedule` 服务或提醒安排失败时退回只在这些返回里出现的被动横幅。外部 CLI 派发不安排到点提醒。
 
 ## 回执、豁免和轻量通道
 

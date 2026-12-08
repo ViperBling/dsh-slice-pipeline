@@ -21,8 +21,8 @@ import { classifyFile, codeExtensionsOf } from '../lib/slice-module/p4-rules.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  commitAll, fakeAgentTeams, fakeTools, gitOutput, initParams, initRepo, outlineSlices, reviewResult,
-  tempDir, writeDelivery, writeFileIn, writeReview
+  commitAll, fakeAgentTeams, fakeSchedule, fakeTools, gitOutput, initParams, initRepo, outlineSlices,
+  reviewResult, tempDir, writeDelivery, writeFileIn, writeReview
 } from './helpers/slice-module.js'
 
 const EXEC = { agent: { id: 'lead-1' } }
@@ -44,15 +44,28 @@ const FULL_CONFIG = {
   plainWords: [...DEFAULT_PLAIN_WORDS]
 }
 
-function makeTool({ teams, tools, config = FULL_CONFIG, clock = null } = {}) {
+function makeTool({ teams, tools, config = FULL_CONFIG, clock = null, schedule = undefined } = {}) {
   return toCanonicalDefinition(createSliceModuleTool({
     pluginRoot: PLUGIN_ROOT,
     getConfig: () => config,
     getTeams: () => teams,
     getTools: () => tools,
+    // A host without a scheduler is the shipped default of these tests; the reminder tests hand one in.
+    getSchedule: () => schedule,
     // The clock a test can move: every watch and every reminder reads this one value.
     now: typeof clock === 'function' ? clock : () => '2026-02-03T04:05:06.000Z'
   }).definition)
+}
+
+/** A host tool table that also knows `external_agent_run`, so an external role can really be dispatched. */
+function toolsWithExternal(options) {
+  const table = fakeTools(options)
+  return {
+    get(name, agent) {
+      if (name === 'external_agent_run') return { parameters: { type: 'object', properties: {} } }
+      return table.get(name, agent)
+    }
+  }
 }
 
 function slash(value) {
@@ -71,6 +84,17 @@ async function exists(target) {
 
 function resultPathOf(moduleDir) {
   return join(moduleDir, 'S01', 'results', 'S01-impl.json')
+}
+
+/** The reminder id the module document keeps for its first Slice, or undefined when it has none. */
+async function watchScheduleIdOf(world) {
+  const module = await readModule(world.moduleDir)
+  return module.slices[0]?.dispatchWatch?.scheduleId
+}
+
+/** Every delete the fake host scheduler was asked for, as the request objects it received. */
+function reminderDeletesOf(fake) {
+  return fake.failEditCalls().map((call) => call.request)
 }
 
 /** A patch whose file headers name the given paths. */
@@ -128,7 +152,9 @@ async function writeNeighbourModule(dir, { workspaceRoot, sliceId = 'S03', statu
 }
 
 /** A repository with one source file, plus an initialised module and an approved two-slice outline. */
-async function setupModule(t, { config = FULL_CONFIG, teams = null, tools = null, neighbour = null, clock = null } = {}) {
+async function setupModule(t, {
+  config = FULL_CONFIG, teams = null, tools = null, neighbour = null, clock = null, schedule = undefined
+} = {}) {
   const root = await tempDir(t)
   const repo = await initRepo(join(root, 'repo'))
   await writeFileIn(repo, 'src/logic.cpp', 'int Compute(int value) { return value + 1; }\n')
@@ -144,7 +170,8 @@ async function setupModule(t, { config = FULL_CONFIG, teams = null, tools = null
     teams: teams === null ? board.teams : teams,
     tools: tools === null ? fakeTools() : tools,
     config: effective,
-    clock
+    clock,
+    schedule
   })
   await tool.execute(initParams(moduleDir, repo, {
     workspaces: [{ name: 'main', vcs: 'git', root: repo, build: [], tests: [] }]
@@ -153,7 +180,7 @@ async function setupModule(t, { config = FULL_CONFIG, teams = null, tools = null
   await writeFile(outlinePath, JSON.stringify({ slices: outlineSlices() }), 'utf8')
   await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath }, EXEC)
   await tool.execute({ action: 'outline-approve', moduleDir, userQuote: '大纲可以' }, EXEC)
-  return { root, repo, moduleDir, tool, board }
+  return { root, repo, moduleDir, tool, board, config: effective, schedule }
 }
 
 /** Claim the newest task of the board whose subject contains the given word. */
@@ -793,4 +820,417 @@ test('a check that read every neighbour keeps the old answer shape', async (t) =
   assert.equal(Object.hasOwn(checked, 'otherModules'), false)
   assert.equal(Object.hasOwn(checked, 'otherModulesSkipped'), false)
   assert.equal(/没查成/.test(checked.text), false, checked.text)
+})
+
+test('a built-in dispatch arranges exactly one host reminder, and the receipt cancels it', async (t) => {
+  const clock = { at: '2026-02-03T04:05:06.000Z' }
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 40 }, clock: () => clock.at, schedule: fake.schedule
+  })
+  const started = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  // One dispatch is one reminder: no second timer, and it names the Lead Session as its target and as the
+  // acting Session (so the host does not push change notices into the Lead's own conversation).
+  assert.equal(fake.createCalls().length, 1)
+  const call = fake.createCalls()[0]
+  assert.equal(call.actorSessionId, 'lead-1')
+  assert.deepEqual(call.request.target, { kind: 'session', sessionId: 'lead-1' })
+  assert.deepEqual(call.request.timing, { kind: 'at', at: '2026-02-03T04:45:06.000Z' })
+  assert.ok(call.request.title.trim() !== '')
+  assert.ok(Array.from(call.request.title).length <= 120)
+  // The wake-up text can be acted on without opening anything: where, which Slice, which child, how long.
+  assert.ok(call.request.prompt.includes(slash(world.moduleDir)), call.request.prompt)
+  assert.ok(call.request.prompt.includes('S01'), call.request.prompt)
+  assert.match(call.request.prompt, /designer-s01/)
+  assert.match(call.request.prompt, /40 分钟/)
+  assert.match(call.request.prompt, /send_message/)
+  assert.match(started.text, /已安排到点提醒/)
+  assert.match(started.text, /40 分钟/)
+  const scheduleId = await watchScheduleIdOf(world)
+  assert.equal(typeof scheduleId, 'string')
+  assert.deepEqual(fake.activeIds(), [scheduleId])
+
+  // A reloaded plugin keeps no reminder in memory, so this receipt is taken back by a brand new tool
+  // instance that can only know the timer through the module document.
+  const reloaded = makeTool({
+    teams: world.board.teams, tools: fakeTools(), config: world.config, clock: () => clock.at, schedule: fake.schedule
+  })
+  await claimNewest(world.board, '设计')
+  await writeDesignFiles(world)
+  const ingested = await reloaded.execute({ action: 'design-ingest', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  assert.deepEqual(fake.activeIds(), [])
+  assert.deepEqual(reminderDeletesOf(fake), [{ id: scheduleId, action: 'delete' }])
+  assert.equal(fake.failEditCalls()[0].actorSessionId, 'lead-1')
+  assert.equal((await readModule(world.moduleDir)).slices[0].dispatchWatch, undefined)
+})
+
+test('a re-dispatch replaces the reminder and an external dispatch arranges none', async (t) => {
+  const clock = { at: '2026-02-03T04:05:06.000Z' }
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 20 }, clock: () => clock.at, schedule: fake.schedule
+  })
+  await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  const firstId = await watchScheduleIdOf(world)
+  clock.at = '2026-02-03T04:10:00.000Z'
+  const again = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(again.ok, true, again.text ?? again.reason)
+  assert.equal(fake.createCalls().length, 2)
+  assert.equal(fake.createCalls()[1].request.timing.at, '2026-02-03T04:30:00.000Z')
+  assert.deepEqual(reminderDeletesOf(fake), [{ id: firstId, action: 'delete' }])
+  const secondId = await watchScheduleIdOf(world)
+  assert.notEqual(secondId, firstId)
+  assert.deepEqual(fake.activeIds(), [secondId])
+
+  // Switching the same Slice to an external Designer drops the built-in reminder and arranges nothing:
+  // an external CLI is not a host subagent, so the host scheduler has nothing to wake the Lead for.
+  world.config.externalAgents = { designer: { enabled: true, cli: 'claude', model: '' }, reviewer: { enabled: false } }
+  const externalTool = makeTool({
+    teams: world.board.teams, tools: toolsWithExternal(), config: world.config,
+    clock: () => clock.at, schedule: fake.schedule
+  })
+  const external = await externalTool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(external.ok, true, external.text ?? external.reason)
+  assert.ok(external.externalDispatch !== undefined)
+  assert.equal(fake.createCalls().length, 2)
+  assert.deepEqual(fake.activeIds(), [])
+  assert.deepEqual((await readModule(world.moduleDir)).slices[0].dispatchWatch, {
+    role: 'designer', name: 'designer-s01', part: null, round: null, at: '2026-02-03T04:10:00.000Z'
+  })
+})
+
+test('zero arranges no reminder and still drops one left by an earlier dispatch', async (t) => {
+  const clock = { at: '2026-02-03T04:05:06.000Z' }
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 40 }, clock: () => clock.at, schedule: fake.schedule
+  })
+  await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  const firstId = await watchScheduleIdOf(world)
+  assert.deepEqual(fake.activeIds(), [firstId])
+
+  // The setting is read at every dispatch, so zero takes effect without reloading anything.
+  world.config.convergenceReminderMinutes = 0
+  const off = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(off.ok, true, off.text ?? off.reason)
+  assert.equal(off.convergenceReminderMinutes, 0)
+  assert.equal(fake.createCalls().length, 1)
+  assert.deepEqual(fake.activeIds(), [])
+  assert.deepEqual(reminderDeletesOf(fake), [{ id: firstId, action: 'delete' }])
+  assert.equal(/已安排到点提醒|还没交回/.test(off.text), false, off.text)
+  assert.deepEqual((await readModule(world.moduleDir)).slices[0].dispatchWatch, {
+    role: 'designer', name: 'designer-s01', part: null, round: null, at: '2026-02-03T04:05:06.000Z'
+  })
+  // The passive side is off as well: no banner and no overdue field on a later answer.
+  const status = await world.tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.equal(status.overdue, undefined)
+  assert.equal(/已超时/.test(status.text), false, status.text)
+})
+
+test('a dispatch still succeeds when no reminder can be arranged', async (t) => {
+  // A host without the scheduler keeps exactly the passive reminder this plugin always had.
+  const plain = await setupModule(t, { config: { ...FULL_CONFIG, convergenceReminderMinutes: 15 } })
+  const plainStart = await plain.tool.execute({ action: 'slice-start', moduleDir: plain.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(plainStart.ok, true, plainStart.text ?? plainStart.reason)
+  assert.match(plainStart.text, /到点提醒不可用/)
+  assert.match(plainStart.text, /派出后 15 分钟还没交回，就用 send_message 问一下进展/)
+  assert.deepEqual((await readModule(plain.moduleDir)).slices[0].dispatchWatch, {
+    role: 'designer', name: 'designer-s01', part: null, round: null, at: '2026-02-03T04:05:06.000Z'
+  })
+
+  // The host refuses the timer outright.
+  const refused = fakeSchedule()
+  refused.failCreate('宿主拒绝创建提醒')
+  const refusedWorld = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 15 }, schedule: refused.schedule
+  })
+  const refusedStart = await refusedWorld.tool.execute({
+    action: 'slice-start', moduleDir: refusedWorld.moduleDir, sliceId: 'S01'
+  }, EXEC)
+  assert.equal(refusedStart.ok, true, refusedStart.text ?? refusedStart.reason)
+  assert.equal(refused.createCalls().length, 1)
+  assert.match(refusedStart.text, /安排到点提醒失败：宿主拒绝创建提醒/)
+  assert.equal((await readModule(refusedWorld.moduleDir)).slices[0].dispatchWatch.scheduleId, undefined)
+
+  // The host answers without an id: nothing could ever cancel such a reminder, so none may be recorded.
+  const idless = fakeSchedule()
+  idless.returnEmptyId()
+  const idlessWorld = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 15 }, schedule: idless.schedule
+  })
+  const idlessStart = await idlessWorld.tool.execute({
+    action: 'slice-start', moduleDir: idlessWorld.moduleDir, sliceId: 'S01'
+  }, EXEC)
+  assert.equal(idlessStart.ok, true, idlessStart.text ?? idlessStart.reason)
+  assert.match(idlessStart.text, /宿主没有返回提醒编号/)
+  assert.equal((await readModule(idlessWorld.moduleDir)).slices[0].dispatchWatch.scheduleId, undefined)
+})
+
+test('waiving the design after a built-in dispatch drops its reminder', async (t) => {
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 30 }, schedule: fake.schedule
+  })
+  await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  const designId = await watchScheduleIdOf(world)
+  // The Slice is waived while the Designer is still out: the watch goes away, so the timer must too.
+  const waived = await world.tool.execute({
+    action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01',
+    waiveDesign: true, userQuote: '这次不要 Designer，我自己写设计稿'
+  }, EXEC)
+  assert.equal(waived.ok, true, waived.text ?? waived.reason)
+  assert.equal(waived.waived, true)
+  assert.deepEqual(fake.activeIds(), [])
+  assert.deepEqual(reminderDeletesOf(fake), [{ id: designId, action: 'delete' }])
+})
+
+test('a reminder that cannot be recorded is taken back, and the dispatch still succeeds', async (t) => {
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 30 }, schedule: fake.schedule
+  })
+  const moduleFile = join(world.moduleDir, 'module.json')
+  // Another session writes the module while the host is creating the timer: recording the id then meets a
+  // version conflict, which is exactly the case where an unrecorded timer would become an orphan.
+  fake.setOnCreate(async () => {
+    const doc = JSON.parse(await readFile(moduleFile, 'utf8'))
+    doc.revision += 1
+    await writeFile(moduleFile, `${JSON.stringify(doc, null, 2)}\n`, 'utf8')
+  })
+  const started = await world.tool.execute({ action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  assert.equal(fake.createCalls().length, 1)
+  // The never-recorded reminder is deleted again in the same call, and the answer says so.
+  assert.deepEqual(fake.activeIds(), [])
+  assert.deepEqual(reminderDeletesOf(fake), [{ id: 'schedule-1', action: 'delete' }])
+  assert.match(started.text, /没能记进模块状态/)
+  assert.match(started.text, /已撤掉这条提醒以免遗留/)
+  assert.match(started.text, /到点提醒不可用/)
+  assert.equal((await readModule(world.moduleDir)).slices[0].dispatchWatch.scheduleId, undefined)
+})
+
+test('a check that sends the work back arms a new reminder, and a passing check cancels it', async (t) => {
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 30 }, schedule: fake.schedule
+  })
+  const { confirmed } = await designAndImplement(world)
+  assert.equal(confirmed.ok, true, confirmed.text ?? confirmed.reason)
+  const taskerId = await watchScheduleIdOf(world)
+  assert.equal(typeof taskerId, 'string')
+  const createdBefore = fake.createCalls().length
+
+  // A file outside the confirmed scope fails the check, and the same write hands the work back.
+  await writeFileIn(world.repo, 'other/file.txt', 'outside the scope\n')
+  await writeDelivery(resultPathOf(world.moduleDir), { filesTouched: ['other/file.txt'] })
+  const failed = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(failed.ok, false, failed.text ?? String(failed.reason))
+  assert.match(String(failed.text), /范围外/)
+  assert.equal(fake.createCalls().length, createdBefore + 1)
+  assert.deepEqual(reminderDeletesOf(fake).at(-1), { id: taskerId, action: 'delete' })
+  assert.match(String(failed.text), /已安排到点提醒/)
+  const sentBackId = await watchScheduleIdOf(world)
+  assert.notEqual(sentBackId, taskerId)
+  assert.deepEqual(fake.activeIds(), [sentBackId])
+
+  // The fix comes back and the check passes: the Tasker answered, so no reminder may stay behind.
+  await rm(join(world.repo, 'other', 'file.txt'))
+  await writeFileIn(world.repo, 'src/logic.cpp', 'int Compute(int value) { return value + 2; }\n')
+  await writeDelivery(resultPathOf(world.moduleDir), { filesTouched: ['src/logic.cpp'] })
+  const passed = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(passed.ok, true, passed.text ?? String(passed.reason))
+  assert.deepEqual(fake.activeIds(), [])
+  assert.deepEqual(reminderDeletesOf(fake).slice(-2), [
+    { id: taskerId, action: 'delete' },
+    { id: sentBackId, action: 'delete' }
+  ])
+})
+
+test('a delivery of an older part keeps the reminder of the running part', async (t) => {
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 30 }, schedule: fake.schedule
+  })
+  // A Slice in two parts: every part is checked and reviewed on its own, and each dispatch has its timer.
+  const { confirmed } = await designAndImplement(world, {
+    design: { split: { needed: false, parts: ['先做状态', '再做动作'] } }
+  })
+  assert.equal(confirmed.ok, true, confirmed.text ?? confirmed.reason)
+  const runCheck = () => world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  const first = await runCheck()
+  assert.equal(first.ok, true, first.text ?? first.reason)
+  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  await writeReview(rendered.resultPath, reviewResult({ checklistSize: rendered.checklistSize }))
+  const ingested = await world.tool.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath
+  }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  assert.equal(ingested.partId, 'S01-b')
+  // The Reviewer's round passed and the next part went out, so the only live timer is the new Tasker's.
+  const runningId = await watchScheduleIdOf(world)
+  assert.equal(typeof runningId, 'string')
+  assert.deepEqual(fake.activeIds(), [runningId])
+
+  // The Lead hands in the delivery file of the part that is already finished. Those bytes are not the
+  // answer to the running part, so the reminder of the running Tasker must not be dropped.
+  const deletesBefore = reminderDeletesOf(fake).length
+  const replay = await runCheck()
+  assert.equal(replay.ok, true, replay.text ?? replay.reason)
+  const afterReplay = await readModule(world.moduleDir)
+  assert.equal(afterReplay.slices[0].dispatchWatch.scheduleId, runningId)
+  assert.equal(afterReplay.slices[0].checks.at(-1).part, 'S01-a')
+  assert.equal(reminderDeletesOf(fake).length, deletesBefore)
+  assert.deepEqual(fake.activeIds(), [runningId])
+})
+
+test('evidence that fails an external build sends the work back with a new reminder', async (t) => {
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 30 }, schedule: fake.schedule
+  })
+  await designAndImplement(world)
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  assert.deepEqual(fake.activeIds(), [])
+  // A review is already out when the evidence fails: that round can never finish, so its reminder goes too.
+  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  const reviewerId = await watchScheduleIdOf(world)
+  assert.deepEqual(fake.activeIds(), [reviewerId])
+  const stored = await readModule(world.moduleDir)
+  stored.workspaces.main.build = [{ name: 'unity', command: 'Unity -batchmode -quit', external: true }]
+  await writeFile(join(world.moduleDir, 'module.json'), `${JSON.stringify(stored, null, 2)}\n`, 'utf8')
+  const failed = await world.tool.execute({
+    action: 'evidence-add',
+    moduleDir: world.moduleDir,
+    sliceId: 'S01',
+    evidenceKind: 'build',
+    by: 'lead',
+    name: 'unity',
+    passed: false,
+    output: 'Build finished with 3 errors'
+  }, EXEC)
+  assert.equal(failed.ok, false, failed.text ?? String(failed.reason))
+  assert.match(String(failed.text), /已经退回 Tasker 修改/)
+  assert.match(String(failed.text), /已安排到点提醒/)
+  assert.deepEqual(reminderDeletesOf(fake).at(-1), { id: reviewerId, action: 'delete' })
+  const sentBackId = await watchScheduleIdOf(world)
+  assert.equal(typeof sentBackId, 'string')
+  assert.deepEqual(fake.activeIds(), [sentBackId])
+})
+
+test('a verified blocker opens a fix round with a new reminder', async (t) => {
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 30 }, schedule: fake.schedule
+  })
+  await designAndImplement(world)
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  const reviewerId = await watchScheduleIdOf(world)
+  await writeReview(rendered.resultPath, reviewResult({
+    checklistSize: rendered.checklistSize,
+    findings: [{
+      severity: 'red',
+      category: 'bug',
+      file: 'src/logic.cpp',
+      line: 1,
+      issue: '读数为空时结算会崩',
+      impact: '结算直接失败',
+      fix: '补上空读数',
+      evidence: 'int Compute(int value)',
+      triggerPath: '读数为空时调用结算',
+      checkItem: null,
+      continues: null,
+      failureCondition: { when: '读数为空且带取消标记时调用结算', actual: '抛出 TypeError', expected: '返回 0' }
+    }]
+  }))
+  const ingested = await world.tool.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath
+  }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  assert.equal(ingested.status, 'verifying')
+  // Taking the review back settles the Reviewer's timer; the fix round that follows gets its own.
+  assert.deepEqual(fake.activeIds(), [])
+  assert.deepEqual(reminderDeletesOf(fake).at(-1), { id: reviewerId, action: 'delete' })
+  const verified = await world.tool.execute({
+    action: 'review-verify',
+    moduleDir: world.moduleDir,
+    sliceId: 'S01',
+    verdicts: [{ id: 'S01-R1-1', result: 'confirmed', evidence: 'node -e "settle(null)" 抛出 TypeError' }]
+  }, EXEC)
+  assert.equal(verified.ok, true, verified.text ?? verified.reason)
+  assert.equal(verified.status, 'fixing')
+  assert.match(String(verified.text), /已安排到点提醒/)
+  const fixId = await watchScheduleIdOf(world)
+  assert.equal(typeof fixId, 'string')
+  assert.deepEqual(fake.activeIds(), [fixId])
+})
+
+test('reverting a Slice drops the reminder of its open review', async (t) => {
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 30 }, schedule: fake.schedule
+  })
+  await designAndImplement(world)
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  const reviewerId = await watchScheduleIdOf(world)
+  assert.equal(typeof reviewerId, 'string')
+  assert.deepEqual(fake.activeIds(), [reviewerId])
+  const reverted = await world.tool.execute({
+    action: 'revert', moduleDir: world.moduleDir, sliceId: 'S01', userQuote: '这个做错了，退回'
+  }, EXEC)
+  assert.equal(reverted.ok, true, reverted.text ?? String(reverted.reason))
+  assert.deepEqual(fake.activeIds(), [])
+  assert.deepEqual(reminderDeletesOf(fake).at(-1), { id: reviewerId, action: 'delete' })
+  assert.equal((await readModule(world.moduleDir)).slices[0].dispatchWatch, undefined)
+})
+
+test('a re-check that voids an open review also drops its reminder', async (t) => {
+  const fake = fakeSchedule()
+  const world = await setupModule(t, {
+    config: { ...FULL_CONFIG, convergenceReminderMinutes: 30 }, schedule: fake.schedule
+  })
+  await designAndImplement(world)
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  const reviewerId = await watchScheduleIdOf(world)
+  assert.equal(typeof reviewerId, 'string')
+  assert.deepEqual(fake.activeIds(), [reviewerId])
+
+  // Re-running the check while the Reviewer is still out voids that round. The round can never deliver
+  // any more, so its watch - and the reminder that would wake the Lead for it - has to go with it.
+  const again = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(again.ok, true, again.text ?? again.reason)
+  const stored = await readModule(world.moduleDir)
+  assert.equal(stored.slices[0].reviews[0].invalidated, true)
+  assert.equal(stored.slices[0].dispatchWatch, undefined)
+  assert.deepEqual(fake.activeIds(), [])
+  assert.deepEqual(reminderDeletesOf(fake).at(-1), { id: reviewerId, action: 'delete' })
 })

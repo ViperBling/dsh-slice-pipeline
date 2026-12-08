@@ -10,7 +10,7 @@ import {
   MODULE_KEYS, MODULE_DEFS, SKILL_MODULES,
   BUILTIN_STANDARDS, DEFAULT_CODE_PROFILES, CODE_PROFILE_MIGRATION_NOTICE, CODE_PROFILE_CONFLICT_NOTICE,
   codeProfilePlan, codeProfileWarnings, effectiveCodeProfiles,
-  readValue, readConfig, splitRoute, getConfigPath, parseFocusRule, resolveAiOutRoot
+  readValue, readConfig, splitRoute, getConfigPath, parseFocusRule, resolveAiOutRoot, isAbsolutePath
 } from '../lib/config.js'
 import { ConfigV020 } from './fixtures/config-0.2.0.js'
 import { DESKTOP_CONFIG, ROLES, existsFrom, fakeModules } from './helpers/fixtures.js'
@@ -213,6 +213,21 @@ test('resolveAiOutRoot expands ~/ and requires an absolute path', () => {
   assert.deepEqual(resolveAiOutRoot('D:/AIOut/modules'), { path: 'D:/AIOut/modules', error: null })
   assert.deepEqual(resolveAiOutRoot('relative/modules'), { path: '', error: '必须是绝对路径或以 ~/ 开头' })
   assert.deepEqual(resolveAiOutRoot('~'), { path: '', error: '必须是绝对路径或以 ~/ 开头' })
+})
+
+test('isAbsolutePath accepts the absolute spellings of both platforms and nothing else', () => {
+  const backslash = String.fromCharCode(92)
+  const absolute = [
+    'D:/AIOut/modules',
+    ['C:', 'AIOut', 'modules'].join(backslash),
+    '/tmp/modules',
+    '//server/share',
+    [backslash, backslash, 'server', 'share'].join(backslash)
+  ]
+  for (const value of absolute) assert.equal(isAbsolutePath(value), true, value)
+  const relative = ['', 'relative/modules', 'AIOut/modules', '~', '~/AIOut/modules', 'C:modules', '1:/bad']
+  for (const value of relative) assert.equal(isAbsolutePath(value), false, value)
+  for (const value of [undefined, null, 42, false, {}]) assert.equal(isAbsolutePath(value), false, String(value))
 })
 
 test('array settings are returned as copies, not the shared defaults', () => {

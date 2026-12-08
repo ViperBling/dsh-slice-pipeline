@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, readFile, rm, symlink } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import { renderModuleDoc } from '../lib/slice-module/module-doc.js'
 import { readModule } from '../lib/slice-module/store.js'
@@ -470,6 +470,8 @@ test('custom handlers receive the assembled context and render prints only text'
     getConfig: () => ({ roles: { task: 'p/m' } }),
     getTeams: () => 'teams',
     getTools: () => 'tools',
+    getJobs: () => 'jobs',
+    getSchedule: () => 'schedule',
     now: () => '2026-05-06T07:08:09.000Z',
     handlers: {
       status: async (params, context) => {
@@ -486,6 +488,9 @@ test('custom handlers receive the assembled context and render prints only text'
   assert.equal(seen[0].context.now(), '2026-05-06T07:08:09.000Z')
   assert.equal(seen[0].context.teams, 'teams')
   assert.equal(seen[0].context.tools, 'tools')
+  assert.equal(seen[0].context.jobs, 'jobs')
+  // The host scheduler is optional, so it reaches the action as data instead of being required to exist.
+  assert.equal(seen[0].context.schedule, 'schedule')
   assert.deepEqual(seen[0].context.exec, { agent: { id: 'lead-1' } })
   assert.deepEqual(seen[0].context.config, { roles: { task: 'p/m' } })
   assert.deepEqual(definition.output.render({}, value), [{ type: 'text', text: '自定义摘要' }])
@@ -510,6 +515,35 @@ test('registerSliceModuleTool registers the tool and records the status', () => 
   assert.equal(registered[0].parameters.additionalProperties, false)
   assert.equal(typeof dispose, 'function')
   assert.equal(sliceModuleToolStatus().ok, true)
+})
+
+test('registerSliceModuleTool hands the optional host scheduler to the actions', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const requested = []
+  const schedule = { async create() { return { id: 'schedule-1' } }, async edit() { return { deleted: true } } }
+  let registered = null
+  const ctx = {
+    get(name) {
+      requested.push(name)
+      return name === 'schedule' ? schedule : undefined
+    },
+    tools: {
+      register(definition) {
+        registered = definition
+        return () => {}
+      }
+    }
+  }
+  registerSliceModuleTool(ctx, { pluginRoot: '/p', getConfig: () => ({}) })
+  assert.ok(registered !== null)
+  const tool = toCanonicalDefinition(registered)
+  await tool.execute(initParams(moduleDir, repo))
+  const status = await tool.execute({ action: 'status', moduleDir })
+  assert.equal(status.ok, true, status.text)
+  // The scheduler is read lazily, per call, and not folded into the registration requirements.
+  assert.ok(requested.includes('schedule'))
 })
 
 test('a throwing tool registry yields a no-op disposer and records the reason', () => {
@@ -640,6 +674,33 @@ test('a single git workspace keeps the old top-level error text and the old chec
   })
   assert.match(many.message, /workspaces\[1\]\.root 不是 git 仓库的顶层目录/)
   assert.ok(many.message.includes('这个工作区的根目录必须就是仓库顶层'))
+})
+
+test('init accepts a repository top level reached through a linked parent directory', async (t) => {
+  const root = await tempDir(t)
+  const real = join(root, 'real')
+  await mkdir(real, { recursive: true })
+  await initRepo(join(real, 'repo'))
+  const link = join(root, 'linked')
+  try {
+    await symlink(real, link, process.platform === 'win32' ? 'junction' : 'dir')
+  } catch (error) {
+    if (['EPERM', 'EACCES', 'ENOTSUP', 'EINVAL'].includes(error?.code)) {
+      t.skip(`这个环境不允许创建目录链接（${error.code}），无法验证链接父目录下的仓库顶层`)
+      return
+    }
+    throw error
+  }
+  const tool = makeTool()
+  const created = await tool.execute(initParams(join(root, 'module'), join(link, 'repo')))
+  assert.equal(created.ok, true, created.text ?? created.reason)
+
+  // The same repository reached one level down is a subdirectory, not a top level.
+  await mkdir(join(real, 'repo', 'sub'), { recursive: true })
+  await assert.rejects(
+    () => tool.execute(initParams(join(root, 'module-sub'), join(link, 'repo', 'sub'))),
+    /不是 git 仓库的顶层目录/
+  )
 })
 
 test('a decision kind is stored and shows up in the status summary and module.md', async (t) => {

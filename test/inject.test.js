@@ -82,6 +82,10 @@ test('config summary lists every user-editable setting', () => {
   assert.ok(summary.includes('- 用语检查词表：20 个词'))
   assert.ok(summary.includes('- 外部 Agent：designer 关（claude）、reviewer 关（claude）（关着就走内置子智能体）'))
   assert.ok(summary.includes('- 催促提醒：20 分钟'))
+  // The reminder is a mechanism now, not only a sentence: the block names the at-a-time reminder, the
+  // cancellation on receipt and the passive banner that stays as the fallback.
+  assert.ok(summary.includes('内置派发超时会通过宿主 `schedule` 到点主动提醒并收件取消'), summary)
+  assert.ok(summary.includes('无服务或安排失败时退回 ⏰ 被动横幅与 `overdue` 字段'), summary)
 })
 
 test('config summary reflects edited settings', () => {
@@ -115,6 +119,8 @@ test('config summary reflects edited settings', () => {
   assert.ok(summary.includes('- 用语检查词表：2 个词'))
   assert.ok(summary.includes('- 外部 Agent：designer 开（claude）、reviewer 关（claude）（开着的那一步走本机 CLI，结果由插件收件）'))
   assert.ok(summary.includes('- 催促提醒：关闭'))
+  // Zero is the one setting that also stops the at-a-time reminder from being arranged.
+  assert.ok(summary.includes('不安排到点提醒'), summary)
 })
 
 test('config summary names the CLI each external role is saved to', () => {

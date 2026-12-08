@@ -44,6 +44,16 @@ test('an explicit moduleDir must be absolute and must name the same module', asy
   await assert.rejects(() => resolveModuleDir({}, {}), /需要 module（模块名）或 moduleDir/)
 })
 
+test('a Windows drive module directory keeps its spelling instead of gaining the current directory', async () => {
+  assert.equal(await resolveModuleDir({ moduleDir: 'D:/repo/AIOut/alpha' }, {}), 'D:/repo/AIOut/alpha')
+  assert.equal(await resolveModuleDir({ moduleDir: 'C:/repo/AIOut/alpha', module: 'alpha' }, {}), 'C:/repo/AIOut/alpha')
+  // A drive-relative path names no place, so it is refused like any other relative path.
+  await assert.rejects(
+    () => resolveModuleDir({ moduleDir: 'C:alpha' }, {}),
+    /参数 moduleDir 必须是绝对路径/
+  )
+})
+
 test('a module name resolves below the configured fallback root', async (t) => {
   const base = await sandbox(t)
   const custom = slash(join(base, 'custom-modules'))

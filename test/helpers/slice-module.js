@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -11,12 +11,16 @@ const execFileAsync = promisify(execFile)
 
 /**
  * Create a temp directory that is removed when the test ends.
+ *
+ * The path is the real one, not the spelling `mkdtemp` returned: temp directories on some hosts are
+ * reached through a link (`/var` -> `/private/var` on macOS), and a fixture that keeps the linked
+ * spelling would have to disagree with every real path the product code reads back from git.
  * @param t - node:test context (may be omitted)
  * @param prefix - directory name prefix
  * @returns the temp directory path
  */
 export async function tempDir(t, prefix = 'slice-module-') {
-  const dir = await mkdtemp(join(tmpdir(), prefix))
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)))
   t?.after?.(() => rm(dir, { recursive: true, force: true }))
   return dir
 }
@@ -366,6 +370,70 @@ export function fakeTools({ exposed = true, subagent = true, sendMessage = true 
       return definitions.get(name)
     }
   }
+}
+
+/**
+ * In-memory stand-in for the host `schedule` service, shaped like the real one: `create` returns one
+ * catalog entry with an id, `edit` with `action: 'delete'` removes it and answers
+ * `{ id, deleted: true }`, and a delete of an id that is gone answers `{ id, code: 'schedule_not_found' }`
+ * instead of throwing. The second argument of both calls is the acting Session, which the plugin passes
+ * so the host does not push a change notice into that Session's own conversation.
+ *
+ * The failure switches are part of the stand-in on purpose: a reminder may never turn a dispatch into a
+ * failed action, so the tests have to be able to make the host refuse, answer without an id, or change
+ * the module document while the reminder is being created.
+ * @param options - `{ createError, editError, emptyId, onCreate }`; `onCreate(request, fake)` runs during
+ *   `create`, before the reminder is returned, which is how a test injects a concurrent module write
+ * @returns `{ schedule, createCalls, editCalls, activeIds, entries, failCreate, failEdit, returnEmptyId,
+ *   failEditCalls }`
+ */
+export function fakeSchedule({ createError = null, editError = null, emptyId = false, onCreate = null } = {}) {
+  const state = { seq: 0, tasks: new Map(), createCalls: [], editCalls: [], createError, editError, emptyId, onCreate }
+  const entryOf = (task) => ({ ...task })
+  const schedule = {
+    async create(request, actorSessionId) {
+      state.createCalls.push({ request, actorSessionId })
+      if (typeof state.onCreate === 'function') await state.onCreate(request, api)
+      if (state.createError !== null) throw new Error(state.createError)
+      if (state.emptyId === true) return { id: '', title: request?.title ?? '' }
+      state.seq += 1
+      const id = `schedule-${state.seq}`
+      const at = new Date().toISOString()
+      state.tasks.set(id, {
+        id,
+        title: String(request?.title ?? ''),
+        prompt: String(request?.prompt ?? ''),
+        timing: request?.timing,
+        target: request?.target,
+        involvedSessionIds: [actorSessionId].filter((value) => typeof value === 'string' && value !== ''),
+        status: 'active',
+        createdAt: at,
+        updatedAt: at
+      })
+      return entryOf(state.tasks.get(id))
+    },
+    async edit(request, actorSessionId) {
+      state.editCalls.push({ request, actorSessionId })
+      if (state.editError !== null) throw new Error(state.editError)
+      if (request?.action !== 'delete') throw new Error(`fake schedule 不支持 ${String(request?.action)}`)
+      if (!state.tasks.has(request.id)) return { id: request.id, code: 'schedule_not_found' }
+      state.tasks.delete(request.id)
+      return { id: request.id, deleted: true }
+    }
+  }
+  const api = {
+    schedule,
+    createCalls: () => state.createCalls,
+    editCalls: () => state.editCalls,
+    activeIds: () => [...state.tasks.keys()],
+    entries: () => [...state.tasks.values()].map(entryOf),
+    failCreate(message) { state.createError = String(message) },
+    failEdit(message) { state.editError = String(message) },
+    returnEmptyId(value = true) { state.emptyId = value === true },
+    setOnCreate(fn) { state.onCreate = fn },
+    failEditCalls: () => state.editCalls.filter((call) => call?.request?.action === 'delete')
+  }
+  return api
 }
 
 /**

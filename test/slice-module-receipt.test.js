@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parseReceipt, RECEIPT_ROLES, verifyReceipt } from '../lib/slice-module/receipt.js'
+import { taskBookSha12Of } from '../lib/slice-module/slice-actions.js'
+import { writeTaskBook } from '../lib/slice-module/taskbook.js'
 import { tempDir } from './helpers/slice-module.js'
 
 /** The fields a receipt cannot leave out, in the order the error text names them. */
@@ -456,4 +458,22 @@ test('the task book fingerprint and the design pair are checked when the child s
     summary: '交回设计', designMdSha12: md.sha12
   }
   assert.match(await refusalOf(() => verifyReceipt(orphan, { role: 'designer', allowedDirs: [sliceDir] })), /designPath/)
+})
+
+test('a task book fingerprint is checked against its body, not against the whole file', async (t) => {
+  const root = await tempDir(t, 'task-book-')
+  const path = join(root, 'task.md')
+  const prompt = '# 任务书\n\n把这段正文的指纹写进回执。\n'
+  const written = await writeTaskBook(path, prompt)
+  // The value a child copies out of the book is the prompt's fingerprint, so reading the same book back
+  // has to answer that value even though the file also carries the block that shows it.
+  assert.equal(await taskBookSha12Of(path), written.sha12)
+  assert.notEqual(await taskBookSha12Of(path), sha12Of(await readFile(path, 'utf8')))
+
+  // A well-formed value that no longer matches the body above it is not a fingerprint at all.
+  const text = await readFile(path, 'utf8')
+  const stale = sha12Of(`${prompt}改`)
+  assert.notEqual(stale, written.sha12)
+  await writeFile(path, text.replace(`sha12: ${written.sha12}`, `sha12: ${stale}`), 'utf8')
+  assert.equal(await taskBookSha12Of(path), '')
 })
