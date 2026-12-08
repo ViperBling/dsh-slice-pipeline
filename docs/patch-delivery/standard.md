@@ -34,6 +34,8 @@
 
 - `filesTouched`：本片实际改动的全部文件，写工作区相对路径，一个不漏。
 - `report`：`done`（做了什么）、`issues`（问题和取舍）、`next`（下一步要注意什么），用中文说人话。
+- `requirementEvidence`：设计里带编号要求时才要。这一轮到期的每一条要求各一条记录，字段是 `id`、`locations`（1–4 项 `{ path, kind, line? }`，`kind` 写 `changed` 或 `existing`）、`verification`（实跑的命令和实际结果，或者能重现的手工观察和结果），换成等价实现时再用 `equivalent` 写清实际入口、没沿用线索的原因和怎么保持原行为。它只说明做到了什么，不能拿来申请范围外改动，也不能拿来放宽设计里写死的约束。
+- `designConflicts`：可选，最多 8 项 `{ id, reason, path? }`，`id` 取这次设计里的编号。它只是给 Lead 看的附带记录：不单独让流程停下，不改变检查结论，也不传给 Reviewer。
 - `selfCheck`：跑了哪些命令、结果如何，并写上命中的语言标准的自检结论句（C 族如 `style: 2.1–2.4 已自检`，C# 如 `coding: csharp 1–4 已自检`）。
 - `scopeRequests` / `assetRequests` / `contractQuestions`：要动范围外的文件、要用户准备的场景或资产、要用户拍板的约定，写在这里。
 - `includeExceptions`：**只用于 C 族文件的 include 例外**（`{ file, reason }`）。本片没有 C 族文件时留空数组 `[]`，不拿它报别的语言的格式问题。

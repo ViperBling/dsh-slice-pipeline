@@ -19,7 +19,7 @@ import {
 } from './helpers/slice-module.js'
 import { runGit } from '../lib/slice-module/git.js'
 import {
-  currentTree, diffCommits, ensureSnapshotRepo, listTreeFiles, publishedRefCommit, readSnapshotFile, restoreSnapshotOptions, snapshotCommit, snapshotDir
+  currentTree, diffCheck, diffCommits, ensureSnapshotRepo, listTreeFiles, publishedRefCommit, readSnapshotFile, restoreSnapshotOptions, snapshotCommit, snapshotDir
 } from '../lib/slice-module/snapshot-git.js'
 import {
   CONFIG, EXEC, PLUGIN_ROOT, claimTask, completeTask, makeTool, resultPathOf, reviewRound, setupWorld, startAndConfirm, writeDesign
@@ -419,6 +419,9 @@ test('a module goes from an approved outline through two slices to acceptance', 
   assert.ok(taskerBook.includes(implTaskId))
   // Every scope entry of the design reaches the Tasker, not the "no scope given" placeholder.
   assert.ok(taskerBook.includes('`src/`'))
+  // A design that closed the numbered requirements adds no section and no delivery field.
+  assert.ok(!taskerBook.includes('这次必须逐条举证的要求'))
+  assert.ok(!taskerBook.includes('requirementEvidence'))
   assert.ok(taskerBook.includes('`test/`'))
   assert.ok(!taskerBook.includes('设计稿没有给出范围'))
 
@@ -470,6 +473,8 @@ test('a module goes from an approved outline through two slices to acceptance', 
   assert.ok(reportText.includes('src/shared.js'))
   assert.ok(reportText.includes('## 附：审查结果'))
   assert.ok(reportText.includes('仅供参考，不作为证据'))
+  // No numbered requirement was confirmed, so the report has no appendix for one either.
+  assert.ok(!reportText.includes('按编号交的要求证据'))
 
   const accepted = await tool.execute({ action: 'accept', moduleDir, sliceId: 'S01', userQuote: '验收通过' }, EXEC)
   assert.equal(accepted.ok, true, accepted.text ?? accepted.reason)
@@ -1472,4 +1477,138 @@ test('a snapshot takes the mode from the disk when core.filemode is on, and the 
     gitDir, workTree: repo, sliceId, base, ...restoreSnapshotOptions({ vcs: 'git' }, ['tools/run.sh'])
   })
   assert.equal((await treeEntryOf(gitDir, restoreTree, 'tools/run.sh')).mode, '100755')
+})
+
+test('a numbered requirement needs its own evidence and never leaks the Tasker private example', async (t) => {
+  const world = await setupWorld(t)
+  const { tool, moduleDir, repo, teams } = world
+  const sliceId = FIXTURE_SLICE
+  // Two markers keep the one-way flow checkable: the example may only reach the Tasker book, and the
+  // verification text may only reach the delivery and the report.
+  const exampleMark = '范例标记-甲-只在任务书'
+  const evidenceMark = '证据标记-乙-只在交付与报告'
+  const requirement = {
+    id: 'REQ-1',
+    when: '把开关写进状态再读一次',
+    expected: '读到的是这次写进去的值',
+    never: '读到上一次留下的旧值',
+    landing: { entry: { path: 'src/shared.js', symbol: 'value' } },
+    frozen: [{ path: 'src/legacy.js' }, { boundary: '导出的 value 名字不能改' }],
+    examples: [{ path: 'src/legacy.js', note: exampleMark, startLine: 1, endLine: 1 }]
+  }
+
+  const started = await tool.execute({ action: 'slice-start', moduleDir, sliceId }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  await claimTask(teams, started.designTaskId)
+  await writeDesign(moduleDir, sliceId, { requirements: [requirement] })
+  const ingested = await tool.execute({ action: 'design-ingest', moduleDir, sliceId }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  // The Lead confirms the numbered list one by one, so the summary names the hard part of each one.
+  assert.ok(ingested.text.includes('REQ-1'), ingested.text)
+  assert.ok(ingested.text.includes('读到上一次留下的旧值'), ingested.text)
+  assert.ok(ingested.text.includes('src/legacy.js'), ingested.text)
+
+  const confirmed = await tool.execute({ action: 'design-confirm', moduleDir, sliceId, userQuote: '按设计做' }, EXEC)
+  assert.equal(confirmed.ok, true, confirmed.text ?? confirmed.reason)
+  const taskerBook = await readFile(confirmed.taskBookPath, 'utf8')
+  for (const expected of ['REQ-1', '读到上一次留下的旧值', '导出的 value 名字不能改', exampleMark]) {
+    assert.ok(taskerBook.includes(expected), `the Tasker book must show ${expected}`)
+  }
+
+  await claimTask(teams, confirmed.implTaskId)
+  await writeFileIn(repo, 'src/shared.js', 'export const value = 2\n')
+  const deliveryPath = resultPathOf(moduleDir, sliceId)
+  // A delivery of a Slice with numbered requirements has to prove each due requirement.
+  await writeDelivery(deliveryPath, { filesTouched: ['src/shared.js'] })
+  const missing = await tool.execute({ action: 'check', moduleDir, sliceId, resultPath: deliveryPath }, EXEC)
+  assert.equal(missing.ok, false)
+  assert.ok(missing.text.includes('REQ-1'), missing.text)
+  assert.ok(missing.text.includes('requirementEvidence'), missing.text)
+
+  // A place that claims a change has to be a change of this check, not a file the Tasker made up.
+  await writeDelivery(deliveryPath, {
+    filesTouched: ['src/shared.js'],
+    requirementEvidence: [{
+      id: 'REQ-1', locations: [{ path: 'src/invented.js', kind: 'changed' }], verification: '没有跑'
+    }]
+  })
+  const wrongPlace = await tool.execute({ action: 'check', moduleDir, sliceId, resultPath: deliveryPath }, EXEC)
+  assert.equal(wrongPlace.ok, false)
+  assert.ok(wrongPlace.text.includes('不在这个 Slice 的实际改动里'), wrongPlace.text)
+
+  await writeDelivery(deliveryPath, {
+    filesTouched: ['src/shared.js'],
+    requirementEvidence: [{
+      id: 'REQ-1',
+      locations: [{ path: 'src/shared.js', kind: 'changed', line: 1 }],
+      verification: `${evidenceMark}：node -e "console.log(2)" 打印出 2`
+    }]
+  })
+  const checked = await tool.execute({ action: 'check', moduleDir, sliceId, resultPath: deliveryPath }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+
+  // The review package shows the same numbers and hard constraints as a criterion, and neither the
+  // Tasker's example nor the Tasker's own verification text.
+  const { rendered, ingested: reviewed } = await reviewRound(world, sliceId)
+  assert.equal(reviewed.ok, true, reviewed.text ?? reviewed.reason)
+  const packageText = await readFile(rendered.packagePath, 'utf8')
+  assert.ok(packageText.includes('REQ-1'), packageText)
+  assert.ok(packageText.includes('读到上一次留下的旧值'), packageText)
+  assert.ok(packageText.includes('导出的 value 名字不能改'), packageText)
+  assert.ok(!packageText.includes(exampleMark))
+  assert.ok(!packageText.includes(evidenceMark))
+
+  const reported = await tool.execute({ action: 'report', moduleDir, sliceId }, EXEC)
+  assert.equal(reported.ok, true, reported.text ?? reported.reason)
+  const reportText = await readFile(join(moduleDir, sliceId, 'report.md'), 'utf8')
+  assert.ok(reportText.includes('REQ-1'), reportText)
+  assert.ok(reportText.includes(evidenceMark), reportText)
+  assert.ok(!reportText.includes(exampleMark))
+
+  // The check that judged the requirements names the design JSON it judged, so a later report can tell
+  // whether the evidence and the rules still belong together.
+  const stored = await readModule(moduleDir)
+  const slice = stored.slices.find((item) => item.id === sliceId)
+  const lastCheck = slice.checks[slice.checks.length - 1]
+  assert.equal(lastCheck.passed, true)
+  assert.equal(lastCheck.designJsonSha256, slice.design.jsonSha256)
+})
+
+test('a trailing space in a Unity `.meta` passes the whitespace check while the same fault in a source file still fails it', async (t) => {
+  const sliceId = FIXTURE_SLICE
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  // Unity 2019 writes `userData: `, `assetBundleName: ` and `assetBundleVariant: ` with a trailing space, and
+  // a P4 workspace hands the `.meta` companion of every new file to the snapshot as well. Without the
+  // attribute on the private store every Slice that adds a script or an asset stops at this check.
+  await writeFileIn(repo, 'Assets/keep.unity', 'kept\n')
+  const gitDir = snapshotDir(join(root, 'module'), 'main')
+  await ensureSnapshotRepo(gitDir)
+  const baseline = await snapshotCommit({
+    gitDir, workTree: repo, sliceId, paths: ['Assets/keep.unity'], message: '基线', vcs: 'git'
+  })
+  const metaText = 'fileFormatVersion: 2\nuserData: \nassetBundleName: \nassetBundleVariant: \n'
+  await writeFileIn(repo, 'Assets/Foo.cs.meta', metaText)
+  await writeFileIn(repo, 'Assets/Foo.cs', 'public class Foo\n{\n  int value;   \n}\n')
+  const check = await snapshotCommit({
+    gitDir,
+    workTree: repo,
+    sliceId,
+    paths: ['Assets/Foo.cs', 'Assets/Foo.cs.meta'],
+    parent: baseline.commit,
+    base: baseline.commit,
+    message: '检查',
+    vcs: 'git'
+  })
+  // Both blanks really are in the snapshot: the store keeps the bytes the work tree holds.
+  assert.equal(await readSnapshotFile(gitDir, check.commit, 'Assets/Foo.cs.meta'), metaText)
+  assert.ok((await readSnapshotFile(gitDir, check.commit, 'Assets/Foo.cs')).includes('  int value;   \n'))
+
+  // One diff, one verdict: the `.meta` blank is not a whitespace error any more, the `.cs` blank still is,
+  // so this says the attribute is in place without saying the check was switched off.
+  const whitespace = await diffCheck(gitDir, baseline.commit, check.commit)
+  assert.equal(whitespace.ok, false, whitespace.output)
+  assert.ok(whitespace.output.includes('Foo.cs:'), whitespace.output)
+  assert.ok(whitespace.output.includes('trailing whitespace'), whitespace.output)
+  assert.ok(!whitespace.output.includes('Foo.cs.meta'), whitespace.output)
 })
