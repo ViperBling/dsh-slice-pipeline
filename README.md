@@ -14,24 +14,24 @@
 
 ```mermaid
 flowchart TB
-  M1["模块讨论定型<br/>决定记成 D 编号"]:::lead --> M2["Designer 出阶段大纲"]:::agent
-  M2 --> M3{"用户批准？"}:::user
-  M3 -->|"要改"| M2
-  M3 -->|"批准"| M4["等用户触发下一个 Slice"]:::user
-  M4 --> S1["Designer 读当前代码写设计稿"]:::agent
-  S1 --> S2{"用户确认设计？"}:::user
-  S2 -->|"要改"| S1
-  S2 -->|"确认"| S3["插件拍基线、生成 Tasker 任务书"]:::plugin
-  S3 --> S4["Tasker 实现"]:::agent
-  S4 --> S5["插件检查：patch、编号、编译测试"]:::plugin
-  S5 -->|"不通过"| S4
-  S5 -->|"通过"| S6["Reviewer 审查"]:::agent
-  S6 --> S7{"有 🔴 或必须修？"}:::plugin
-  S7 -->|"有"| S8["Tasker 修复或反驳"]:::agent
-  S8 --> S5
-  S7 -->|"没有"| S9["插件出阶段报告"]:::plugin
-  S9 --> S10{"用户验收？"}:::user
-  S10 -->|"通过"| S11["用户自己提交"]:::user
+  DISCUSS["模块讨论定型<br/>决定记成 D 编号"]:::lead --> OUTLINE["Designer 出阶段大纲"]:::agent
+  OUTLINE --> APPROVE{"用户批准？"}:::user
+  APPROVE -->|"要改"| OUTLINE
+  APPROVE -->|"批准"| WAIT["等用户触发下一个 Slice"]:::user
+  WAIT --> DESIGN["Designer 读当前代码写设计稿"]:::agent
+  DESIGN --> CONFIRM{"用户确认设计？"}:::user
+  CONFIRM -->|"要改"| DESIGN
+  CONFIRM -->|"确认"| BASELINE["插件拍基线、生成 Tasker 任务书"]:::plugin
+  BASELINE --> IMPL["Tasker 实现"]:::agent
+  IMPL --> CHECK["插件检查：patch、编号、编译测试"]:::plugin
+  CHECK -->|"不通过"| IMPL
+  CHECK -->|"通过"| REVIEW["Reviewer 审查"]:::agent
+  REVIEW --> FINDINGS{"有 🔴 或必须修？"}:::plugin
+  FINDINGS -->|"有"| FIX["Tasker 修复或反驳"]:::agent
+  FIX --> CHECK
+  FINDINGS -->|"没有"| REPORT["插件出阶段报告"]:::plugin
+  REPORT --> ACCEPT{"用户验收？"}:::user
+  ACCEPT -->|"通过"| DONE["这一段完成<br/>提交由用户决定"]:::user
   classDef user fill:#fde68a,stroke:#b45309
   classDef lead fill:#bfdbfe,stroke:#1d4ed8
   classDef agent fill:#bbf7d0,stroke:#15803d
@@ -45,6 +45,7 @@ flowchart TB
 - **证据由插件产生**：编译和测试命令由插件运行，记录命令、退出码和日志；Agent 自述不算证据。
 - **审查分档**：按每个 Slice 的侧重选 high / standard / light，每档的模型和推理档位在设置里配；派发用的工具实例支持按次选模型、且这条路由在当前会话允许时照原样传下去，否则由该实例的 `agentOptions` 决定。
 - **预算**：每个 Slice 默认最多修 2 轮、最多派发 10 次，到上限就停下问用户。
+- **验收即完成，用户说了算**：`accept` 之后这一片就结束了，提交 Git / P4 由用户自己决定，插件不催、也不把提交当完成条件；用户说停一片用 `abandon`、方向变了重排用 `replan`（归档旧模块后原目录重开）、说结束用 `close`（还有没做完的带 `force: true`）。这些动作都只用用户原话触发，且都不动用户的工作区。
 
 ## 安装
 
@@ -122,7 +123,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 1. 用户说"开个模块"或"接着做某个模块"，加载 `slice-module`。
 2. 新会话先调 `slice_module` 的 `status` 看状态和下一步；新模块从 `init` 开始。
 3. 和用户讨论、用 `decide` 记录决定；让 Designer 写阶段大纲，`outline-ingest` 导入、用户批准后 `outline-approve`。
-4. 用户说做某个 Slice 时，按 `docs/module/lead-guide.md` 里的调用顺序推进：`slice-start` → `design-ingest` → `design-confirm` → `check` → `review-render` → `review-ingest` → `report` → `accept`。
+4. 用户说做某个 Slice 时，按 `docs/module/lead-guide.md` 里的调用顺序推进：`slice-start` → `design-ingest` → `design-confirm` → `check` → `review-render` → `review-ingest` → `report` → `accept`（验收即完成；提交后可选 `submitted` 登记）；用户说停、要重排、要结束时分别用 `abandon` / `replan` / `close`。
 5. 每次派发都只把工具返回的三行消息交给子智能体，任务书正文留在文件里；派发完结束这一轮，不要用 `wait_agent` 等子智能体。
 6. 子智能体不调用 `slice_module`；所有动作只由 Lead 调用。
 
@@ -221,6 +222,7 @@ Designer 与 Reviewer 各自选择本机 CLI，互不影响：
 
 ## 版本要点
 
+- **0.16.0**：用户决定权落成动作，收尾不再绑提交。① 新增 `abandon`：用户说停就停一片，不需要检查通过或提交，不动工作区、不删证据，patch/快照/报告保留，之后仍可 `revert`；下游已开工的片改成等你决定，可用 `resolve` 解除。② 新增 `replan`：方向或计划变了要重排所有 TODO 时，把旧模块整体归档到 `<模块目录>/.archive/<时间>/` 并在同一目录建干净的新模块（Slice 编号从第一片重新开始，`replannedFrom` 留痕），不碰工作区与 P4 旧 CL；旧的 D 编号决定和设计豁免随旧模块归档；新模块带 `planGeneration`，内置子智能体名字、任务书正文和收件要求都按代区分：内置交付只收带回执、且任务书指纹要对上本代，旧计划的交付进不来；外部 CLI 仍用宿主收件凭据。③ `close` 改按终态判断并支持 `force: true`：还有 Slice 没做完也能按用户的话结束，把这些片记为放弃并写进 `closedWith`；快照库默认保留（确认不要才加 `purgeSnapshots: true`，删除时先隔离再删，不会误删重启后的新基线），已结束的模块只允许 `status` / `close` / `replan` / `submitted`。④ `accept` 就是完成标志：`submitted` 降级为可选登记（记 `commit`、清快照引用，状态仍是已验收），文档、流程图和 `status` 的下一步都不再把提交当收尾；`revert` 会拒绝已登记提交的片。
 - **0.15.0**：模块默认放进各自的仓库。① 模块目录改成 `<项目仓库真实 git 顶层>/AIOut/<模块名>`，`aiOutRoot` 默认改成空，只在模块不在任何仓库里时当备用根目录用。② `slice_module` 新增两个参数：`projectRoot`（项目目录的绝对路径，可选）和 `primaryWorkspace`（工作区名，只给 `init` 用，会写进 `module.json`）；`init` 不传 `projectRoot` 时取主工作区，定位优先级是 `moduleDir` > `projectRoot` 或主工作区加 `module` > `aiOutRoot` 加 `module` > 明确报错并说明该补哪个参数。③ `init` 在项目内建模块时自动幂等写仓库自己的 `.git/info/exclude`（`/AIOut/<模块名>/`），写完当场复核隔离，返回 `exclude: { changed, path, rule, problem?, fallbackIgnored? }`；P4 工作区不写 `.p4ignore`，改查 `p4 opened`。④ 快照把仓库里认出来的模块目录整段排除在 patch 之外，`check` 与 `review-render` 会重新核对隔离是否还成立。
 - **0.14.0**：改成模块流程。① 工具从 `slice_pipeline_run` 换成 `slice_module`，按 `action` 区分模块级和 Slice 级动作；状态只在模块目录的 `module.json` 里，跨会话有效。② 六个 Skill 收成三个：`slice-module`、`slice-review`、`slice-diagrams`。③ 任务书和指纹由插件生成，Lead 只转发三行派发消息；子智能体不调用工具。④ 每个 Slice 由插件拍基线快照、生成 patch、做编号检查并运行编译测试；审查按侧重分档，修复轮由 🔴 和必须修的问题触发，预算到上限就停下。⑤ 设置页新增模块根目录、审查分档、侧重规则、预算、快照提醒、P4 白名单、用语词表；删掉旧的阶段、修订轮数和执行方式设置。⑥ 一个 Slice 的改动可以整份退回（`revert`）；设计确认和检查时会提示同一个工作区里其他模块改过的同一批文件；Git 之外还能用 P4 工作区（模块 CL、多工作区、外部编译证据）。⑦ 默认使用子智能体团队，团队模式没开时插件自动打开。
 - **0.14.0 外部通道（同版本内补齐）**：Designer 与 Reviewer 可各自选择 Claude Code 或 AntiGravity；新增双 CLI 自动发现路由 `/plugins/dsh-slice-pipeline/external-cli-discovery`，按模型族与推理档位归纳 AntiGravity 模型，AntiGravity 走 `agy acp --stdio` 的只读执行器并在 host 侧用 `ajv` 校验结构化结果；进度、结果文件和历史记录标出实际 CLI。切片流程也已接通：Designer 与 Reviewer 各自按角色设置走外部 CLI，`slice-start` / `review-render` 直接给出可原样转交的 `external_agent_run` 参数，结果由 `design-ingest` / `review-ingest` 收件；每次派发有独立目录、任务书指纹和宿主写的收件凭据，失败只报错不换路；Tasker、修复和下一段仍走内置子智能体。

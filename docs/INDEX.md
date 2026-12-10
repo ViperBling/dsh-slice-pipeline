@@ -18,7 +18,7 @@
 
 | 文档 | 给谁看 | 内容 |
 | :--- | :--- | :--- |
-| `docs/module/lead-guide.md` | 模块流程里的 Lead | 三处状态、模块级和每个 Slice 的流程、设计豁免、什么时候停下问用户、审查和预算、编号规则、设置项、换会话怎么接上、轻量通道 |
+| `docs/module/lead-guide.md` | 模块流程里的 Lead | 三处状态、模块级和每个 Slice 的流程、设计豁免、什么时候停下问用户、用户说停 / 要重排 / 要结束时怎么落终态、审查和预算、编号规则、设置项、换会话怎么接上、轻量通道 |
 | `docs/module/actions.md` | 模块流程里的 Lead | `slice_module` 每个动作的调用时机、必填参数、返回什么、下一步 |
 | `docs/module/designer-guide.md` | Designer | 架构级最小勘察与勘察止损、阶段大纲怎么写、垂直切片和宽改、设计稿八个小节（第 4 项写架构边界与接口契约、第 7 项按三档判据定审查档位）和 `design.json` 格式、场景触发式的契约级编号要求怎么填，以及外部 CLI 通道同一套口径 |
 | `docs/review/review-standard.md` | 单独审查时的 Reviewer | 什么时候用、codegraph 检索约定（第 2 节）、分级和必须修、每条问题怎么写、侧重文件与规则从哪来 |

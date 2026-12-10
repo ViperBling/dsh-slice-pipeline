@@ -1,14 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, readFile, rm, symlink } from 'node:fs/promises'
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import { renderModuleDoc } from '../lib/slice-module/module-doc.js'
+import { childNameOf, designerPrompt } from '../lib/slice-module/taskbook.js'
 import { readModule } from '../lib/slice-module/store.js'
 import {
   ACTION_NAMES, SLICE_MODULE_TOOL, createSliceModuleTool, registerSliceModuleTool, sliceModuleToolStatus
 } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
-import { initParams, initRepo, outlineSlices, tempDir, writeJson } from './helpers/slice-module.js'
+import { initParams, initRepo, outlineSlices, tempDir, writeFileIn, writeJson } from './helpers/slice-module.js'
 
 /** Canonical tool used by the behaviour tests; this also exercises argument coercion. */
 function makeTool() {
@@ -753,4 +754,243 @@ test('a decision kind is stored and shows up in the status summary and module.md
     () => tool.execute({ action: 'decide', moduleDir, kind: 'nice-to-have', text: 'x', reason: 'y', userQuote: 'z' }),
     /参数 kind 只能是/
   )
+})
+
+/** A module at an approved outline, ready for the tests that stop or restart work. */
+async function approvedModule(t) {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeTool()
+  await tool.execute(initParams(moduleDir, repo))
+  const outlinePath = join(moduleDir, 'outline.json')
+  await writeJson(outlinePath, { slices: outlineSlices() })
+  await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath })
+  await tool.execute({ action: 'outline-approve', moduleDir, userQuote: '大纲可以' })
+  return { root, repo, moduleDir, tool }
+}
+
+/** Put the Slice statuses a test needs into module.json, the way a half-done module looks. */
+async function setSliceStatuses(moduleDir, statuses) {
+  const stored = await readModule(moduleDir)
+  for (const [sliceId, status] of Object.entries(statuses)) {
+    const target = stored.slices.find((slice) => slice.id === sliceId)
+    assert.ok(target !== undefined, `missing ${sliceId}`)
+    target.status = status
+  }
+  await writeJson(join(moduleDir, 'module.json'), stored)
+}
+
+test('abandon stops a slice where it is, leaves the work tree and gives the downstream a way out', async (t) => {
+  const { repo, moduleDir, tool } = await approvedModule(t)
+  await setSliceStatuses(moduleDir, { 'S01': 'implementing', 'S02': 'implementing' })
+  await writeFileIn(repo, 'src/a.js', 'const a = 1\n')
+  await mkdir(join(moduleDir, 'S01'), { recursive: true })
+  await writeFile(join(moduleDir, 'S01', 'check-1.json'), '{}\n')
+
+  const result = await tool.execute({ action: 'abandon', moduleDir, sliceId: 'S01', userQuote: '这一片不要了' })
+  assert.equal(result.ok, true)
+  assert.ok(result.text.includes('没有动你的工作区'))
+  const after = await readModule(moduleDir)
+  assert.equal(after.slices[0].status, 'abandoned')
+  assert.equal(after.slices[0].abandonFromStatus, 'implementing')
+  assert.equal(after.slices[0].abandonQuote, '这一片不要了')
+  // The work tree and the check evidence stay exactly where they were.
+  assert.equal(await readFile(join(repo, 'src/a.js'), 'utf8'), 'const a = 1\n')
+  assert.equal(await readFile(join(moduleDir, 'S01', 'check-1.json'), 'utf8'), '{}\n')
+  // A downstream Slice that had already started waits for the user, instead of silently running on.
+  assert.equal(after.slices[1].status, 'blocked')
+  assert.equal(after.slices[1].blockedReason.kind, 'dependency-abandoned')
+  // The stop has a way out: resolve puts the Slice back where it stopped.
+  const resolved = await tool.execute(
+    { action: 'resolve', moduleDir, sliceId: 'S02', userQuote: 'S02 继续做' },
+    { agent: { id: 'lead-1' } }
+  )
+  assert.equal(resolved.ok, true)
+  assert.equal((await readModule(moduleDir)).slices[1].status, 'implementing')
+  // A Slice that is already over cannot be abandoned again.
+  await assert.rejects(
+    tool.execute({ action: 'abandon', moduleDir, sliceId: 'S01', userQuote: '再停一次' }),
+    /终态/
+  )
+})
+
+test('replan archives the old module and opens a clean one in the same directory', async (t) => {
+  const { repo, moduleDir, tool } = await approvedModule(t)
+  await mkdir(join(moduleDir, 'S01'), { recursive: true })
+  await writeFile(join(moduleDir, 'S01', 'patch.txt'), 'old evidence\n')
+  await mkdir(join(moduleDir, '.snapshots'), { recursive: true })
+  await writeFile(join(moduleDir, '.snapshots', 'ref'), 'snap\n')
+  await writeFileIn(repo, 'src/b.js', 'const b = 2\n')
+  const before = await readModule(moduleDir)
+
+  const result = await tool.execute({ action: 'replan', moduleDir, userQuote: '方向变了，重新安排' })
+  assert.equal(result.ok, true)
+  const after = await readModule(moduleDir)
+  // The revision continues across the restart, so a stale writer of the old plan cannot publish into the new one.
+  assert.equal(after.revision, before.revision + 1)
+  assert.deepEqual(after.slices, [])
+  assert.equal(after.outline.status, 'none')
+  assert.equal(after.title, before.title)
+  // Everything the old plan left behind moved into the archive; the new module starts empty.
+  const archived = join(moduleDir, after.replannedFrom.archiveDir)
+  const archivedModule = JSON.parse(await readFile(join(archived, 'module.json'), 'utf8'))
+  assert.equal(archivedModule.slices.length, 2)
+  assert.equal(await readFile(join(archived, 'S01', 'patch.txt'), 'utf8'), 'old evidence\n')
+  assert.equal(await readFile(join(archived, '.snapshots', 'ref'), 'utf8'), 'snap\n')
+  // The user's work tree is never touched.
+  assert.equal(await readFile(join(repo, 'src/b.js'), 'utf8'), 'const b = 2\n')
+  const status = await tool.execute({ action: 'status', moduleDir })
+  assert.ok(status.text.includes('未导入'))
+  assert.ok(status.text.includes('重新规划'))
+})
+
+test('close finishes on the user word, keeps the snapshots of unfinished work and needs no commit', async (t) => {
+  const { moduleDir, tool } = await approvedModule(t)
+  const stored = await readModule(moduleDir)
+  stored.slices[0].status = 'accepted'
+  stored.slices[0].acceptedAt = '2026-02-01T00:00:00.000Z'
+  stored.slices[0].acceptQuote = 'S01 可以'
+  stored.slices[1].status = 'implementing'
+  await writeJson(join(moduleDir, 'module.json'), stored)
+  await mkdir(join(moduleDir, '.snapshots'), { recursive: true })
+  await writeFile(join(moduleDir, '.snapshots', 'ref'), 'snap\n')
+
+  // Without the user's explicit "finish anyway", the plugin stops and offers the way out instead of hanging.
+  await assert.rejects(tool.execute({ action: 'close', moduleDir, userQuote: '结束吧' }), /force/)
+  const forced = await tool.execute({ action: 'close', moduleDir, userQuote: '结束吧', force: true })
+  assert.equal(forced.ok, true)
+  const after = await readModule(moduleDir)
+  assert.equal(typeof after.closedAt, 'string')
+  assert.equal(after.closedWith.force, true)
+  // Acceptance alone is completion: nothing here was submitted, and the first Slice is still accepted.
+  assert.equal(after.slices[0].status, 'accepted')
+  assert.equal(after.slices[1].status, 'abandoned')
+  assert.equal(after.slices[1].abandonReason, 'close-force')
+  // The evidence of the abandoned work survives a forced close.
+  assert.equal(await readFile(join(moduleDir, '.snapshots', 'ref'), 'utf8'), 'snap\n')
+  const status = await tool.execute({ action: 'status', moduleDir })
+  assert.ok(status.text.includes('已结束'))
+  // A finished module does not keep being developed; only reading, closing, restarting and commit
+  // bookkeeping stay available (the internal number is deliberately not written here).
+  await assert.rejects(
+    tool.execute({ action: 'decide', moduleDir, text: '继续做', reason: '用户还想改', userQuote: '继续' }),
+    /已经结束/
+  )
+  // Only an explicit purge removes the snapshots, and only after the module has ended.
+  await assert.rejects(tool.execute({ action: 'close', moduleDir, userQuote: '再来一次' }), /purgeSnapshots|已经结束/)
+  const purged = await tool.execute({ action: 'close', moduleDir, userQuote: '快照不要了', purgeSnapshots: true })
+  assert.equal(purged.ok, true)
+  await assert.rejects(readFile(join(moduleDir, '.snapshots', 'ref')), /ENOENT/)
+})
+
+test('submitted records the commit as optional bookkeeping and keeps the Slice accepted', async (t) => {
+  const { moduleDir, tool } = await approvedModule(t)
+  const stored = await readModule(moduleDir)
+  stored.slices[0].status = 'accepted'
+  stored.slices[0].acceptedAt = '2026-02-01T00:00:00.000Z'
+  stored.slices[0].acceptQuote = 'S01 可以'
+  await writeJson(join(moduleDir, 'module.json'), stored)
+
+  const result = await tool.execute({ action: 'submitted', moduleDir, sliceId: 'S01', userQuote: '已经提交了' })
+  assert.equal(result.ok, true)
+  const after = await readModule(moduleDir)
+  // The commit is recorded, but it is not a state: acceptance already finished this Slice.
+  assert.equal(after.slices[0].status, 'accepted')
+  assert.equal(after.slices[0].commit.quote, '已经提交了')
+  assert.equal(typeof after.slices[0].commit.at, 'string')
+  // Recording it twice is refused, and a recorded commit blocks `revert`.
+  await assert.rejects(
+    tool.execute({ action: 'submitted', moduleDir, sliceId: 'S01', userQuote: '再登记一次' }),
+    /已经登记过提交/
+  )
+  await assert.rejects(
+    tool.execute({ action: 'revert', moduleDir, sliceId: 'S01', userQuote: '撤回改动' }),
+    /记过提交/
+  )
+  // A batch takes only the Slices that still need the record; an already registered one is skipped.
+  const batch = await readModule(moduleDir)
+  batch.slices[1].status = 'accepted'
+  batch.slices[1].acceptedAt = '2026-02-01T00:00:00.000Z'
+  batch.slices[1].acceptQuote = '第二片也可以'
+  await writeJson(join(moduleDir, 'module.json'), batch)
+  const all = await tool.execute({ action: 'submitted', moduleDir, userQuote: '都提交了', all: true })
+  assert.equal(all.ok, true)
+  const afterBatch = await readModule(moduleDir)
+  assert.equal(typeof afterBatch.slices[1].commit.at, 'string')
+  assert.equal(afterBatch.slices[0].commit.quote, '已经提交了')
+})
+
+test('a restarted module gets its own child names, a safe archive and a way back from an interrupted replan', async (t) => {
+  const { moduleDir, tool } = await approvedModule(t)
+  // Names are session-scoped in the host: a restarted plan must not ask for the name the old plan used.
+  assert.equal(childNameOf({ role: 'designer', id: 's01', slice: { generation: 1 } }), 'designer-s01')
+  assert.equal(childNameOf({ role: 'designer', id: 's01', slice: { generation: 2 } }), 'designer-s01-g2')
+  assert.equal(
+    childNameOf({ role: 'reviewer', id: 's01-a', slice: { generation: 2 }, detail: '-r1' }),
+    'reviewer-s01-a-r1-g2'
+  )
+  // The generation is part of the task-book bytes, so the fingerprint of an old plan cannot match.
+  assert.equal(designerPrompt({ module: { planGeneration: 1 }, slice: { id: 's01' } }).includes('计划代号'), false)
+  assert.equal(designerPrompt({ module: { planGeneration: 2 }, slice: { id: 's01' } }).includes('计划代号'), true)
+
+  // An `.archive` that is a link to somewhere else would move the module out from under its ignore rule.
+  const outside = join(moduleDir, '..', 'elsewhere')
+  await mkdir(outside, { recursive: true })
+  await symlink(outside, join(moduleDir, '.archive'))
+  await assert.rejects(
+    tool.execute({ action: 'replan', moduleDir, userQuote: '方向变了' }),
+    /不是模块目录里的普通目录/
+  )
+  assert.equal((await readModule(moduleDir)).revision >= 1, true)
+  await rm(join(moduleDir, '.archive'))
+
+  // A replan killed between archiving and publishing the new module is recovered instead of ending in init.
+  await mkdir(join(moduleDir, '.archive', '2026-01-01T00-00-00-000Z'), { recursive: true })
+  const stored = await readModule(moduleDir)
+  await writeFile(join(moduleDir, '.archive', '2026-01-01T00-00-00-000Z', 'module.json'), `${JSON.stringify(stored)}\n`)
+  await rm(join(moduleDir, 'module.json'))
+  const replanned = await tool.execute({ action: 'replan', moduleDir, userQuote: '重新安排' })
+  assert.equal(replanned.ok, true)
+  const after = await readModule(moduleDir)
+  assert.equal(after.planGeneration, 2)
+  assert.deepEqual(after.slices, [])
+})
+
+test('a Slice of the old submitted state still satisfies its dependents', async (t) => {
+  const { moduleDir, tool } = await approvedModule(t)
+  const stored = await readModule(moduleDir)
+  // A module written by the previous action: the upstream was recorded as submitted, which is a granted
+  // acceptance recorded by the old version and has to keep counting as delivered.
+  stored.slices[0].status = 'submitted'
+  stored.slices[1].status = 'planned'
+  await writeJson(join(moduleDir, 'module.json'), stored)
+  const status = await tool.execute({ action: 'status', moduleDir })
+  const line = status.text.split('\n').find((item) => item.startsWith('- S02'))
+  assert.ok(line !== undefined)
+  assert.ok(line.includes('可以开工'), line)
+})
+
+test('a Slice that left its stop can still record the user agreeing to go without an ended dependency', async (t) => {
+  const { moduleDir, tool } = await approvedModule(t)
+  // The upstream ended without delivering; the downstream is not stopped at the moment (it left a stop for
+  // another reason), so the shared dependency gate refuses to advance it until the user's answer is recorded.
+  const upstream = 'S01'
+  await setSliceStatuses(moduleDir, { 'S01': 'abandoned', 'S02': 'planned' })
+  const exec = { agent: { id: 'lead-1' } }
+  await assert.rejects(
+    tool.execute({ action: 'design-ingest', moduleDir, sliceId: 'S02', receipt: {} }, exec),
+    new RegExp(`依赖的 ${upstream}`)
+  )
+  const resolved = await tool.execute(
+    { action: 'resolve', moduleDir, sliceId: 'S02', userQuote: 'S02 不用等上游' },
+    exec
+  )
+  assert.equal(resolved.ok, true)
+  assert.deepEqual(resolved.waived, [upstream])
+  const stored = await readModule(moduleDir)
+  assert.equal(typeof stored.slices[1].dependencyWaivers[upstream].at, 'string')
+  const status = await tool.execute({ action: 'status', moduleDir })
+  const line = status.text.split('\n').find((item) => item.startsWith('- S02'))
+  assert.ok(line.includes('可以开工'), line)
 })

@@ -140,7 +140,7 @@ flowchart TB
   G -->|"没有"| P["插件生成阶段报告"]:::plugin
   P --> U{"用户验收？"}:::user
   U -->|"提意见"| F
-  U -->|"通过"| Z["用户自己提交<br/>插件不提交"]:::user
+  U -->|"通过"| Z["这一段完成<br/>提交由用户决定<br/>插件不提交"]:::user
   classDef user fill:#fde68a,stroke:#b45309
   classDef agent fill:#bbf7d0,stroke:#15803d
   classDef plugin fill:#e5e7eb,stroke:#374151
@@ -150,7 +150,7 @@ flowchart TB
 
 一个 Slice 里 Lead 的调用顺序：
 
-`slice-start`（想先和用户看覆盖就先带 `preview: true`，只算类别覆盖、不派发）→（缺的必需类别问用户，用 `decide` 带 `kind` 补录）→（派 Designer）→ `design-ingest` →（和用户讨论）→ `design-confirm` →（派 Tasker）→ `check` → `review-render` →（派 Reviewer）→ `review-ingest` →［有 🔴 或必须修：`review-verify` 逐条交结论和证据 → 还有 `confirmed` 时才 `send_message` 给同一个 Tasker → `check` → `review-render` → 再派 Reviewer → `review-ingest`］→ `report` →（用户验收）→ `accept` →（用户自己提交后）`submitted`；模块结束用 `close`。
+`slice-start`（想先和用户看覆盖就先带 `preview: true`，只算类别覆盖、不派发）→（缺的必需类别问用户，用 `decide` 带 `kind` 补录）→（派 Designer）→ `design-ingest` →（和用户讨论）→ `design-confirm` →（派 Tasker）→ `check` → `review-render` →（派 Reviewer）→ `review-ingest` →［有 🔴 或必须修：`review-verify` 逐条交结论和证据 → 还有 `confirmed` 时才 `send_message` 给同一个 Tasker → `check` → `review-render` → 再派 Reviewer → `review-ingest`］→ `report` →（用户验收）→ `accept`（验收就是完成；用户自己提交后可选 `submitted` 留个记录）；全部验收后模块结束用 `close`。
 
 - 派发类动作返回任务书路径、指纹和一条三行的派发消息，可能还有 `dispatchHint`：里面的 `example` 照抄，`tool` 就是要调用的那个工具（没配实例时是 `subagent`）。把派发消息原样交给它，派完结束这一轮，不要用 `wait_agent` 等子智能体。
 - 修复轮用 `send_message` 发给同一个 Tasker，不要重新派一个同名的。
@@ -182,6 +182,22 @@ flowchart TB
 9. 缺工具，或映射的实例不可见。
 10. 改了设计范围外的文件、又不是 Tasker 申请过的：可能是用户自己在改，问一下。
 11. Tasker 反驳审查问题、审查者两轮都不接受：由用户裁决。
+
+## 5.1 用户说停、要重来、要结束时
+
+这三件事都只用用户原话触发，Lead 不替用户决定；一旦用户说了，插件当场把状态落成终态，**不要求先补检查、先审查、先提交**。
+
+| 用户说 | 动作 | 做什么 | 不做什么 |
+| :--- | :--- | :--- | :--- |
+| "这一片不要了 / 停掉" | `abandon`（`sliceId` + `userQuote`） | 这一片记为已放弃，清掉到点提醒、在途检查和任务板任务；下游已开工的片改成等你决定 | 不动工作区；patch、快照、报告保留，想退回还能 `revert`；也不需要检查通过或提交 |
+| "方向变了，重新整理 TODO / 重新开模块" | `replan`（`userQuote`，可选新的 `title` / `goal` / `nonGoals` / `acceptance`） | 旧模块整体归档到 `<模块目录>/.archive/<时间>/`，在同一个目录里建干净的新模块，Slice 编号从第一片重新开始 | 不碰工作区和 P4 旧 CL、不删证据；旧 D 编号决定和设计豁免随旧模块归档，新方向先 `decide` 记下来 |
+| "模块结束了" | `close`（`userQuote`；还有没做完的就带 `force: true`） | 记下结束时间和 `closedWith`；强制结束时把没做完的片记为放弃，清掉所有到点提醒 | 完成标志是用户验收，不是提交；强制结束不动工作区；快照库默认保留（确认不要才加 `purgeSnapshots: true`）；结束后只能 `status` / `close` / `replan` / `submitted` |
+
+- **验收就是完成**：`accept` 之后这一片就结束了。用户什么时候提交 Git / P4 由用户自己决定，插件不催、也不把提交当作完成条件；用户提交了可以用 `submitted` 记一笔（可选）。
+- **不让用户的决定卡住流程**：这三个动作都在一次调用里落终态；`abandon` 造成的下游停下有 `resolve` 出路；`force` 结束会把残留的提醒和检查记录一起清掉，不会关完还被定时叫醒。
+- **反过来也不替用户扩大决定**：不能因为"反正做不完了"就自己 `abandon` 或 `close`；`close` 不带 `force` 遇到没做完的片会停下来问，`replan` 只会在用户明确要重排时调用。
+- **依赖结束的出路**：下游推进动作会先核对依赖；上游被退回或放弃时，和用户商量后要这一片继续就 `resolve` 记录豁免（以后不再等那些依赖），否则 `abandon` 这一片或 `replan`。
+- **重开后的收件更严**：`replan` 建的新模块按代区分（`planGeneration`），内置子智能体的名字带代次，任务书正文也带计划代号；内置 Designer / Tasker / Reviewer 的交付都要求带回执、回执里的任务书指纹要对上本代（外部 CLI 通道仍用宿主收件凭据）——旧计划里还没退出的子智能体交不回新计划。旧模块的证据原样留在 `.archive/` 里，但里面的绝对路径仍指回原位置，插件不再读取旧检查记录。
 
 ## 6. 审查、修复和预算
 
