@@ -30,9 +30,9 @@
 
 任务书里还写明这一步要遵守的规范，给的都是解析后的绝对路径：
 
-- 派 **Reviewer**：用户设定的审查标准（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就在任务书里标注"缺失，请报告这个路径"），加同一份 `docs/coding/standard.md`——判架构、性能和交付纪律时以它为准。
+- 派 **Reviewer**：必读只有审查材料包——这一轮要用的共用审查规则、薄通用核心规则、命中的侧重文件要点和命中语言的核心规则都内联在里面；例外是命中的项目自定义语言标准，插件只能内联一句摘要，任务书里写明「必须读」。用户设定的审查标准（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就标注「缺失，请报告这个路径」）、`docs/coding/standard.md`（判架构、性能和交付纪律时以它为准）、共用审查规则全文和侧重文件原文都只列成按需查阅的绝对路径。
 - 派 **Tasker**：`docs/patch-delivery/standard.md`（交付规范）、`docs/coding/standard.md`（设计原则、架构简洁、性能、diff 段序、交付要求）和 `docs/shared/plain-language.md`（用语规范）。
-- 派 **Designer**：`docs/shared/plain-language.md`、`docs/diagrams/standard.md`（可被 `modules.diagrams.standardPath` 覆盖）、`docs/module/designer-guide.md`，也带 `docs/coding/standard.md`——设计稿要写清接口边界与性能影响。
+- 派 **Designer**：核心必读是 `docs/coding/standard.md`（设计稿要写清架构边界、接口契约与性能/安全约束）和 `docs/module/designer-guide.md`（架构聚焦、勘察止损、审查定档判据与 `design.json` / `design` 格式）；按需查阅是 `docs/diagrams/standard.md`（可被 `modules.diagrams.standardPath` 覆盖）、`docs/shared/plain-language.md` 与命中的语言专用标准。核心必读先读、按需查阅写到那部分再看，这样大项目里的设计启动不用先加载一长串文档。
 
 `docs/coding/standard.md` 是**写代码那一侧**的同一份判据：Tasker 照着写，Reviewer 照着判，Designer 照着写接口边界和性能影响，三边引用同一份文件，不各写一套。
 
@@ -80,7 +80,10 @@ Lead 回收后至少抽查一处关键结论的源码，再把证据分成「事
   3. **实例支持按次选模型，但宿主拒绝了这条路由**：宿主直接报错，**不会**降级到实例默认。这时停下说明原因，不自动重试、也不换一个模型接着派，让用户去 profile 的 `subagent-model-selection-settings.config.allowedModels` 确认这条路由，或者新开一个会话。
 - 「支持按次选模型」只说明工具声明了这三个参数（实例开了模型选择才会有），**不代表当前会话允许那条路由**：宿主会按会话白名单直接拒绝，原话是 `child LLM route "<provider>/<model>" is not allowed for this Session`。白名单是会话创建时的快照，之后不会追加。
 - 声明值和实际生效的不一致时，以实际生效的为准：报告里如实写模型和档位，不静默降档、也不静默换模型。`dispatchHint` 里「这里声明的是 …」只是把设置里写的 `provider/model` 念一遍，没有点名声明值的那句只讲实例，别替它补一个模型。
-- **审查按侧重分档**：每个 Slice 按侧重选 high / standard / light，每档用哪个模型和推理档位由设置里的 `reviewTiers` 决定；`route` 空着就用 reviewer 角色，`effort` 空着就用 reviewer 角色的推理档位。`review-render` 把这一档的路由同时交给派发摘要和 `dispatchHint`，两处说的是同一个模型。不要固定用某一个模型审查。
+- **审查档位先定基准、再算生效档位**：每档用哪个模型和推理档位由设置里的 `reviewTiers` 决定，`route` 空着就用 reviewer 角色，`effort` 空着就用 reviewer 角色的推理档位。`review-render` 再按统一规则算出这一轮真正生效的档位：实测补丁触及公开接口、头文件或共享布局时在基准档位上升一档且本轮不再下调（high 封顶）；第 2 轮起只审增量且没触及接口时降一档（light 为底），只降一档；其余保持基准。派发核对和 `dispatchHint` 都用生效档位的路由与推理档位，返回和审查记录里同时给 `tier`（生效档位）、`baseTier`（基准档位）和 `tierReason`。同一轮重派沿用记录里的档位，不重新计算、也不换模型；没有 `baseTier`、`tierReason` 的旧审查记录照常重派、收件和出报告。不要固定用某一个模型审查。
+- **外部 CLI 只按档位换推理档位**：外部审查的模型仍用 `externalAgents.reviewer.model`；生效档位自己的 `reviewTiers.<档位>.effort` 非空时，`review-render` 把它写进 `externalDispatch.args.effortLevel`，并在运行前像核对模型一样核对它，Lead 改过或删掉都会拒绝启动。推理档位为空时参数里没有这个字段、也不回退内置 reviewer 的推理档位，和以前一样。AntiGravity 不接受 `max`，这一档配置成 `max` 时明确改用 `xhigh` 并在返回文字里写明，其他不支持的取值直接停下说明。
+- **每轮都是新的审查者**：内置按「段 + 轮次」新起名字派发、外部每次换新派发编号，不要用 `send_message` 让上一轮 Reviewer 接着审新一轮；上一轮的结论只经材料包里的上一轮问题表和已关闭问题历史表传过去。同轮未收件时可以重派（内置和外部都支持），沿用原段、原轮次、原材料包和原档位；内置重派会给出一个带派发编号的新子智能体名字（同一 Lead 会话里同名子智能体起不来），看表也记这个名字；外部还会守住本轮首次登记的外部模型，设置里的模型改过就先停下说明；同一轮不能换交付通道（内置与外部互换要重新 check 开新的一轮）。
+- **档位也管规则供给和探索上限**：轻档截侧重要点、给出更小的调用层数与检索次数上限；查不清时 Reviewer 按材料包里的合法退场写 `unverifiable` 交卷，不用为了证明安全全库漫游。
 - **Opus（`claude-opus-5-5`）只审查、不写代码**，也不承担修复；修复和实现用 task 角色。
 - 缺 `subagent` / `send_message` / `list_agents`，或映射的实例不可见时，停下说明原因，不降级。
 

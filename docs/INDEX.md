@@ -20,9 +20,9 @@
 | :--- | :--- | :--- |
 | `docs/module/lead-guide.md` | 模块流程里的 Lead | 三处状态、模块级和每个 Slice 的流程、设计豁免、什么时候停下问用户、审查和预算、编号规则、设置项、换会话怎么接上、轻量通道 |
 | `docs/module/actions.md` | 模块流程里的 Lead | `slice_module` 每个动作的调用时机、必填参数、返回什么、下一步 |
-| `docs/module/designer-guide.md` | Designer | 先读代码再下结论、阶段大纲怎么写、垂直切片和宽改、设计稿八个小节和 `design.json` 格式（含可选的编号要求怎么填、谁看得到、哪些地方只能当线索） |
-| `docs/review/review-standard.md` | 单独审查时的 Reviewer | 什么时候用、codegraph 检索约定（第 2 节）、分级和必须修、每条问题怎么写、先读侧重文件 |
-| `docs/coding/standard.md` | 模块流程的 Lead、Tasker、Designer、Reviewer | `slice-module` 模块给写代码那一侧的判据：三层口径、设计原则 A–F 六组、架构简洁六条、性能四条、按代码类型分流的语言标准入口、diff 段序与三条自证、交付三项要求、自检清单；Tasker 照着写、Reviewer 照着判架构 / 性能 / 交付纪律、Designer 照着写接口边界与性能影响 |
+| `docs/module/designer-guide.md` | Designer | 架构级最小勘察与勘察止损、阶段大纲怎么写、垂直切片和宽改、设计稿八个小节（第 4 项写架构边界与接口契约、第 7 项按三档判据定审查档位）和 `design.json` 格式、场景触发式的契约级编号要求怎么填，以及外部 CLI 通道同一套口径 |
+| `docs/review/review-standard.md` | 单独审查时的 Reviewer | 什么时候用、codegraph 检索约定（第 2 节）、分级和必须修、每条问题怎么写、侧重文件与规则从哪来 |
+| `docs/coding/standard.md` | 模块流程的 Lead、Tasker、Designer、Reviewer | 跨领域共享的薄通用软件架构与交付底座：三层口径、架构与边界、通用工程纪律、架构简洁六条、复杂度与资源底线、按代码类型分流的语言标准入口、diff 段序与三条自证、交付三项要求、自检清单；运行时与编辑器的领域条款按侧重文件隔离、互不混读。Tasker 照着写、Reviewer 照着判架构 / 性能 / 交付纪律、Designer 照着写接口边界与性能影响 |
 | `docs/coding/cpp.md` | 改、审、设计 C 族文件的人 | C 族文件（`.h` / `.hpp` / `.hxx` / `.hh` / `.inl` / `.c` / `.cc` / `.cpp` / `.cxx` / `.mm`）的代码放置与 include 顺序：内嵌类型先声明且新增项字典序、新增函数与变量按原有分块放、实现顺序 = 声明顺序、include 本类头文件在最上 + 三块分组 + 块内字典序；违反任一条 = 必须修，机械检查只覆盖其中三条 |
 | `docs/coding/csharp.md` | 改、审、设计 `.cs` 文件的人 | C# 的职责拆分与文件组织：一文件一职责、大文件用 `partial` 按职责拆、命名空间与目录结构一致、`MonoBehaviour` 生命周期连续且顺序固定；明确不套用 C++ 的 include 顺序与声明字典序要求 |
 | `docs/coding/shader.md` | 改、审、设计 `.shader` / `.hlsl` / `.cginc` / `.compute` 的人 | Shader 怎么写、怎么设计：GPU 开销与变体数量、移动端精度、改前改后证据、循环与分支要理由或改无分支写法、新 pass 与新关键字抽公共函数；审什么与分级看 `lib/slice-module/focus/shader.md` |
@@ -36,6 +36,9 @@
 ## 约定
 
 - 每个 Skill 正文末尾都有注入块，列明当前配置摘要和它要读的文档绝对路径；按注入的路径读取。
+- `lib/slice-module/focus/` 按领域隔离规则：`engine-runtime` 与 `shader` 属运行时域、`editor-tool` 属编辑器域，两域条款互不混读；`verify-tool` 与 `plugin-dev` 属通用域。
+- 审查档位分两层：Designer 定基准档位，`review-render` 按实测接口变化和第 2 轮起的增量轮算出本轮生效档位；生效档位同时决定派发的模型与推理档位、材料包规则密度、探索上限和写 `unverifiable` 的合法交卷口径。三档策略表只在 `lib/slice-module/focus.js` 定义一处，材料包和两份 Reviewer 任务书的档位说明都由它生成。
+- 审查材料包自带规则：`review-render` 把这一轮要用的共用审查规则、薄通用核心规则、命中侧重的要点和命中语言的核心规则内联进材料包，只放改动文件命中的那一侧领域；除命中且插件无法内联的项目自定义语言标准外，Reviewer 的必读只有材料包，其余标准文档都是按需查阅的绝对路径。
 - 文档里的动作名、字段名一律写成行内代码；给人看的文字按 `docs/shared/plain-language.md` 写。
 - 配图用 Mermaid，围栏首行必须是图类型关键字（规则见 `docs/diagrams/standard.md`）。
 - 外部 Agent 工具 `external_agent_run` 和设置页里的外部 Agent 一组仍在：Designer 和 Reviewer 可以各自选 Claude Code 或 AntiGravity，`slice-start` / `review-render` 会直接给出这次派发要原样转交的参数，结果由 `design-ingest` / `review-ingest` 收件。没开的角色仍走内置子智能体，Tasker、修复和下一段始终走 DSH。

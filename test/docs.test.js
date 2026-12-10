@@ -98,6 +98,13 @@ test('language standards stay inside their byte budgets', () => {
   }
 })
 
+test('the shared coding standard stays a thin cross-domain base', () => {
+  // A thin shared base is what keeps the runtime and editor clauses out of every reader's context;
+  // the budget fails the build when the domain-specific sections grow back into this file.
+  const bytes = lfBytes(readDoc('coding/standard.md'))
+  assert.ok(bytes <= 8000, `coding/standard.md is ${bytes} bytes (limit 8000)`)
+})
+
 test('review guide stays compact and keeps the findings language rule', () => {
   const text = readDoc('review/review-standard.md')
   assert.ok(lfBytes(text) <= 12000, `review-standard.md is ${lfBytes(text)} bytes (limit 12000)`)
