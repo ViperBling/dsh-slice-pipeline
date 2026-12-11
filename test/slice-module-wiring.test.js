@@ -14,10 +14,14 @@ import {
   DEFAULT_BUDGET, DEFAULT_FOCUS_RULES, DEFAULT_P4_CODE_EXTENSIONS, DEFAULT_PLAIN_WORDS,
   DEFAULT_REVIEW_TIERS, DEFAULT_SNAPSHOT_WARN_MB
 } from '../lib/config.js'
+import { deriveHumanReviewPatch } from '../lib/review-package.js'
 import { readModule } from '../lib/slice-module/store.js'
 import { findPlainWordHits } from '../lib/slice-module/report.js'
+import {
+  prepareHumanReviewPatch, renderIncrementPackage, writeHumanReviewPatch
+} from '../lib/slice-module/review-pack.js'
 import { DEFAULT_FOCUS_RULES as FOCUS_RULES, focusForPath, parseFocusRule } from '../lib/slice-module/focus.js'
-import { classifyFile, codeExtensionsOf } from '../lib/slice-module/p4-rules.js'
+import { classifyFile, codeExtensionsOf, deriveP4HumanReviewPatch } from '../lib/slice-module/p4-rules.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
@@ -107,6 +111,41 @@ function patchText(files) {
     '-old line',
     '+new line'
   ].join('\n')).join('\n') + '\n'
+}
+
+/** One added-file section with real old and new labels. */
+function addedPatch(file, lines = ['new line']) {
+  return [
+    `diff --git a/${file} b/${file}`,
+    'new file mode 100644',
+    '--- /dev/null',
+    `+++ b/${file}`,
+    `@@ -0,0 +1,${lines.length} @@`,
+    ...lines.map((line) => `+${line}`)
+  ].join('\n') + '\n'
+}
+
+/** One deleted-file section with real old and new labels. */
+function deletedPatch(file, lines = ['old line']) {
+  return [
+    `diff --git a/${file} b/${file}`,
+    'deleted file mode 100644',
+    `--- a/${file}`,
+    '+++ /dev/null',
+    `@@ -1,${lines.length} +0,0 @@`,
+    ...lines.map((line) => `-${line}`)
+  ].join('\n') + '\n'
+}
+
+/** One pure rename, including paths whose unquoted diff header would be ambiguous. */
+function renamedPatch(from, to) {
+  return [
+    `diff --git a/${from} b/${to}`,
+    'similarity index 100%',
+    `rename from ${from}`,
+    `rename to ${to}`,
+    ''
+  ].join('\n')
 }
 
 /**
@@ -654,6 +693,386 @@ test('the configured code extensions decide which P4 files may change', async ()
   assert.equal(await classifyFile('src/Logic.CPP', { codeExtensions: configured }), 'code')
   assert.equal(await classifyFile('src/Logic.CPP', { codeExtensions: codeExtensionsOf({}) }), 'other')
   assert.deepEqual(codeExtensionsOf({}), DEFAULT_P4_CODE_EXTENSIONS)
+})
+
+test('the P4 human view omits only confirmed automatic companions and keeps rename evidence safe', async (t) => {
+  const root = await tempDir(t)
+  await writeFileIn(root, 'Assets/Foo.cs', 'public class Foo {}\n')
+  await writeFileIn(root, 'Assets/Foo.cs.meta', 'guid: foo\n')
+  await writeFileIn(root, 'Assets/Folder/Bar.cs', 'public class Bar {}\n')
+  await writeFileIn(root, 'Assets/Folder.meta', 'guid: folder\n')
+  const ordinary = patchText([
+    'Assets/Foo.cs',
+    'Assets/Foo.cs.meta',
+    'Assets/Folder/Bar.cs',
+    'Assets/Folder.meta',
+    'Assets/Manual.cs.meta',
+    'Assets/Requirement.cs.meta',
+    'Assets/Unknown.meta',
+    'Assets/Note.txt.meta'
+  ])
+  const deletedDirectory = deletedPatch('Assets/OldFolder.meta')
+  const isolated = addedPatch('Assets/OrphanAdd.cs.meta') + deletedPatch('Assets/OrphanDelete.cs.meta')
+  const deletedCompanion = deletedPatch('Assets/Deleted.cs') + deletedPatch('Assets/Deleted.cs.meta')
+  const unsupportedRename = renamedPatch('Assets/Old.cs.meta', 'Assets/New.cs.meta')
+  const supportedRename = deletedPatch('Assets/RealOld.cs') + addedPatch('Assets/RealNew.cs')
+    + renamedPatch('Assets/RealOld.cs.meta', 'Assets/RealNew.cs.meta')
+  const specialTarget = 'Assets/prefix.cs.meta b/Assets/Foo.cs.meta'
+  const specialRename = deletedPatch('Assets/Manual.cs') + addedPatch(`${specialTarget.slice(0, -5)}`)
+    + renamedPatch('Assets/Manual.cs.meta', specialTarget)
+  const mixedRename = renamedPatch('Assets/Keep.cs.meta', 'Assets/Keep.txt.meta')
+  const machine = ordinary + deletedDirectory + isolated + deletedCompanion + unsupportedRename + supportedRename + specialRename + mixedRename
+  const human = await deriveP4HumanReviewPatch(machine, {
+    root,
+    scope: ['Assets/', 'Assets/Manual.cs.meta'],
+    changes: [{ status: 'D', path: 'Assets/OldFolder/Old.cs' }],
+    codeExtensions: DEFAULT_P4_CODE_EXTENSIONS,
+    preservedPaths: ['Assets/Requirement.cs.meta']
+  })
+
+  assert.deepEqual(human.omittedFiles, [
+    'Assets/Foo.cs.meta',
+    'Assets/Folder.meta',
+    'Assets/OldFolder.meta',
+    'Assets/Deleted.cs.meta',
+    'Assets/RealNew.cs.meta'
+  ])
+  assert.deepEqual(human.patchStats.files.map((file) => file.path), [
+    'Assets/Foo.cs',
+    'Assets/Folder/Bar.cs',
+    'Assets/Manual.cs.meta',
+    'Assets/Requirement.cs.meta',
+    'Assets/Unknown.meta',
+    'Assets/Note.txt.meta',
+    'Assets/OrphanAdd.cs.meta',
+    'Assets/OrphanDelete.cs.meta',
+    'Assets/Deleted.cs',
+    'Assets/New.cs.meta',
+    'Assets/RealOld.cs',
+    'Assets/RealNew.cs',
+    'Assets/Manual.cs',
+    'Assets/prefix.cs.meta b/Assets/Foo.cs',
+    specialTarget,
+    'Assets/Keep.txt.meta'
+  ])
+  assert.ok(human.text.includes(`rename to ${specialTarget}`))
+  assert.ok(human.text.includes('rename from Assets/Keep.cs.meta'))
+  assert.ok(human.text.includes('rename to Assets/Keep.txt.meta'))
+  assert.equal(human.sha256, createHash('sha256').update(human.bytes).digest('hex'))
+  assert.equal(machine, ordinary + deletedDirectory + isolated + deletedCompanion + unsupportedRename + supportedRename + specialRename + mixedRename)
+
+  const unchangedCompanion = await deriveP4HumanReviewPatch(patchText(['Assets/Foo.cs.meta']), {
+    root,
+    scope: ['Assets/'],
+    codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(unchangedCompanion.omittedFiles, ['Assets/Foo.cs.meta'])
+
+  const aliased = await deriveP4HumanReviewPatch(patchText(['Assets/Foo.cs', 'Assets/Foo.cs.meta']), {
+    root,
+    scope: ['Assets/', 'Assets\\FOO.cs.meta'],
+    codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(aliased.omittedFiles, process.platform === 'win32' ? [] : ['Assets/Foo.cs.meta'])
+
+  const git = await prepareHumanReviewPatch({
+    patchText: machine,
+    patchPath: '/tmp/git-human.patch',
+    sourcePath: '/tmp/git-machine.patch',
+    workspace: { vcs: 'git' }
+  })
+  assert.equal(git.text, machine)
+  assert.deepEqual(git.omittedFiles, [])
+  assert.equal(git.sha256, createHash('sha256').update(Buffer.from(machine, 'utf8')).digest('hex'))
+})
+
+test('directory renames need independent evidence on both sides', async (t) => {
+  const root = await tempDir(t)
+  const options = { root, scope: ['Assets/'], codeExtensions: DEFAULT_P4_CODE_EXTENSIONS }
+  const both = deletedPatch('Assets/OldFolder/Old.cs') + addedPatch('Assets/NewFolder/Other.cs')
+    + renamedPatch('Assets/OldFolder.meta', 'Assets/NewFolder.meta')
+  const bothHuman = await deriveP4HumanReviewPatch(both, options)
+  assert.deepEqual(bothHuman.omittedFiles, ['Assets/NewFolder.meta'])
+
+  const oldOnly = deletedPatch('Assets/OldOnly/Old.cs') + deletedPatch('Assets/NewOnly/Other.cs')
+    + renamedPatch('Assets/OldOnly.meta', 'Assets/NewOnly.meta')
+  const oldOnlyHuman = await deriveP4HumanReviewPatch(oldOnly, options)
+  assert.deepEqual(oldOnlyHuman.omittedFiles, [])
+  assert.ok(oldOnlyHuman.text.includes('rename to Assets/NewOnly.meta'))
+
+  const newOnly = addedPatch('Assets/NewSide/Other.cs')
+    + renamedPatch('Assets/MissingSide.meta', 'Assets/NewSide.meta')
+  const newOnlyHuman = await deriveP4HumanReviewPatch(newOnly, options)
+  assert.deepEqual(newOnlyHuman.omittedFiles, [])
+
+  await writeFileIn(root, 'Assets/CurrentOld/Child.cs', 'public class Child {}\n')
+  const currentOld = addedPatch('Assets/CurrentOld/Child.cs') + addedPatch('Assets/CurrentNew/Other.cs')
+    + renamedPatch('Assets/CurrentOld.meta', 'Assets/CurrentNew.meta')
+  const currentOldHuman = await deriveP4HumanReviewPatch(currentOld, options)
+  assert.deepEqual(currentOldHuman.omittedFiles, [])
+
+  await mkdir(join(root, 'Assets/EmptyOld'), { recursive: true })
+  await writeFileIn(root, 'Assets/NewStable/Stable.cs', 'public class Stable {}\n')
+  const emptyOld = addedPatch('Assets/NewStable/Stable.cs')
+    + renamedPatch('Assets/EmptyOld.meta', 'Assets/NewStable.meta')
+  const emptyOldHuman = await deriveP4HumanReviewPatch(emptyOld, options)
+  assert.deepEqual(emptyOldHuman.omittedFiles, [])
+  assert.ok(emptyOldHuman.text.includes('rename from Assets/EmptyOld.meta'))
+})
+
+test('human parsing preserves raw bytes and counts only hunk body lines', async (t) => {
+  const root = await tempDir(t)
+  await writeFileIn(root, 'Assets/Change.cs', 'public class Change {}\n')
+  const unicodeSource = Buffer.concat([
+    Buffer.from([
+      'diff --git a/Assets/Change.cs b/Assets/Change.cs',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/Assets/Change.cs',
+      '@@ -0,0 +1,3 @@',
+      '+/* notes'
+    ].join('\n'), 'utf8'),
+    Buffer.from([0xe2, 0x80, 0xa8]),
+    Buffer.from('diff --git a/Assets/Change.cs.meta b/Assets/Change.cs.meta\n+ */\n+class Kept {}\n', 'utf8')
+  ])
+  const unicode = await deriveP4HumanReviewPatch(unicodeSource, {
+    root, scope: ['Assets/'], codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(unicode.bytes, unicodeSource)
+  assert.deepEqual(unicode.omittedFiles, [])
+  assert.deepEqual(unicode.patchStats.files.map((file) => file.path), ['Assets/Change.cs'])
+  assert.equal(unicode.patchStats.added, 3)
+  assert.ok(unicode.text.includes('class Kept {}'))
+
+  const crlf = Buffer.from([
+    'diff --git a/notes.md b/notes.md',
+    '--- a/notes.md',
+    '+++ b/notes.md',
+    '@@ -1 +1 @@',
+    '---- old',
+    '++++ new',
+    ''
+  ].join('\r\n'), 'utf8')
+  const stats = await deriveHumanReviewPatch(crlf)
+  assert.deepEqual(stats.bytes, crlf)
+  assert.deepEqual(stats.patchStats, {
+    files: [{ path: 'notes.md', hunks: 1, added: 1, removed: 1 }],
+    hunks: 1,
+    added: 1,
+    removed: 1
+  })
+  const preparedStats = await prepareHumanReviewPatch({
+    patchBytes: crlf,
+    patchPath: join(root, 'stats-human.patch'),
+    sourcePath: join(root, 'stats-machine.patch'),
+    workspace: { vcs: 'git' }
+  })
+  const increment = renderIncrementPackage({
+    slice: { scope: [] },
+    partId: 'MIX',
+    round: 2,
+    focus: {},
+    incrementText: preparedStats.text,
+    patchStats: preparedStats.patchStats,
+    patchPath: preparedStats.path,
+    humanPatch: preparedStats,
+    checkRecord: { passed: true },
+    previousIssues: [],
+    callers: { results: [] }
+  }).text
+  assert.ok(increment.includes('| 文件 | 增加行 | 删除行 |'), increment)
+  assert.ok(increment.includes('| notes.md | 1 | 1 |'), increment)
+
+  const legacy = Buffer.concat([
+    Buffer.from([
+      'diff --git a/Legacy.cs b/Legacy.cs',
+      '--- a/Legacy.cs',
+      '+++ b/Legacy.cs',
+      '@@ -1 +1 @@',
+      ''
+    ].join('\r\n'), 'utf8'),
+    Buffer.from([0x2d, 0xc4, 0xe3, 0x0d, 0x0a, 0x2b, 0xba, 0xc3, 0x0d, 0x0a])
+  ])
+  const preparedLegacy = await prepareHumanReviewPatch({
+    patchBytes: legacy,
+    patchPath: join(root, 'legacy-human.patch'),
+    sourcePath: join(root, 'legacy-machine.patch'),
+    workspace: { vcs: 'git' }
+  })
+  const sourceHash = createHash('sha256').update(legacy).digest('hex')
+  assert.equal(preparedLegacy.sourceSha256, sourceHash)
+  assert.deepEqual(preparedLegacy.bytes, legacy)
+  const written = await writeHumanReviewPatch(preparedLegacy)
+  assert.deepEqual(await readFile(written.path), legacy)
+  assert.equal(written.sha256, sourceHash)
+  assert.equal((await readFile(written.path)).includes(Buffer.from([0xef, 0xbf, 0xbd])), false)
+  const legacyIncrement = renderIncrementPackage({
+    slice: { scope: [] },
+    partId: 'MIX',
+    round: 2,
+    focus: {},
+    incrementText: preparedLegacy.text,
+    patchStats: preparedLegacy.patchStats,
+    patchPath: preparedLegacy.path,
+    humanPatch: preparedLegacy,
+    checkRecord: { passed: true },
+    previousIssues: [],
+    callers: { results: [] }
+  }).text
+  assert.ok(legacyIncrement.includes('内联预览已省略'), legacyIncrement)
+  assert.ok(legacyIncrement.includes(preparedLegacy.path), legacyIncrement)
+  assert.ok(legacyIncrement.includes(preparedLegacy.sha256), legacyIncrement)
+  assert.equal(legacyIncrement.includes('~~~diff'), false, legacyIncrement)
+})
+
+test('additions and deletions cannot borrow companion evidence from the other side', async (t) => {
+  const root = await tempDir(t)
+  const options = { root, scope: ['Assets/'], codeExtensions: DEFAULT_P4_CODE_EXTENSIONS }
+  const deletedMeta = deletedPatch('Assets/Foo.cs.meta') + addedPatch('Assets/Foo.cs')
+  const deletedResult = await deriveP4HumanReviewPatch(deletedMeta, options)
+  assert.deepEqual(deletedResult.omittedFiles, [])
+  assert.deepEqual(deletedResult.patchStats.files.map((file) => file.path), ['Assets/Foo.cs.meta', 'Assets/Foo.cs'])
+
+  const addedMeta = addedPatch('Assets/Bar.cs.meta') + deletedPatch('Assets/Bar.cs')
+  const addedResult = await deriveP4HumanReviewPatch(addedMeta, options)
+  assert.deepEqual(addedResult.omittedFiles, [])
+  assert.deepEqual(addedResult.patchStats.files.map((file) => file.path), ['Assets/Bar.cs.meta', 'Assets/Bar.cs'])
+
+  const sameSides = addedPatch('Assets/Good.cs') + addedPatch('Assets/Good.cs.meta')
+    + deletedPatch('Assets/Gone.cs') + deletedPatch('Assets/Gone.cs.meta')
+  const sameResult = await deriveP4HumanReviewPatch(sameSides, options)
+  assert.deepEqual(sameResult.omittedFiles, ['Assets/Good.cs.meta', 'Assets/Gone.cs.meta'])
+})
+
+test('quoted Git paths are decoded before design matching and statistics', async (t) => {
+  const root = await tempDir(t)
+  const code = 'Assets/Actor"View.cs'
+  const meta = `${code}.meta`
+  const quote = (side, file) => `"${side}${file.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+  const section = (file) => [
+    `diff --git ${quote('a/', file)} ${quote('b/', file)}`,
+    `--- ${quote('a/', file)}`,
+    `+++ ${quote('b/', file)}`,
+    '@@ -1 +1 @@',
+    '-old line',
+    '+new line',
+    ''
+  ].join('\n')
+  const machine = section(meta) + section(code)
+  const named = await deriveP4HumanReviewPatch(machine, {
+    root,
+    scope: ['Assets/', meta],
+    codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(named.omittedFiles, [])
+  assert.deepEqual(named.patchStats.files.map((file) => file.path), [meta, code])
+  assert.equal(named.text, machine)
+
+  const plainGit = await deriveHumanReviewPatch(machine)
+  assert.deepEqual(plainGit.patchStats.files.map((file) => file.path), [meta, code])
+  const invalidText = section(meta).replaceAll('\\"', '\\q')
+  const invalid = await deriveP4HumanReviewPatch(invalidText, {
+    root, scope: ['Assets/'], codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(invalid.omittedFiles, [])
+  assert.equal(invalid.text, invalidText)
+})
+
+test('header-only quoted paths decode escapes without changing the original bytes', async (t) => {
+  const root = await tempDir(t)
+  const escaped = `Assets/Tab${String.fromCharCode(92)}tName.cs`
+  const actual = 'Assets/Tab\tName.cs'
+  const section = (file) => [
+    `diff --git "a/${file}" "b/${file}"`,
+    'new file mode 100644',
+    'index 0000000..0000001',
+    ''
+  ].join('\n')
+  const machine = section(`${escaped}.meta`) + section(escaped)
+  const named = await deriveP4HumanReviewPatch(machine, {
+    root,
+    scope: ['Assets/', `${actual}.meta`],
+    codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(named.omittedFiles, [])
+  assert.deepEqual(named.patchStats.files.map((file) => file.path), [`${actual}.meta`, actual])
+  assert.equal(named.text, machine)
+
+  const automatic = await deriveP4HumanReviewPatch(machine, {
+    root,
+    scope: ['Assets/'],
+    codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(automatic.omittedFiles, [`${actual}.meta`])
+  assert.deepEqual(automatic.patchStats.files.map((file) => file.path), [actual])
+  const plainGit = await deriveHumanReviewPatch(machine)
+  assert.deepEqual(plainGit.patchStats.files.map((file) => file.path), [`${actual}.meta`, actual])
+  assert.equal(plainGit.text, machine)
+})
+
+test('empty file mode headers prove only their own side', async (t) => {
+  const root = await tempDir(t)
+  const emptySection = (file, mode) => [
+    `diff --git a/${file} b/${file}`,
+    `${mode} file mode 100644`,
+    'index 0000000..0000001',
+    ''
+  ].join('\n')
+  await writeFileIn(root, 'Assets/New.cs', 'public class New {}\n')
+  await writeFileIn(root, 'Assets/Old.cs', '')
+  const oneSided = emptySection('Assets/Old.cs', 'new')
+    + renamedPatch('Assets/Old.cs.meta', 'Assets/New.cs.meta')
+  const preserved = await deriveP4HumanReviewPatch(oneSided, {
+    root, scope: ['Assets/'], codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(preserved.omittedFiles, [])
+  assert.ok(preserved.text.includes('rename to Assets/New.cs.meta'))
+
+  const emptyCompanions = emptySection('Assets/AddedEmpty.cs', 'new')
+    + addedPatch('Assets/AddedEmpty.cs.meta', [])
+    + emptySection('Assets/DeletedEmpty.cs', 'deleted')
+    + deletedPatch('Assets/DeletedEmpty.cs.meta', [])
+  const derived = await deriveP4HumanReviewPatch(emptyCompanions, {
+    root, scope: ['Assets/'], codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(derived.omittedFiles, ['Assets/AddedEmpty.cs.meta', 'Assets/DeletedEmpty.cs.meta'])
+  assert.deepEqual(derived.patchStats.files.map((file) => file.path), ['Assets/AddedEmpty.cs', 'Assets/DeletedEmpty.cs'])
+})
+
+test('label tabs are separators and code-suffixed directories still count as directories', async (t) => {
+  const root = await tempDir(t)
+  await writeFileIn(root, 'Assets/My Folder/Foo.cs', 'public class Foo {}\n')
+  const tabbed = [
+    'diff --git a/Assets/My Folder/Foo.cs.meta b/Assets/My Folder/Foo.cs.meta',
+    '--- a/Assets/My Folder/Foo.cs.meta\t',
+    '+++ b/Assets/My Folder/Foo.cs.meta\t',
+    '@@ -1 +1 @@',
+    '-old line',
+    '+new line',
+    ''
+  ].join('\n')
+  const automatic = await deriveP4HumanReviewPatch(tabbed, {
+    root, scope: ['Assets/'], codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(automatic.omittedFiles, ['Assets/My Folder/Foo.cs.meta'])
+  const named = await deriveP4HumanReviewPatch(tabbed, {
+    root,
+    scope: ['Assets/', 'Assets/My Folder/Foo.cs.meta'],
+    codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(named.omittedFiles, [])
+  assert.deepEqual(named.patchStats.files.map((file) => file.path), ['Assets/My Folder/Foo.cs.meta'])
+  assert.equal(named.text, tabbed)
+
+  await writeFileIn(root, 'Assets/Samples.cs/Child.cs', 'public class Child {}\n')
+  const directory = await deriveP4HumanReviewPatch(patchText(['Assets/Samples.cs/Child.cs', 'Assets/Samples.cs.meta']), {
+    root, scope: ['Assets/'], codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(directory.omittedFiles, ['Assets/Samples.cs.meta'])
+  const uncertainDirectory = await deriveP4HumanReviewPatch(patchText(['Assets/Samples.cs.meta']), {
+    root, scope: ['Assets/'], codeExtensions: DEFAULT_P4_CODE_EXTENSIONS
+  })
+  assert.deepEqual(uncertainDirectory.omittedFiles, [])
 })
 
 test('the jargon scan skips inline code and fenced code blocks', () => {

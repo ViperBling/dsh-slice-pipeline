@@ -129,9 +129,11 @@ test('a Windows drive path is absolute on every host and is kept as written', as
     source: 'absolute', path: 'D:/rules/review.md', exists: false
   })
   // The drive-relative form is still not an absolute path, so it takes the relative branch.
+  const pluginPath = toSlash(path.resolve(root, 'C:rules/review.md'))
+  const legacyPath = toSlash(path.resolve(legacyBase, 'C:rules/review.md'))
   const relative = await resolveDocPath('C:rules/review.md', { ...base, exists: probe.exists })
   assert.equal(relative.source, 'plugin-root')
-  assert.deepEqual(probe.calls, ['D:/rules/review.md', at('C:rules/review.md'), at('skills/slice-pipeline/C:rules/review.md')])
+  assert.deepEqual(probe.calls, ['D:/rules/review.md', pluginPath, legacyPath])
 })
 
 test('missing absolute and home paths do not use relative fallbacks', async () => {

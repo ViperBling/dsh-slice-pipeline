@@ -988,7 +988,7 @@ test('the shared review rules are split into the sections a package inlines', as
   // The search convention is long and stays a path in the package, so it is not an inlined section.
   assert.equal(COMMON_RULE_SECTIONS.includes('代码检索约定'), false)
   // A copy that lost a section is refused with its path and the missing name instead of inlining less.
-  const brokenText = text.replace('## 3. 结论分级\n', '')
+  const brokenText = text.replace(/## 3\. 结论分级\r?\n/, '')
   assert.notEqual(brokenText, text, '这条用例要按真实的标题改')
   assert.throws(() => parseCommonRules(brokenText, filePath), (error) => (
     String(error.message).includes(filePath) && String(error.message).includes('结论分级')
@@ -1124,11 +1124,11 @@ const OTHER_DOMAIN_POINTS = [
 const OTHER_DOMAIN_CHECKS = ['[**/RHI/**]', '[**/*.h]', '[**/*.shader]']
 
 test('an editor-only round makes the package the only required reading and inlines no runtime rule', async (t) => {
-  const commonPath = `${ROOT}/lib/slice-module/focus/common.md`
-  const runtimeFocusPath = `${ROOT}/lib/slice-module/focus/engine-runtime.md`
-  const editorFocusPath = `${ROOT}/lib/slice-module/focus/editor-tool.md`
-  const codeStandardPath = `${ROOT}/docs/coding/standard.md`
-  const reviewStandardPath = `${ROOT}/docs/review/review-standard.md`
+  const commonPath = slash(`${ROOT}/lib/slice-module/focus/common.md`)
+  const runtimeFocusPath = slash(`${ROOT}/lib/slice-module/focus/engine-runtime.md`)
+  const editorFocusPath = slash(`${ROOT}/lib/slice-module/focus/editor-tool.md`)
+  const codeStandardPath = slash(`${ROOT}/docs/coding/standard.md`)
+  const reviewStandardPath = slash(`${ROOT}/docs/review/review-standard.md`)
 
   const world = await reviewWorld(t, CONFIG)
   await editorRoundChecked(world)
@@ -1140,15 +1140,17 @@ test('an editor-only round makes the package the only required reading and inlin
   // The material pack is the only required reading: every other document is listed after that, marked as
   // on-demand lookup instead of a document to read before starting.
   const required = requiredReadingOf(book)
+  const normalizedBook = slash(book)
+  const normalizedRequired = slash(required)
   assert.ok(required.includes(rendered.packagePath), required)
   for (const path of [commonPath, runtimeFocusPath, editorFocusPath, codeStandardPath, reviewStandardPath]) {
-    assert.equal(required.includes(path), false, `${path} 不该出现在必读里：${required}`)
+    assert.equal(normalizedRequired.includes(slash(path)), false, `${path} 不该出现在必读里：${required}`)
   }
   for (const path of [commonPath, editorFocusPath, codeStandardPath, reviewStandardPath]) {
-    assert.ok(book.includes(path), `按需查阅里缺少 ${path}`)
+    assert.ok(normalizedBook.includes(slash(path)), `按需查阅里缺少 ${path}`)
   }
   // The round is judged by the focus its changed file really hit, not by the Slice default focus.
-  assert.equal(book.includes(runtimeFocusPath), false, book)
+  assert.equal(normalizedBook.includes(slash(runtimeFocusPath)), false, book)
   assert.equal(pack.includes('engine-runtime'), false, pack)
   assert.equal(book.includes('engine-runtime'), false, book)
 
@@ -1209,8 +1211,8 @@ test('an editor-only round makes the package the only required reading and inlin
     normalizePackage(required, rendered.packagePath),
     '两条通道的必读清单必须一致'
   )
-  assert.ok(externalBook.includes(editorFocusPath), externalBook)
-  assert.equal(externalBook.includes(runtimeFocusPath), false, externalBook)
+  assert.ok(slash(externalBook).includes(slash(editorFocusPath)), externalBook)
+  assert.equal(slash(externalBook).includes(slash(runtimeFocusPath)), false, externalBook)
   assert.ok(externalPack.includes('#### 编辑器工具'), externalPack)
   assert.equal(externalPack.includes('#### 引擎运行时'), false, externalPack)
   for (const point of OTHER_DOMAIN_POINTS) assert.equal(externalPack.includes(point), false, point)
@@ -1255,7 +1257,7 @@ async function checkedRound(world, { files, scope, focus = 'engine-runtime', ris
 test('a changed file without an extension makes the custom standard it hits required reading', async (t) => {
   // A project standard that binds `Makefile`: its rules cannot be inlined, so both Reviewer books have to
   // keep it as required reading even though `Makefile` names no extension.
-  const customStandard = `${ROOT}/docs/coding/standard.md`
+  const customStandard = slash(`${ROOT}/docs/coding/standard.md`)
   const makefile = { path: 'Makefile', content: 'all:\n\techo build\n' }
   for (const hostTools of [null, toolsWithExternal()]) {
     const channelConfig = JSON.parse(JSON.stringify({
@@ -2349,7 +2351,7 @@ test('every shipped focus lands in its own domain, and a file without the field 
 
 /** The body of one `## section` of a focus file, with the heading itself dropped. */
 function sectionBodyOf(text, heading) {
-  const lines = text.split('\n')
+  const lines = text.split(/\r?\n/)
   const start = lines.indexOf(`## ${heading}`)
   assert.notEqual(start, -1, `缺少小节 ${heading}`)
   const end = lines.findIndex((line, index) => index > start && line.startsWith('## '))
