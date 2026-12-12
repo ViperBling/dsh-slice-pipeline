@@ -18,9 +18,9 @@
 
 | 文档 | 给谁看 | 内容 |
 | :--- | :--- | :--- |
-| `docs/module/lead-guide.md` | 模块流程里的 Lead | 三处状态、模块级和每个 Slice 的流程、设计豁免、什么时候停下问用户、用户说停 / 要重排 / 要结束时怎么落终态、审查和预算、编号规则、设置项、换会话怎么接上、轻量通道 |
+| `docs/module/lead-guide.md` | 模块流程里的 Lead | 三处状态、流程模式（A1 / A2 / B / C / auto）、模块级和每个 Slice 的流程、跳过阶段与换模式、设计豁免、什么时候停下问用户、用户说停 / 要重排 / 要结束时怎么落终态、审查和预算、编号规则、设置项、换会话怎么接上、轻量通道 |
 | `docs/module/actions.md` | 模块流程里的 Lead | `slice_module` 每个动作的调用时机、必填参数、返回什么、下一步 |
-| `docs/module/designer-guide.md` | Designer | 架构级最小勘察与勘察止损、阶段大纲怎么写、垂直切片和宽改、设计稿八个小节（第 4 项写架构边界与接口契约、第 7 项按三档判据定审查档位）和 `design.json` 格式、场景触发式的契约级编号要求怎么填，以及外部 CLI 通道同一套口径 |
+| `docs/module/designer-guide.md` | Designer | 架构级最小勘察与勘察止损、阶段大纲怎么写、垂直切片和宽改、设计稿八个小节（第 4 项写架构边界与接口契约、第 7 项按三档判据定审查档位）和 `design.json` 格式、场景触发式的契约级编号要求怎么填、各流程模式下交什么（A2 精简 JSON、auto 决策 JSON），以及外部 CLI 通道同一套口径 |
 | `docs/review/review-standard.md` | 单独审查时的 Reviewer | 什么时候用、codegraph 检索约定（第 2 节）、分级和必须修、每条问题怎么写、侧重文件与规则从哪来 |
 | `docs/coding/standard.md` | 模块流程的 Lead、Tasker、Designer、Reviewer | 跨领域共享的薄通用软件架构与交付底座：三层口径、架构与边界、通用工程纪律、架构简洁六条、复杂度与资源底线、按代码类型分流的语言标准入口、diff 段序与三条自证、交付三项要求、自检清单；运行时与编辑器的领域条款按侧重文件隔离、互不混读。Tasker 照着写、Reviewer 照着判架构 / 性能 / 交付纪律、Designer 照着写接口边界与性能影响 |
 | `docs/coding/cpp.md` | 改、审、设计 C 族文件的人 | C 族文件（`.h` / `.hpp` / `.hxx` / `.hh` / `.inl` / `.c` / `.cc` / `.cpp` / `.cxx` / `.mm`）的代码放置与 include 顺序：内嵌类型先声明且新增项字典序、新增函数与变量按原有分块放、实现顺序 = 声明顺序、include 本类头文件在最上 + 三块分组 + 块内字典序；违反任一条 = 必须修，机械检查只覆盖其中三条 |
@@ -41,4 +41,5 @@
 - 审查材料包自带规则：`review-render` 把这一轮要用的共用审查规则、薄通用核心规则、命中侧重的要点和命中语言的核心规则内联进材料包，只放改动文件命中的那一侧领域；除命中且插件无法内联的项目自定义语言标准外，Reviewer 的必读只有材料包，其余标准文档都是按需查阅的绝对路径。
 - 文档里的动作名、字段名一律写成行内代码；给人看的文字按 `docs/shared/plain-language.md` 写。
 - 配图用 Mermaid，围栏首行必须是图类型关键字（规则见 `docs/diagrams/standard.md`）。
+- 流程模式与跳过是模块自己的状态：`module.workflow` 记录 A1 / A2 / B / C / auto，`module.skipRules` 记录用户要求跳过的阶段和原话；旧模块没有模式时按完整流程走。跳过不写通过，`check` 被跳过只收材料（可审查）、审查被跳过只写报告（可报告）、报告被跳过才可直接验收（可验收）、验收被跳过是已结束未验收（只能 close）。报告默认完整版，显式 `style: 'brief'` 才写短版。
 - 外部 Agent 工具 `external_agent_run` 和设置页里的外部 Agent 一组仍在：Designer 和 Reviewer 可以各自选 Claude Code 或 AntiGravity，`slice-start` / `review-render` 会直接给出这次派发要原样转交的参数，结果由 `design-ingest` / `review-ingest` 收件。没开的角色仍走内置子智能体，Tasker、修复和下一段始终走 DSH。

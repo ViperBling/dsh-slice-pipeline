@@ -146,3 +146,13 @@ Designer 由外部 CLI 执行时，那条通道不走上一节的回执：任务
 外部通道沿用同一套口径：八节设计稿同样聚焦架构边界、公开接口契约、性能与安全约束和审查定档，勘察同样要止损，`reviewTier` 按同样的三档判据定档，`requirements` 同样只在场景触发时写契约级内容。唯一的区别只是回答的形态：不改工作区、不写文件、不认领任务。
 
 这只读不改：不改工作区代码、不派子智能体、不调用 `slice_module`、不写任何交付文件。插件收到答案后自己写那对文件、跑同一套校验，再把这次派发对应的团队任务标完成；所以不要把任务编号写进回答，也不要自己编文件名或指纹。
+
+## 7. 流程模式决定交什么
+
+任务书开头会写明这次是哪种模式；按它交，不要自己改成交付更少的形态。
+
+- **C 和 B（标准设计）**：交完整的 `design.md` 加 `design.json`，字段按第 4 节；B 等用户确认，C 由 Lead 和用户逐条确认。
+- **A2（精简设计）**：只交一份 JSON，不需要 `design.md`，也没有拆分和编号要求。必填 `scope`（非空字符串数组）、`guidance`（一段实现指导）、`risks`（非空字符串数组）、`verification`（`commands` 字符串数组，`manual` 可选）；可选 `focus`、`focusReason`、`risk`、`reviewTier`。`focus` / `reviewTier` 没写时沿用这一片在 `slice-start` 里给的侧重和档位；`risk` 默认 `medium`。用户不需要逐条确认这份精简设计，收件后插件自动拍基线并派 Tasker；只有 `risk` 是 `high` 时才停下来让用户明确同意风险。
+- **auto（一次设计定模式）**：只交一份 JSON，里面必须用 `workflow` 写出 `A2`、`B` 或 `C`（不能写 `A1` 或 `auto`）。选 `A2` 时交下面的精简设计；选 `B` 时同时交标准 `design.md` 和 `design.json`；选 `C` 时交 `{ "workflow": "C", "slices": [...] }` 形态的待批准大纲（每片的 `id`、`title`、`delivers`、`acceptance`、`dependsOn`、`size`、`focus`），C 不会在这一步确认设计。
+- **A1 和用户跳过设计的片**：不派 Designer，设计稿和 `design-confirm` 都不存在；实现范围由 Lead 在 `init` / `slice-start` 的 `paths` 里给，你不需要写设计稿。设计被动省掉不改变证据要求：基线、检查、审查照常，除非用户另外明确要求跳过。
+- 设计推理档位按模式取设置（A2 / B / C 各有自己的值，auto 按 B 档），旧模块仍按 Designer 角色自身的档位；这是派发参数，不是设计内容，不要写进回答。

@@ -1,6 +1,6 @@
 ---
 name: slice-module
-description: 模块流程：讨论定型、阶段大纲、逐个 Slice 设计、实现、检查、审查、修复、出报告；状态在 module.json，用 slice_module 工具推进
+description: 模块流程：讨论定型、阶段大纲、逐个 Slice 设计、实现、检查、审查、修复、出报告；可指定 A1/A2/B/C 模式或跳过阶段；状态在 module.json，用 slice_module 工具推进
 whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块""出大纲""做下一个 Slice""看看进度"，或新会话要接着做某个模块
 ---
 
@@ -8,7 +8,17 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 
 ## 这个 Skill 干什么
 
-开发或修 Bug 都走同一条路：先把模块讨论定型，Designer 出阶段大纲，用户批准；之后一个 Slice 一个 Slice 地做，每个 Slice 由用户触发。状态全部记在模块目录的 `module.json` 里，跨会话有效。
+开发或修 Bug 都走同一条路：先把模块讨论定型，按模式出大纲或直接开始；之后一个 Slice 一个 Slice 地做，每个 Slice 由用户触发。状态全部记在模块目录的 `module.json` 里，跨会话有效。
+
+先和用户定流程模式（`init` 的 `workflow`，不传取设置 `defaultWorkflow`，默认 `auto`）：
+
+- `C`：完整流程，先阶段大纲、再逐片设计确认。
+- `A1`：不派 Designer，直接实现。
+- `A2`：一次精简设计，收件后自动拍基线并派 Tasker，不逐条确认。
+- `B`：标准设计，需要用户确认。
+- `auto`：派一次设计，由结果决定走 A2、B 还是 C（选 C 只出待批准大纲）。
+
+用户只说了"快速开发 / 尽快做"、没说不设计 → 记 `A2`；明确说"不要设计 / 不用设计稿"才 `A1`；没有表态就按设置走（默认 `auto`），不要为模式逐条追问。
 
 你是 Lead：只讨论、记录决定、派发子智能体、看插件的检查结果。**不直接改代码**，代码只由 Tasker 改；设计稿和报告正文也由子智能体写。
 
@@ -21,21 +31,21 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 
 ## 模块级：只做一次
 
-1. 和用户讨论：目标、非目标、验收方法、硬约束。用户确认一条就用 `decide` 记一条（原文、理由、用户原话），得到 D 编号。
-2. 让 Designer 写阶段大纲：每个 Slice 写清交付什么、怎么验收、依赖、规模；不写 `file:line`（轮到这个 Slice 时按当时的代码再写）。大纲 JSON 要放在模块目录里。
-3. `outline-ingest` 导入大纲：编号必须从 `S01` 起连续、依赖只能指向前面的 Slice、每个 Slice 都要有验收方法。
-4. 和用户确认后 `outline-approve`（记用户原话）。批准后大纲不能再改；方向变了要重排所有 TODO，就用 `replan`（旧模块归档、在原目录重开，Slice 编号从第一片重新开始）。
+1. 和用户讨论：目标、非目标、验收方法、硬约束。用户确认一条就用 `decide` 记一条（原文、理由、用户原话），得到 D 编号。讨论中途就定流程模式，或用户说了要跳哪些阶段，`init` 时一并记下（`workflow`、`stages` 加 `userQuote`）。
+2. C 才要让 Designer 写阶段大纲：每个 Slice 写清交付什么、怎么验收、依赖、规模；不写 `file:line`（轮到这个 Slice 时按当时的代码再写）。大纲 JSON 要放在模块目录里。非 C 不用大纲，`init` 已经建好 S01。
+3. C：`outline-ingest` 导入大纲（编号从 `S01` 起连续、依赖只能指向前面的 Slice、每片都要有验收方法）；和用户确认后 `outline-approve`（记用户原话）。用户明确不要大纲或不要批准时，用 `skip` 跳过，不要自己省。
+4. 批准后大纲不能再改；方向变了要重排所有 TODO，就用 `replan`（旧模块归档、在原目录重开，Slice 编号从第一片重新开始）。用户要换模式用 `upgrade`。
 5. 用户说"做 S03"时才进入下一个 Slice。
 
 ## 每个 Slice：固定顺序
 
-1. `slice-start`：插件建好任务链（设计稿 → 实现 → 审查）、写出 Designer 任务书。想先和用户看本片六个类别的覆盖情况，就先带 `preview: true` 调一次（只算覆盖，不写任务书、不改状态、不扣派发次数），缺哪类用 `decide` 补录，再正式开工。把返回的派发消息原样交给 `dispatchHint.tool` 指定的工具实例。
-2. Designer 交回后 `design-ingest`：插件校验设计稿，把需要用户决定的问题列出来。
-3. 和用户逐条讨论；用户确认后 `design-confirm`（可带新决定列表和用户原话；风险是 high 时还必须带 `highRiskConfirmed: true`）。插件拍基线快照、写出 Tasker 任务书。
-4. 把任务书派给 Tasker。Tasker 交回后 `check`：插件生成 patch、做机器检查、跑编译和测试。
-5. 检查通过后 `review-render` 生成审查材料包和 Reviewer 任务书，派 Reviewer。材料包自带这一轮要用的规则（共用审查规则、命中侧重的要点、命中语言的核心规则）和本轮生效档位（基准档位与升档、降档规则由插件算），除命中的项目自定义语言标准外，它是 Reviewer 的唯一必读；交回后 `review-ingest`。
-6. 有 🔴 或"必须修"的问题：Slice 停在 `verifying`，你逐条实测验证后调 `review-verify` 交结论和证据（`result` 三选一：`confirmed` 复现了要修、`refuted` 复现不了关掉、`downgrade` 降成 🟡）；**还有 `confirmed` 的项时**插件才写修复任务书，用 `send_message` 发给**同一个** Tasker，它改完再 `check`、再出下一轮审查。
-7. 审查通过后 `report` 生成阶段报告；用户验收后 `accept`——验收就是这一片完成，提交由用户自己决定（提交后可选 `submitted` 登记）；整个模块结束用 `close`。
+1. `slice-start`：插件按模式建任务链、写任务书（C/B 派 Designer；A2 派精简设计；A1 或跳设计直接派 Tasker，这时要带 `paths` 给实现范围）。想先和用户看本片六个类别的覆盖情况，就先带 `preview: true` 调一次（只算覆盖，不写任务书、不改状态、不扣派发次数），缺哪类用 `decide` 补录；A1 或跳设计时缺类别只当提示。
+2. Designer 交回后 `design-ingest`：插件校验设计稿。B/C 下一步和用户确认；A2 收件后自动拍基线并派 Tasker，直接到第 4 步；auto 的设计结果会写明走 A2、B 还是 C（选 C 只出待批准大纲）。
+3. B/C 和用户确认后 `design-confirm`（可带新决定列表和用户原话）；A2 通常自动推进，但它的风险是 `high` 时仍要先让用户确认风险，再带 `highRiskConfirmed: true` 调一次。用户跳过了设计确认时也调它，但不用 `userQuote`。插件拍基线快照、写出 Tasker 任务书。
+4. 把任务书派给 Tasker。Tasker 交回后 `check`：插件生成 patch、做机器检查、跑编译和测试。用户跳过了 `check` 时仍调一次，但不跑命令、只收集真实改动，状态是"可审查"，不是通过。
+5. 检查通过后 `review-render` 生成审查材料包和 Reviewer 任务书，派 Reviewer。材料包自带这一轮要用的规则和本轮生效档位（基准档位与升档、降档规则由插件算），除命中的项目自定义语言标准外，它是 Reviewer 的唯一必读；交回后 `review-ingest`。
+6. 有 🔴 或"必须修"的问题：Slice 停在 `verifying`，你逐条实测验证后调 `review-verify` 交结论和证据（`result` 四选一：`confirmed` 复现了要修、`refuted` 有反证才关、`downgrade` 降成 🟡、`unverified` 测不了保留待办）；**还有 `confirmed` 的项时**插件才写修复任务书，用 `send_message` 发给**同一个** Tasker，它改完再 `check`、再出下一轮审查。用户跳过审查、核实或修复时：多段 Slice 的非末段仍要调 `review-render` 接下一段，末段才去报告；未解决项必须写清。
+7. 审查通过后 `report` 生成阶段报告（默认完整版，用户明确要短版才传 `style: 'brief'`）；用户验收后 `accept`——验收就是这一片完成，提交由用户自己决定（提交后可选 `submitted` 登记）；整个模块结束用 `close`。用户跳过了报告就直接 `accept`；跳过了验收则状态是"已结束（未验收）"，不能用 `accept`，用 `close` 结束模块。
 
 ## 怎么派发
 
@@ -44,10 +54,10 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 - 补信息、修复轮都用 `send_message` 发给同一个子智能体；修复轮不要重新 `subagent` 同名。
 - 子智能体派出后由插件看表：超过 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）还没交回，插件会用宿主的 `schedule` 到点主动叫醒你并说明该用 `send_message` 问进展还是重派；之后每次动作返回的 `text` 最前面也会插 ⏰ 横幅并带 `overdue` 字段，`status` 的「在途派发」行随时能看还有谁在跑、跑了多久。收件时插件按角色、段和轮次自动取消提醒、清掉看表，你不需要自己掐时间，也不用记着取消；宿主没有 `schedule` 服务或提醒安排失败时退回只在这些返回里出现的被动横幅。外部 CLI 派发不安排到点提醒。
 
-## 回执、豁免和轻量通道
+## 回执、跳过和轻量通道
 
 - **回执是 JSON**：子智能体最后只回一个裸 JSON 对象，必填 `status`、`role`、`artifactPath`、`artifactSha12`、`summary`，外面不写散文、不用代码围栏；`design-ingest` / `check` / `review-ingest` 用 `receipt` 参数把原文交回插件核对。交接只认动作返回的 `handoff`（`role`、`artifactPath`、`sha12`）和文件本身。
-- **豁免要用户原话**：`slice-start` 带 `waiveDesign: true` 和 `userQuote` 才跳过 Designer；`decide` 带 `waiveDesign: true` 是逐模块豁免，带 `false` 是撤销。豁免只免「派 Designer」：设计稿、`design-ingest`、`design-confirm`、基线、检查和审查照常走，不降级。
+- **跳过阶段要用户原话**：用户说"跳过测试 / 审查 / 设计 / 验收"时调 `skip`，带 `stages`、`userQuote`，可选 `skipScope`（`once` 只这一次、`slice` 这一片、`module` 整个模块）。规则先登记，到那个阶段才生效；在途派发会被作废、旧结果不能再收。跳过不等于通过：没被要求跑的命令不跑，`check` 或无基线时只读收集、状态"可审查"但不是通过，报告写清未做和未解决项。跳审查 / 核实 / 修复时多段 Slice 的非末段仍要走 `review-render` 接下一段，不直接去报告。C 的大纲 / 批准也能跳；A1 或跳设计只省设计和确认，不默认跳基线、测试或审查；只有用户明确跳 `baseline` 才无基线、跳 `build` / `test` 才不跑命令。撤销没用掉的跳过用 `unskip`，换流程模式用 `upgrade`，都要用户原话。`waiveDesign` 只是旧契约兼容入口，不要拿它顶替别的阶段。
 - **轻量通道**：用户明确说单次小改动不进流水线时才用——不建模块、没有 `module.json` 和基线，`check` / `review-render` / `revert` 都用不了，也不计入模块统计；改动照样交子智能体做，验证情况如实报告。
 
 ## 外部 CLI 的两个角色

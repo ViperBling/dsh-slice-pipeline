@@ -60,9 +60,9 @@ test('config summary shows the project-local default next to a configured fallba
 // Catches missing or reordered summary lines when a setting is added.
 test('config summary lists every user-editable setting', () => {
   const lines = renderConfigSummary(cfg)
-  assert.equal(lines.length, 10)
+  assert.equal(lines.length, 11)
   assert.deepEqual(lines.map((line) => line.split('：')[0]), [
-    '- 模块根目录', '- 角色模型', '- 审查分档', '- 侧重与代码标准', '- 每个 Slice 的预算',
+    '- 模块根目录', '- 角色模型', '- 审查分档', '- 流程模式', '- 侧重与代码标准', '- 每个 Slice 的预算',
     '- 快照库提醒', '- P4 代码文件扩展名', '- 用语检查词表', '- 外部 Agent', '- 催促提醒'
   ])
   const summary = lines.join('\n')
@@ -70,6 +70,10 @@ test('config summary lists every user-editable setting', () => {
   assert.ok(summary.includes('task → deepseek-official/deepseek-v4.1-flash（推理档位：模型默认）'))
   assert.ok(summary.includes('reviewer → paper-anthropic/claude-opus-5-5（推理档位：模型默认）'))
   assert.ok(summary.includes('- 审查分档：high → reviewer 角色 · max；standard → reviewer 角色 · reviewer 角色档位；light → reviewer 角色 · medium'))
+  // The Lead has to know a new module starts on the shipped mode unless `init` says otherwise, and how
+  // deep the Designer runs for each designed mode; `init` overrides the default per module.
+  assert.ok(summary.includes('- 流程模式：默认 auto（init 可指定 A1/A2/B/C）；'
+    + '设计推理档位：A2 medium · B high · C xhigh（auto 的设计一次按 B 档）'), summary)
   // One line carries both halves: the old `focusRules` count and its "first match wins" wording are
   // gone, so nothing in the summary contradicts the `codeProfiles` rules that actually decide.
   assert.ok(summary.includes('- 侧重与代码标准：侧重文件目录 未设置；'
@@ -93,6 +97,8 @@ test('config summary reflects edited settings', () => {
     ...DESKTOP_CONFIG,
     aiOutRoot: '',
     reviewTiers: { high: { route: 'p/m', effort: 'low' }, light: { effort: '' } },
+    defaultWorkflow: 'A2',
+    designerEfforts: { A2: 'low', B: '', C: 'max' },
     focusDir: 'D:/focus',
     focusRules: ['**/*.lua => engine-runtime'],
     budget: { fixRounds: 0, dispatches: 1 },
@@ -110,6 +116,9 @@ test('config summary reflects edited settings', () => {
   assert.ok(summary.includes('reviewer → paper-anthropic/claude-opus-5-5（推理档位：high）'))
   assert.ok(summary.includes('high → p/m · low'))
   assert.ok(summary.includes('light → reviewer 角色 · reviewer 角色档位'))
+  // The edited default mode and depths show up; an empty effort reads as the model default.
+  assert.ok(summary.includes('- 流程模式：默认 A2（init 可指定 A1/A2/B/C）；'
+    + '设计推理档位：A2 low · B 模型默认 · C max（auto 的设计一次按 B 档）'), summary)
   assert.ok(summary.includes('- 侧重与代码标准：侧重文件目录 D:/focus；'), summary)
   // A custom `focusRules` line is bridged into the same rules, so the languages of the bridge are named.
   assert.ok(summary.includes('C 族 → cpp.md；C# → csharp.md；Shader → shader.md'), summary)

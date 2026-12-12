@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import {
   Config, ROLE_KEYS, DEFAULT_ROUTE, EXTERNAL_CLI_KEYS, DEFAULT_REVIEW_STANDARD_PATH,
   DEFAULT_CONVERGENCE_REMINDER_MINUTES, DEFAULT_AI_OUT_ROOT, REVIEW_TIER_KEYS, DEFAULT_REVIEW_TIERS,
+  WORKFLOW_MODES, DEFAULT_WORKFLOW, DESIGNER_EFFORT_MODES, DEFAULT_DESIGNER_EFFORTS,
   FOCUS_RULE_PATTERN, DEFAULT_FOCUS_RULES, DEFAULT_BUDGET, DEFAULT_SNAPSHOT_WARN_MB,
   DEFAULT_P4_CODE_EXTENSIONS, DEFAULT_PLAIN_WORDS, LEGACY_REVIEW_STANDARD_ALIASES, INDEX_PATH,
   MODULE_KEYS, MODULE_DEFS, SKILL_MODULES,
@@ -35,6 +36,9 @@ test('defaults of the module-flow settings', () => {
   assert.deepEqual(c.reviewTiers, DEFAULT_REVIEW_TIERS)
   assert.equal(c.focusDir, '')
   assert.deepEqual(c.focusRules, DEFAULT_FOCUS_RULES)
+  // A module starts on `auto` unless `init` names a mode, and each designed mode ships its own depth.
+  assert.equal(c.defaultWorkflow, DEFAULT_WORKFLOW)
+  assert.deepEqual(c.designerEfforts, DEFAULT_DESIGNER_EFFORTS)
   assert.deepEqual(c.budget, DEFAULT_BUDGET)
   assert.equal(c.snapshotWarnMB, DEFAULT_SNAPSHOT_WARN_MB)
   assert.deepEqual(c.p4CodeExtensions, DEFAULT_P4_CODE_EXTENSIONS)
@@ -42,10 +46,22 @@ test('defaults of the module-flow settings', () => {
   assert.equal(DEFAULT_PLAIN_WORDS.length, 20)
 })
 
+test('workflow mode and designer efforts fall back only when the value is nullish', () => {
+  const fallback = readConfig({ defaultWorkflow: null, designerEfforts: { A2: null, B: undefined, C: null } })
+  assert.equal(fallback.defaultWorkflow, DEFAULT_WORKFLOW)
+  assert.deepEqual(fallback.designerEfforts, DEFAULT_DESIGNER_EFFORTS)
+  // Empty is a value: it means "no explicit reasoning effort" for that mode.
+  const kept = readConfig({ defaultWorkflow: 'A1', designerEfforts: { A2: '', B: 'high', C: 'high' } })
+  assert.equal(kept.defaultWorkflow, 'A1')
+  assert.deepEqual(kept.designerEfforts, { A2: '', B: 'high', C: 'high' })
+})
+
 test('module-flow overrides are read back unchanged', () => {
   const c = readConfig(Config({
     aiOutRoot: 'D:/AIOut/modules',
     reviewTiers: { high: { route: 'p/m', effort: 'low' }, standard: { route: 'x/y' }, light: { effort: 'xhigh' } },
+    defaultWorkflow: 'B',
+    designerEfforts: { A2: 'low', B: '', C: 'max' },
     focusDir: 'D:/focus',
     focusRules: ['**/*.lua => engine-runtime'],
     budget: { fixRounds: 0 },
@@ -59,6 +75,9 @@ test('module-flow overrides are read back unchanged', () => {
     standard: { route: 'x/y', effort: '' },
     light: { route: '', effort: 'xhigh' }
   })
+  assert.equal(c.defaultWorkflow, 'B')
+  // An empty designer effort is a real decision ("let the model decide"), not the shipped default.
+  assert.deepEqual(c.designerEfforts, { A2: 'low', B: '', C: 'max' })
   assert.equal(c.focusDir, 'D:/focus')
   assert.deepEqual(c.focusRules, ['**/*.lua => engine-runtime'])
   assert.deepEqual(c.budget, { fixRounds: 0, dispatches: DEFAULT_BUDGET.dispatches })
@@ -74,6 +93,12 @@ test('schema rejects malformed module-flow settings', () => {
   assert.throws(() => Config({ budget: { fixRounds: -1 } }), /fixRounds/)
   assert.throws(() => Config({ budget: { dispatches: 0 } }), /dispatches/)
   assert.throws(() => Config({ reviewTiers: { high: { route: 'noslash' } } }), /reviewTiers/)
+  // The mode vocabulary is fixed: no invented modes, no lower-case spelling of A1/A2/B/C.
+  for (const mode of ['D', 'a1', 'a2', 'b', 'c', 'Auto', '', 'auto ']) {
+    assert.throws(() => Config({ defaultWorkflow: mode }), /defaultWorkflow/, mode)
+  }
+  assert.throws(() => Config({ designerEfforts: { A2: 3 } }), /designerEfforts/)
+  assert.throws(() => Config({ designerEfforts: { B: { level: 'high' } } }), /designerEfforts/)
 })
 
 test('schema accepts empty, home and absolute paths and rejects relative ones', () => {
@@ -179,6 +204,11 @@ test('exported role, route and document constants match the contract', () => {
     standard: { route: '', effort: '' },
     light: { route: '', effort: 'medium' }
   })
+  // A module may only start in one of the five confirmed modes; `auto` is the shipped default.
+  assert.deepEqual(WORKFLOW_MODES, ['auto', 'A1', 'A2', 'B', 'C'])
+  assert.equal(DEFAULT_WORKFLOW, 'auto')
+  assert.deepEqual(DESIGNER_EFFORT_MODES, ['A2', 'B', 'C'])
+  assert.deepEqual(DEFAULT_DESIGNER_EFFORTS, { A2: 'medium', B: 'high', C: 'xhigh' })
   assert.ok(FOCUS_RULE_PATTERN instanceof RegExp)
   assert.equal(DEFAULT_FOCUS_RULES.length, 7)
   assert.deepEqual(DEFAULT_BUDGET, { fixRounds: 2, dispatches: 10 })
@@ -235,11 +265,14 @@ test('array settings are returned as copies, not the shared defaults', () => {
   first.focusRules.push('**/*.lua => engine-runtime')
   first.p4CodeExtensions.push('.lua')
   first.plainWords.push('黑话')
+  first.designerEfforts.B = 'low'
   const second = readConfig({})
   assert.deepEqual(second.focusRules, DEFAULT_FOCUS_RULES)
   assert.deepEqual(second.p4CodeExtensions, DEFAULT_P4_CODE_EXTENSIONS)
   assert.deepEqual(second.plainWords, DEFAULT_PLAIN_WORDS)
   assert.deepEqual(first.reviewTiers, DEFAULT_REVIEW_TIERS)
+  assert.deepEqual(second.designerEfforts, DEFAULT_DESIGNER_EFFORTS)
+  assert.deepEqual(first.designerEfforts, { A2: 'medium', B: 'low', C: 'xhigh' })
 })
 
 test('plain and volatile fields preserve overrides and fall back only when nullish', () => {
@@ -253,6 +286,8 @@ test('plain and volatile fields preserve overrides and fall back only when nulli
   }
   raw.focusDir = 'D:/focus'
   raw.focusRules = ['**/*.lua => engine-runtime']
+  raw.defaultWorkflow = 'C'
+  raw.designerEfforts = { A2: 'low', B: '', C: 'max' }
   raw.budget = { fixRounds: 0, dispatches: 1 }
   raw.snapshotWarnMB = 0
   raw.p4CodeExtensions = ['.lua']

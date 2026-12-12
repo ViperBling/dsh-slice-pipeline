@@ -225,7 +225,7 @@ test('a blocker that continues a closed problem goes to verification with the ma
     sliceId: 'S03', round: 2, issues: next.verifyList, allIssues: [earlier, repeated]
   }).join('\n')
   for (const piece of [
-    repeated.id, earlier.id, '接的是已关闭的', '多半是老洞换个说法', '复现不了就判 refuted',
+    repeated.id, earlier.id, '接的是已关闭的', '多半是老洞换个说法', '有反证', '没复现就记 unverified',
     `当${JUDGEABLE_CONDITION.when}时`, `实际${JUDGEABLE_CONDITION.actual}`, `期望${JUDGEABLE_CONDITION.expected}`
   ]) {
     assert.ok(text.includes(piece), `${piece} 不在核实清单里：${text}`)
@@ -467,14 +467,24 @@ test('review-verify opens the fix round only for the blocker that reproduced', a
   assert.equal(byId.get('S01-R1-3').severity, 'yellow')
   assert.equal(byId.get('S01-R1-3').mustFix, null)
   assert.match(byId.get('S01-R1-3').verifyEvidence, /多记一笔/)
-  // The fix round hands over the blocker that reproduced plus the downgraded one, never the refuted one.
-  assert.deepEqual(verified.fixListIds, ['S01-R1-1', 'S01-R1-3'])
+  // The fix round hands over the blocker that reproduced, never the refuted one. A downgraded yellow
+  // problem is not the same root as a blocker, so it does not cost a fix round by default: it becomes
+  // a module backlog item instead, and the action says which problem went there.
+  assert.deepEqual(verified.fixListIds, ['S01-R1-1'])
+  assert.deepEqual(verified.backlogIds, ['S01-R1-3'])
+  assert.equal(byId.get('S01-R1-3').status, 'closed')
+  assert.equal(byId.get('S01-R1-3').outcome, 'backlog')
+  assert.equal(byId.get('S01-R1-3').autoBacklog, true)
+  assert.equal(byId.get('S01-R1-3').userDecision, undefined)
+  const backlogItem = after.backlog.find((item) => item.from === 'S01-R1-3')
+  assert.equal(backlogItem.auto, true)
+  assert.equal(backlogItem.unverified, undefined)
   assert.equal(existsSync(verified.taskBookPath), true)
   const fixIssues = JSON.parse(await readFile(verified.issuesPath, 'utf8'))
-  assert.deepEqual(fixIssues.issues.map((issue) => issue.id), ['S01-R1-1', 'S01-R1-3'])
+  assert.deepEqual(fixIssues.issues.map((issue) => issue.id), ['S01-R1-1'])
   // How far the plugin gets with each problem travels into the fix round too; a reviewer that wrote
   // nothing leaves null instead of an invented level.
-  assert.deepEqual(fixIssues.issues.map((issue) => issue.reachability), ['conditional', null])
+  assert.deepEqual(fixIssues.issues.map((issue) => issue.reachability), ['conditional'])
 })
 
 test('review-verify that refutes every blocker marks the Slice reviewed without spending a dispatch', async (t) => {
@@ -1180,7 +1190,7 @@ test('the report says in words why a problem was closed and what proved it', () 
   const text = renderReviewAppendix({ reviews: [], issues }).join('\n')
   // A closed outcome is printed in words a reader can use, and the evidence it was closed on is on the
   // same row: a bare `refuted-by-verify` told nobody why the problem went away.
-  assert.ok(text.includes('实测驳回（复现不了）'), text)
+  assert.ok(text.includes('实测驳回（有证据证明不成立）'), text)
   assert.ok(text.includes('实测证据：跑 20 组空读数都没崩'), text)
   assert.ok(text.includes('反驳成立'), text)
   assert.ok(text.includes('复审证据：那不是缺陷'), text)
@@ -1245,7 +1255,7 @@ test('the next review package carries the problems that are already closed', asy
   const historyBlock = packageText.slice(packageText.indexOf('已经关掉的问题'))
   assert.ok(historyBlock.includes('S01-R1-2'), historyBlock)
   assert.ok(historyBlock.includes(`当${JUDGEABLE_CONDITION.when}时`), historyBlock)
-  assert.ok(historyBlock.includes('驳回：Lead 实测复现不了'), historyBlock)
+  assert.ok(historyBlock.includes('驳回：Lead 有证据证明不成立'), historyBlock)
   assert.ok(historyBlock.includes('取消标记先被短路了'), historyBlock)
   // It is not part of the previous-round table, so the round is not asked to answer for it.
   const tableBlock = packageText.slice(

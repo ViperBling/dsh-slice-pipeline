@@ -31,5 +31,9 @@
   {"anchor": "跨领域共享", "files": ["coding/standard.md"]},
   {"anchor": "禁止循环依赖", "files": ["coding/standard.md"]},
   {"anchor": "手工产出独立", "files": ["coding/standard.md"]},
-  {"anchor": "编辑器工具", "files": ["coding/standard.md"]}
+  {"anchor": "编辑器工具", "files": ["coding/standard.md"]},
+  {"anchor": "跳过不等于通过", "files": ["module/actions.md", "module/lead-guide.md"]},
+  {"anchor": "C 的大纲也可以跳", "files": ["module/lead-guide.md"]},
+  {"anchor": "按模式无需大纲", "files": ["module/lead-guide.md"]},
+  {"anchor": "默认写完整版", "files": ["module/lead-guide.md"]}
 ]

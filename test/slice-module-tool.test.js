@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join, sep } from 'node:path'
+import { REVIEW_TIER_KEYS, WORKFLOW_MODES } from '../lib/config.js'
 import { renderModuleDoc } from '../lib/slice-module/module-doc.js'
 import { childNameOf, designerPrompt } from '../lib/slice-module/taskbook.js'
 import { readModule } from '../lib/slice-module/store.js'
@@ -11,11 +12,16 @@ import {
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import { initParams, initRepo, outlineSlices, tempDir, writeFileIn, writeJson } from './helpers/slice-module.js'
 
-/** Canonical tool used by the behaviour tests; this also exercises argument coercion. */
-function makeTool() {
+/**
+ * Canonical tool used by the behaviour tests; this also exercises argument coercion.
+ * The default config is the projection a host older than the workflow setting had: it carries no
+ * `defaultWorkflow` key, so a module created through it keeps the full flow.
+ * @param config - plugin config projection to read instead
+ */
+function makeTool(config = {}) {
   return toCanonicalDefinition(createSliceModuleTool({
     pluginRoot: '/p',
-    getConfig: () => ({}),
+    getConfig: () => config,
     getTeams: () => undefined,
     getTools: () => undefined
   }).definition)
@@ -70,6 +76,32 @@ test('the canonical definition keeps the fixed parameter table', () => {
   for (const optional of ['findings', 'questions', 'taskBookSha12', 'designPath', 'designMdSha12']) {
     assert.ok(canonical.parameters.properties.receipt.description.includes(optional), optional)
   }
+  // The adaptive workflow enters through the same fixed table: three actions and the parameters they
+  // read, so a model can see every stage name it may skip and every mode it may start or upgrade to.
+  for (const action of ['skip', 'unskip', 'upgrade']) {
+    assert.ok(canonical.parameters.properties.action.enum.includes(action), action)
+  }
+  assert.deepEqual(canonical.parameters.properties.workflow.enum, WORKFLOW_MODES)
+  assert.equal(canonical.parameters.properties.stages.type, 'array')
+  assert.equal(canonical.parameters.properties.stages.items.type, 'string')
+  assert.match(canonical.parameters.properties.stages.description, /design-confirm/)
+  assert.match(canonical.parameters.properties.stages.description, /recheck/)
+  assert.deepEqual(canonical.parameters.properties.skipScope.enum, ['once', 'slice', 'module'])
+  assert.equal(canonical.parameters.properties.skipId.type, 'string')
+  assert.equal(canonical.parameters.properties.focus.type, 'string')
+  assert.deepEqual(canonical.parameters.properties.reviewTier.enum, REVIEW_TIER_KEYS)
+  assert.deepEqual(canonical.parameters.properties.style.enum, ['brief', 'full'])
+  // `full` has two jobs now: a full review round, and a final acceptance check that ignores the path
+  // filter but still honours the stages the user skipped.
+  assert.match(canonical.parameters.properties.full.description, /全量验收/)
+  assert.match(canonical.parameters.properties.full.description, /不覆盖/)
+  for (const option of ['paths', 'parallel', 'reuse', 'inputs']) {
+    assert.ok(
+      canonical.parameters.properties.workspaces.items.properties.tests.items.properties[option] !== undefined,
+      option
+    )
+  }
+  assert.equal(canonical.parameters.properties.workspaces.items.properties.tests.items.properties.parallel.type, 'boolean')
   assert.equal(typeof canonical.execute, 'function')
   assert.equal(typeof canonical.output.render, 'function')
 })
@@ -993,4 +1025,41 @@ test('a Slice that left its stop can still record the user agreeing to go withou
   const status = await tool.execute({ action: 'status', moduleDir })
   const line = status.text.split('\n').find((item) => item.startsWith('- S02'))
   assert.ok(line.includes('可以开工'), line)
+})
+
+test('a once skip waits for its stage and never becomes a pass or an acceptance', async (t) => {
+  const { moduleDir, tool } = await approvedModule(t)
+  await setSliceStatuses(moduleDir, { 'S01': 'implementing' })
+  // Registered before the stage is due: nothing jumps ahead of the work that is still running, and the
+  // record is not spent yet.
+  const registered = await tool.execute({
+    action: 'skip', moduleDir, sliceId: 'S01', stages: ['report'], userQuote: '不用写报告'
+  })
+  assert.equal(registered.ok, true, registered.text)
+  assert.equal(registered.changed, false)
+  const before = await readModule(moduleDir)
+  assert.equal(before.slices[0].status, 'implementing')
+  assert.equal(before.slices[0].skippedStages?.length ?? 0, 0)
+  assert.equal(before.skipRules.find((rule) => rule.stage === 'report').consumedAt, null)
+
+  // The stage really arrives: the supervisor applies the stored decision once and moves the Slice on,
+  // without writing a report, a pass or an acceptance.
+  await setSliceStatuses(moduleDir, { 'S01': 'reviewed' })
+  const status = await tool.execute({ action: 'status', moduleDir })
+  const afterReview = (await readModule(moduleDir)).slices[0]
+  assert.equal(afterReview.status, 'accept-ready')
+  assert.equal(afterReview.skippedStages.find((entry) => entry.stage === 'report').ruleId, 'K01')
+  assert.equal(afterReview.report, null, 'skipping the report never writes one')
+  assert.ok(status.text.includes('可验收'), status.text)
+
+  // A spent once rule never authorizes the same stage again, and skipping the acceptance ends the Slice
+  // without writing an acceptance.
+  const finished = await tool.execute({
+    action: 'skip', moduleDir, sliceId: 'S01', stages: ['accept'], userQuote: '不用验收'
+  })
+  assert.equal(finished.ok, true, finished.text)
+  const after = (await readModule(moduleDir)).slices[0]
+  assert.equal(after.status, 'finished')
+  assert.equal(after.acceptedAt, null, 'skipping acceptance must never write an acceptance')
+  assert.equal(after.acceptQuote, null)
 })

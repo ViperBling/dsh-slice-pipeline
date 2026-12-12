@@ -1,6 +1,6 @@
 # dsh-slice-pipeline
 
-面向 **DeepSeek Harness (DSH)** 的模块开发流程插件。它把一次开发拆成"模块 → 阶段大纲 → 一个 Slice 一个 Slice 地做"：每片从设计、实现、检查、审查、修复到报告都由 Lead 用子智能体团队推进，状态记在模块目录的 `module.json` 里，改动一直留在工作区，提交只由用户自己做。
+面向 **DeepSeek Harness (DSH)** 的模块开发流程插件。它把一次开发拆成"模块 → 阶段大纲 → 一个 Slice 一个 Slice 地做"：每片按所选流程模式从设计、实现、检查、审查、修复到报告都由 Lead 用子智能体团队推进，也可以按用户要求跳过阶段；状态记在模块目录的 `module.json` 里，改动一直留在工作区，提交只由用户自己做。
 
 ## 三个 Skill
 
@@ -23,11 +23,11 @@ flowchart TB
   CONFIRM -->|"要改"| DESIGN
   CONFIRM -->|"确认"| BASELINE["插件拍基线、生成 Tasker 任务书"]:::plugin
   BASELINE --> IMPL["Tasker 实现"]:::agent
-  IMPL --> CHECK["插件检查：patch、编号、编译测试"]:::plugin
+  IMPL --> CHECK["插件检查：patch、编号、按配置的编译 / 测试"]:::plugin
   CHECK -->|"不通过"| IMPL
   CHECK -->|"通过"| REVIEW["Reviewer 审查"]:::agent
   REVIEW --> FINDINGS{"有 🔴 或必须修？"}:::plugin
-  FINDINGS -->|"有"| FIX["Tasker 修复或反驳"]:::agent
+  FINDINGS -->|"Lead 逐条核实后 confirmed"| FIX["Tasker 修复或反驳"]:::agent
   FIX --> CHECK
   FINDINGS -->|"没有"| REPORT["插件出阶段报告"]:::plugin
   REPORT --> ACCEPT{"用户验收？"}:::user
@@ -38,11 +38,13 @@ flowchart TB
   classDef plugin fill:#e5e7eb,stroke:#374151
 ```
 
-关键点：修完之后先回到"插件检查"，不是直接复审——每轮审查看到的都是插件刚编译测试过的代码。
+关键点：这张图是 `C` 模式且没有跳阶段的完整流程，其他模式或跳过后的实际步骤以插件返回的下一步为准。修完之后先回到"插件检查"，不是直接复审——检查会按工作区配置的验证命令跑；`paths` 不命中或用户跳过编译 / 测试时，这一轮没有新的编译测试结论，报告会写明，不是每轮都跑编译。图里的 🔴 或必须修项也不直接派修：先由 Lead 逐条实测核实，只有 `confirmed` 的项才触发修复轮，驳回、降级和未核实项写进报告或待办。
 
 - **团队是默认工作方式**：Lead 派 Designer / Tasker / Reviewer，任务写在团队任务板上。团队模式没开时，插件在派发类动作里以 Lead 身份自动打开，并在返回文字里注明；只有自动打开失败才停下提示用户。
+- **流程模式可自适应**：新建模块可以用 `init` 的 `workflow` 选 `A1` / `A2` / `B` / `C` / `auto`（不传取设置 `defaultWorkflow`，默认 `auto`）。A1 不派 Designer 直接实现；A2 只做一次精简设计并自动推进（风险是 `high` 时仍要先让用户确认风险）；B 是标准设计但要用户确认；auto 由一次设计决定走 A2、B 还是 C；C 是完整流程。旧模块没有模式，仍按完整流程走。
+- **阶段可以按用户要求跳过**：`skip` 带 `stages` 和用户原话，范围可选 `once` / `slice` / `module`。C 的大纲 / 批准也能跳；A1 或跳设计只省设计和确认，不默认跳基线、测试或审查。跳过不等于通过：跳 `check` 只收集真实改动（可审查）；跳审查 / 核实 / 修复时单段或末段才去报告，多段还有下一段时经 `review-render` 接下一段实施；跳报告才可直接验收；撤销用 `unskip`，换模式用 `upgrade`。
 - **Lead 不改代码**：Lead 只讨论、调用 `slice_module` 记录决定和状态、派发子智能体、看检查结果。代码只由 Tasker 改，设计稿和报告由子智能体写。
-- **证据由插件产生**：编译和测试命令由插件运行，记录命令、退出码和日志；Agent 自述不算证据。
+- **证据由插件产生**：编译和测试命令由插件按工作区配置和 `paths` / `parallel` / `reuse` / `inputs` 规则运行，记录命令、退出码和日志；Agent 自述不算证据，末次全量验收用 `check.full: true`。人工实现不默认免验证：有基线时照常跑机器检查，只是不要求交付文件；只有用户跳过 `check` 或没有基线时才只读收集，报告不声称通过。审查材料里的普通测试改动只留摘要，高风险或可疑的测试与产品代码保留完整内容、不折叠。
 - **审查分档**：按每个 Slice 的侧重选 high / standard / light，每档的模型和推理档位在设置里配；派发用的工具实例支持按次选模型、且这条路由在当前会话允许时照原样传下去，否则由该实例的 `agentOptions` 决定。
 - **预算**：每个 Slice 默认最多修 2 轮、最多派发 10 次，到上限就停下问用户。
 - **验收即完成，用户说了算**：`accept` 之后这一片就结束了，提交 Git / P4 由用户自己决定，插件不催、也不把提交当完成条件；用户说停一片用 `abandon`、方向变了重排用 `replan`（归档旧模块后原目录重开）、说结束用 `close`（还有没做完的带 `force: true`）。这些动作都只用用户原话触发，且都不动用户的工作区。
@@ -88,6 +90,8 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 | `roles.<角色>` | `deepseek-official/deepseek-flash` | 各角色该用的模型路由；派发用的工具实例支持按次选模型、且这条路由在当前会话允许时照原样传下去，否则以该实例的 `agentOptions` 为准 |
 | `subagentTools.<角色>` | 空 | 可选覆盖：`designer` / `task` / `reviewer` 各派往哪个子智能体工具实例；留空时按 `subagent_<角色>` 约定自动找，找不到才用普通 subagent（继承父会话模型） |
 | `reasoningEfforts.<角色>` | 空 | 各角色派发时的推理档位，空 = 模型默认；只在按次选模型、且会话允许那条路由时传下去 |
+| `defaultWorkflow` | `auto` | 新模块不传 `init.workflow` 时用的流程模式；`auto` 由第一次设计决定走 A2、B 还是 C |
+| `designerEfforts.<模式>` | A2 `medium`、B `high`、C `xhigh` | 每种模式派 Designer 时的推理档位，空 = 模型默认；`auto` 的一次设计按 B 档；旧模块仍用 `reasoningEfforts.designer` |
 | `reviewTiers.<档位>.route` | 空 | 该审查档位该用的模型；空 = 跟随 reviewer 角色，`review-render` 把它同时用于派发摘要和派发参数，能不能真传下去取决于实例是否按次选模型以及当前会话的白名单 |
 | `reviewTiers.<档位>.effort` | high `max`、standard 空、light `medium` | 该档位的推理档位；空 = 跟随 reviewer 角色 |
 | `aiOutRoot` | 空 | 备用模块根目录（`~/` 表示用户主目录）；模块默认建在项目自己的仓库里，这里只给不在任何仓库里的模块用 |
@@ -122,8 +126,8 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 
 1. 用户说"开个模块"或"接着做某个模块"，加载 `slice-module`。
 2. 新会话先调 `slice_module` 的 `status` 看状态和下一步；新模块从 `init` 开始。
-3. 和用户讨论、用 `decide` 记录决定；让 Designer 写阶段大纲，`outline-ingest` 导入、用户批准后 `outline-approve`。
-4. 用户说做某个 Slice 时，按 `docs/module/lead-guide.md` 里的调用顺序推进：`slice-start` → `design-ingest` → `design-confirm` → `check` → `review-render` → `review-ingest` → `report` → `accept`（验收即完成；提交后可选 `submitted` 登记）；用户说停、要重排、要结束时分别用 `abandon` / `replan` / `close`。
+3. 和用户讨论、用 `decide` 记录决定，并在 `init` 时定流程模式（`workflow`）；C 模式让 Designer 写阶段大纲，`outline-ingest` 导入、用户批准后 `outline-approve`，非 C 模式直接建好 S01。用户要求跳过某个阶段时用 `skip` 记下原话和范围。
+4. 用户说做某个 Slice 时，按 `docs/module/lead-guide.md` 里的调用顺序推进：`slice-start` → `design-ingest` →（B / C）`design-confirm` →（A2 收件自动推进）`check` → `review-render` → `review-ingest` → `report` → `accept`（验收即完成；提交后可选 `submitted` 登记）；跳过的阶段按 `status` 给出的下一步走（可审查 / 可报告 / 可验收 / 已结束未验收）；用户说停、要重排、要结束时分别用 `abandon` / `replan` / `close`。
 5. 每次派发都只把工具返回的三行消息交给子智能体，任务书正文留在文件里；派发完结束这一轮，不要用 `wait_agent` 等子智能体。
 6. 子智能体不调用 `slice_module`；所有动作只由 Lead 调用。
 
@@ -170,6 +174,12 @@ dsh-slice-pipeline/
 │     ├─ tool.js            #   slice_module 工具定义、动作表和参数校验
 │     ├─ module-actions.js  #   init / status / decide / outline-ingest / outline-approve
 │     ├─ slice-actions.js   #   slice-start / design-ingest / design-confirm / scope-add / check / report / accept
+│     ├─ workflow.js        #   流程模式、跳过规则和设计推理档位（纯策略，不读写状态）
+│     ├─ workflow-actions.js #  skip / unskip / upgrade 与跳过到点时的进度衔接
+│     ├─ verification.js    #   验证命令的范围过滤、并行与证据复用
+│     ├─ review-workflow.js #   审查侧的跳过、作废与问题收尾
+│     ├─ review-material.js #   产品优先的审查材料分类
+│     └─ delivery-*.js      #   直接实现、无基线、人工实现和自动收件的交付衔接
 │     ├─ store.js           #   module.json 读写（带版本号、先写临时文件再改名）
 │     ├─ module-doc.js      #   生成给人看的 module.md
 │     ├─ ids.js             #   S / D 编号规则和已用编号
