@@ -119,6 +119,18 @@ test('a judgeable red problem is handed to the verification step, not straight t
   assert.equal(again.next, 'verify')
 })
 
+test('a yellow must-fix stays in verification while only the ordinary yellow is backlogged', () => {
+  const issues = classifyFindings([
+    blockerFinding({ issue: '红色阻塞项' }),
+    blockerFinding({ issue: '黄色必须修', severity: 'yellow', category: 'hard-rule' }),
+    blockerFinding({ issue: '普通黄色', severity: 'yellow' })
+  ], { partId: 'S03', round: 1 })
+  const next = decideNext(sliceWithIssues(issues), { budget: { fixRounds: 3, dispatches: 9 }, round: 1 })
+  assert.equal(next.next, 'verify')
+  assert.deepEqual(next.verifyList.map((issue) => issue.id), ['S03-R1-1', 'S03-R1-2'])
+  assert.deepEqual(next.backlogList.map((issue) => issue.id), ['S03-R1-3'])
+})
+
 test('the fix budget is read only after every blocker was verified', () => {
   // A round whose work is already done still has a blocker nobody ran: the Slice goes to verification
   // first, so the spent fix budget cannot stop it before the Lead ever looked at the problem.
