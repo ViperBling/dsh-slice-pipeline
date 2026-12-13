@@ -25,8 +25,8 @@ import { classifyFile, codeExtensionsOf, deriveP4HumanReviewPatch } from '../lib
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  commitAll, fakeAgentTeams, fakeSchedule, fakeTools, gitOutput, initParams, initRepo, outlineSlices,
-  reviewResult, tempDir, writeDelivery, writeFileIn, writeReview
+  commitAll, fakeAgentTeams, fakeSchedule, fakeTools, gitOutput, initParams, initRepo, makeLegacySlice,
+  outlineSlices, reviewResult, tempDir, writeDelivery, writeFileIn, writeReview
 } from './helpers/slice-module.js'
 
 const EXEC = { agent: { id: 'lead-1' } }
@@ -519,6 +519,9 @@ test('the watch follows the part that is really out, and an earlier delivery can
   const afterFirst = (await readModule(world.moduleDir)).slices[0]
   assert.equal(afterFirst.dispatchWatch, undefined)
   assert.equal(afterFirst.checks.at(-1).part, 'S01-a')
+  // The round below states its own verdict and expects the action to settle the round on it, so the
+  // Slice has to carry the stored shape of a Slice that started before the review-convergence protocol.
+  await makeLegacySlice(world, 'S01')
 
   // The Reviewer of this part and round is watched exactly, and its receipt drops exactly that one watch.
   const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
@@ -1559,6 +1562,9 @@ test('a verified blocker opens a fix round with a new reminder', async (t) => {
     action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
   }, EXEC)
   assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  // The round below states its own verdict and opens the fix round from them, so the Slice has to carry
+  // the stored shape of a Slice that started before the review-convergence protocol.
+  await makeLegacySlice(world, 'S01')
   const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
   assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
   const reviewerId = await watchScheduleIdOf(world)

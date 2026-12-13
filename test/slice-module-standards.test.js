@@ -49,8 +49,8 @@ import {
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  commitAll, fakeAgentTeams, fakeTools, initParams, initRepo, outlineSlices, reviewFinding, reviewResult,
-  tempDir, writeDelivery, writeFileIn, writeReview
+  commitAll, fakeAgentTeams, fakeTools, initParams, initRepo, makeLegacySlice, outlineSlices, reviewFinding,
+  reviewResult, tempDir, writeDelivery, writeFileIn, writeReview
 } from './helpers/slice-module.js'
 
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -1576,6 +1576,9 @@ test('the rounds step high, light, high with the interface change and the increm
     risks: ['读数模块的接口会不会被改坏？'],
     reviewTier: 'standard'
   })
+  // The rounds below state their own verdicts and open the fix round from them, so the Slice has to
+  // carry the stored shape of a Slice that started before the review-convergence protocol.
+  await makeLegacySlice(world, 'S01')
   const records = async () => JSON.parse(await readFile(join(world.moduleDir, 'module.json'), 'utf8')).slices[0].reviews
 
   // Round 1 is a full round whose patch moves the exported function: the tier steps up from standard.
@@ -1722,6 +1725,9 @@ test('the external dispatch carries the tier effort and the run check refuses a 
     risks: ['这条注释文件会不会顺手带坏别的东西？'],
     reviewTier: 'standard'
   })
+  // The round below states its own verdict and opens the fix round from it, so the Slice has to carry
+  // the stored shape of a Slice that started before the review-convergence protocol.
+  await makeLegacySlice(world, 'S01')
   const plain = await renderRoundOf(world)
   assert.equal(plain.ok, true, plain.text ?? plain.reason)
   assert.equal(plain.tier, 'standard')

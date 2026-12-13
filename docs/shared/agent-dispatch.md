@@ -21,11 +21,11 @@
 
 ## 派发协议
 
-1. **派发类动作返回任务书**：`slice-start`、`design-confirm`、`review-render` 返回 `taskBookPath`（任务书文件）、`sha12`（任务书正文 SHA-256 的前 12 位，用来确认子智能体读到的是同一份）、`dispatchMessage`（三行短消息）、`handoff`（这一步的交接记录，形状见下一节），可能还有 `dispatchHint`（该调用哪个 subagent 实例，以及这次派发的有效路由和推理档位；实例支持按次选模型、且这条路由在当前会话允许时，这两项会照 `example` 真的当参数传下去，不是只写着看看——怎么判断见下面「模型与推理档位」）。
+1. **派发类动作返回任务书**：`slice-start`、`design-confirm`、`review-render` 返回 `taskBookPath`（任务书文件）、`sha12`（任务书正文 SHA-256 的前 12 位，用来确认子智能体读到的是同一份）、`dispatchMessage`（三行短消息）、`handoff`（这一步的交接记录，形状见下一节），可能还有 `dispatchHint`（该调用哪个 subagent 实例，以及这次派发的有效路由和推理档位；实例支持按次选模型、且这条路由在当前会话允许时，这两项会照 `example` 真的当参数传下去，不是只写着看看——怎么判断见下面「模型与推理档位」）。新片的内置派发还带 `transport`：`'new'` 按 `dispatchHint.tool` 新派，`'continue'` 用 `send_message` 发给 `dispatchHint.name`；外部通道没有这个字段。
 2. **派发**：调用 `dispatchHint.tool` 指的那个工具（没配实例时就是 `subagent`），`prompt` **原样用 `dispatchMessage`**；不要复制任务书全文——子智能体自己会 `read` 那个文件。名字按返回提示取（如 `designer-s03`、`tasker-s03`、`reviewer-s03-r1`）。
-3. **结束回合**：派发完就把本轮收尾（一句话说明在等谁），**不要紧接着 `wait_agent`**。子智能体完成会自动开新回合，届时再调用回收结果的动作用（`design-ingest`、`check`、`review-ingest`）。
+3. **结束回合**：派发完就把本轮收尾（一句话说明在等谁），**不要紧接着 `wait_agent`**。子智能体完成会自动开新回合，届时再调用回收结果的动作用（`design-ingest`、`check`、`review-ingest`；Designer 裁决用 `review-verify`）。
 4. **中途补信息**：`send_message({ agent, message })` 后同样结束回合。运行中的子智能体在下一步收到；空闲的会被拉起来开新回合。
-5. **修复轮**：有 🔴 或必须修项时 Slice 停在 `verifying`，不等于照着清单改——先按 `docs/module/lead-guide.md` 第 6 节逐条实测核实，再用 `review-verify` 交结论和证据；还有 `confirmed` 的项时插件才写修复任务书，这时用 `send_message` 发给**同一个** Tasker。不要停下来问用户，也不要重新 `subagent` 同名。
+5. **修复轮**：新片有阻塞时 `review-ingest` 只把问题记到 `verifying`，你用 `review-verify`（不带 `verdicts`）让插件消费已收件证据；普通阻塞才开正式修复轮（派**新的** Fixer，`dispatchHint.transport: 'new'`，把 `dispatchMessage` 原样交给 `dispatchHint.tool`），同根争议或冲突转 Designer，证据不足或预算用尽就停。修复后 `check` 失败才续当前 Fixer（`'continue'`，用 `send_message` 发给 `dispatchHint.name`），同一执行者最多退回两次。旧片有 🔴 或必须修项时 Slice 停在 `verifying`，不等于照着清单改——先按 `docs/module/lead-guide.md` 第 6.5 节逐条实测核实，再用 `review-verify` 交结论和证据；还有 `confirmed` 的项时插件才写修复任务书，这时用 `send_message` 发给**同一个** Tasker。不要停下来问用户，也不要重新 `subagent` 同名。
 6. **要打断**：`interrupt_agent`；打断后要它继续做，仍用 `send_message`。
 
 任务书里还写明这一步要遵守的规范，给的都是解析后的绝对路径：
@@ -36,7 +36,7 @@
 
 `docs/coding/standard.md` 是**写代码那一侧**的同一份判据：Tasker 照着写，Reviewer 照着判，Designer 照着写接口边界和性能影响，三边引用同一份文件，不各写一套。
 
-这一份协议只管**内置子智能体**。Designer 或 Reviewer 开着外部 CLI 时，那一步不用 `subagent`、也不用三行消息：派发类动作会额外返回 `externalDispatch`（`cli` 和 `args`），把 `args` 原样交给 `external_agent_run`，它成功返回的 `resultPath` 才是收件用的东西（设计交给 `design-ingest`，审查交给 `review-ingest`）。外部角色不在团队任务板上认领任务，收件成功后由插件以 Lead 身份把这次派发的任务标完成；失败、取消或结果无效都只报错，重派由人明确再调一次派发动作。Tasker、修复轮和下一段始终走内置子智能体。
+这一份协议只管**内置子智能体**。Designer 或 Reviewer 开着外部 CLI 时，那一步不用 `subagent`、也不用三行消息：派发类动作会额外返回 `externalDispatch`（`cli` 和 `args`），把 `args` 原样交给 `external_agent_run`，它成功返回的 `resultPath` 才是收件用的东西（设计交给 `design-ingest`，审查交给 `review-ingest`，Designer 技术裁决交给 `review-verify`）。外部角色不在团队任务板上认领任务，收件成功后由插件以 Lead 身份把这次派发的任务标完成；失败、取消或结果无效都只报错，重派由人明确再调一次派发动作。Tasker、修复轮和下一段始终走内置子智能体。
 
 ## 交接字段与回执（Lead 只认路径和 `sha12`）
 
@@ -59,8 +59,8 @@
 
 ## 名字与生命周期
 
-- 建议命名：`designer-<sliceId 小写>`、`tasker-<sliceId 小写>`、`reviewer-<sliceId 小写>-r<轮次>`。
-- 一个 Slice 只有一个 Tasker，常驻到该片交付；修复轮续用它。
+- 建议命名：`designer-<sliceId 小写>`、`tasker-<sliceId 小写>`、`reviewer-<sliceId 小写>-r<轮次>`；新片正式修复用 `tasker-<段小写>-r<轮次>`（例如 `tasker-s01-r1`、`tasker-s02-b-r1`）。
+- 新片正式修复每次新派一个 Fixer，`check` 失败续当前那个；旧片一个 Tasker 常驻到该片交付，修复轮续用它。
 - `inactive` 不是死亡：`send_message` 会让它开新回合。
 - 对同一角色同一片再派一次 `subagent` 会得到**第二个**子智能体，两边会抢同一工作区。
 - 换了新会话，上一个会话的子智能体不能续用；新派的子智能体读任务书、交付文件和审查结果就能接上，不依赖对话历史。
@@ -81,8 +81,9 @@ Lead 回收后至少抽查一处关键结论的源码，再把证据分成「事
 - 「支持按次选模型」只说明工具声明了这三个参数（实例开了模型选择才会有），**不代表当前会话允许那条路由**：宿主会按会话白名单直接拒绝，原话是 `child LLM route "<provider>/<model>" is not allowed for this Session`。白名单是会话创建时的快照，之后不会追加。
 - 声明值和实际生效的不一致时，以实际生效的为准：报告里如实写模型和档位，不静默降档、也不静默换模型。`dispatchHint` 里「这里声明的是 …」只是把设置里写的 `provider/model` 念一遍，没有点名声明值的那句只讲实例，别替它补一个模型。
 - **审查档位先定基准、再算生效档位**：每档用哪个模型和推理档位由设置里的 `reviewTiers` 决定，`route` 空着就用 reviewer 角色，`effort` 空着就用 reviewer 角色的推理档位。`review-render` 再按统一规则算出这一轮真正生效的档位：实测补丁触及公开接口、头文件或共享布局时在基准档位上升一档且本轮不再下调（high 封顶）；第 2 轮起只审增量且没触及接口时降一档（light 为底），只降一档；其余保持基准。派发核对和 `dispatchHint` 都用生效档位的路由与推理档位，返回和审查记录里同时给 `tier`（生效档位）、`baseTier`（基准档位）和 `tierReason`。同一轮重派沿用记录里的档位，不重新计算、也不换模型；没有 `baseTier`、`tierReason` 的旧审查记录照常重派、收件和出报告。不要固定用某一个模型审查。
+- **续聊不换模型**：`'continue'` 用 `send_message` 续给原执行者，不带模型参数、也不换档位；`list_agents` 里找不到续聊对象时停下说明「这次续聊对象不在了」，由调用方决定下一步，不自行换人、换角色，也不新派。
 - **外部 CLI 只按档位换推理档位**：外部审查的模型仍用 `externalAgents.reviewer.model`；生效档位自己的 `reviewTiers.<档位>.effort` 非空时，`review-render` 把它写进 `externalDispatch.args.effortLevel`，并在运行前像核对模型一样核对它，Lead 改过或删掉都会拒绝启动。推理档位为空时参数里没有这个字段、也不回退内置 reviewer 的推理档位，和以前一样。AntiGravity 不接受 `max`，这一档配置成 `max` 时明确改用 `xhigh` 并在返回文字里写明，其他不支持的取值直接停下说明。
-- **每轮都是新的审查者**：内置按「段 + 轮次」新起名字派发、外部每次换新派发编号，不要用 `send_message` 让上一轮 Reviewer 接着审新一轮；上一轮的结论只经材料包里的上一轮问题表和已关闭问题历史表传过去。同轮未收件时可以重派（内置和外部都支持），沿用原段、原轮次、原材料包和原档位；内置重派会给出一个带派发编号的新子智能体名字（同一 Lead 会话里同名子智能体起不来），看表也记这个名字；外部还会守住本轮首次登记的外部模型，设置里的模型改过就先停下说明；同一轮不能换交付通道（内置与外部互换要重新 check 开新的一轮）。
+- **Reviewer 新派还是续聊**：新片同一段、同会话、同工具、同路由、同档位且不是独立终审时，复审可以续聊（`transport: 'continue'`）；新段、独立终审、不可复用或外部通道一律新派（外部永远新派）。旧片每轮都是新的审查者：内置按「段 + 轮次」新起名字派发、外部每次换新派发编号，不要用 `send_message` 让上一轮 Reviewer 接着审新一轮。上一轮的结论都只经材料包里的上一轮问题表和已关闭问题历史表传过去。同轮未收件时可以重派（内置和外部都支持），沿用原段、原轮次、原材料包和原档位；内置重派会给出一个带派发编号的新子智能体名字（同一 Lead 会话里同名子智能体起不来），看表也记这个名字；外部还会守住本轮首次登记的外部模型，设置里的模型改过就先停下说明；同一轮不能换交付通道（内置与外部互换要重新 check 开新的一轮）。
 - **档位也管规则供给和探索上限**：轻档截侧重要点、给出更小的调用层数与检索次数上限；查不清时 Reviewer 按材料包里的合法退场写 `unverifiable` 交卷，不用为了证明安全全库漫游。
 - **Opus（`claude-opus-5-5`）只审查、不写代码**，也不承担修复；修复和实现用 task 角色。
 - 缺 `subagent` / `send_message` / `list_agents`，或映射的实例不可见时，停下说明原因，不降级。

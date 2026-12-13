@@ -6,6 +6,7 @@ import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { gitEnv } from '../../lib/slice-module/git.js'
+import { readModule, updateModule } from '../../lib/slice-module/store.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -543,6 +544,48 @@ export async function writeReview(filePath, value) {
 }
 
 /**
+ * Build the stored shape of a Slice that really started before the review-convergence protocol: the
+ * design and implementation dispatches, the reviews and the check stay, the new-protocol markers are
+ * absent. Only the fixture is old; the runtime keeps both branches, so `review-verify` still takes the
+ * Lead's verdicts for it.
+ *
+ * Call it once per Slice, right after the Slice really started its work: the old protocol never writes
+ * the markers back, so a second call would only rewrite the same bytes under another revision.
+ * @param world - the test world whose module document is written
+ * @param sliceId - Slice id
+ * @returns the module document the update published
+ */
+export async function makeLegacySlice(world, sliceId) {
+  const before = await readModule(world.moduleDir)
+  const { module } = await updateModule(world.moduleDir, before.revision, (draft) => {
+    const target = (Array.isArray(draft.slices) ? draft.slices : []).find((item) => item?.id === sliceId)
+    if (target === undefined) throw new Error(`makeLegacySlice: 模块里没有 Slice ${sliceId}`)
+    if (target.reviewFlow !== 2) {
+      throw new Error(`makeLegacySlice: ${sliceId} 已经不是刚真实开工的新片，旧片只能构造一次`)
+    }
+    delete target.reviewFlow
+    delete target.activeExecutor
+    return null
+  })
+  return module
+}
+
+/**
+ * Run a test fixture once with its setup-only argument before the test really uses it. macOS pays a
+ * large first-run cost for a freshly written executable; without this the first real query can look
+ * like a timeout, or reach the test before a sleeping stub has written its pid. A fixture that cannot
+ * start, exits non-zero or answers anything fails here instead of being swallowed.
+ * @param script - absolute path of the fixture executable
+ * @param args - arguments that make the fixture exit 0 before doing its real work
+ */
+export async function runFixtureSetup(script, args = ['--setup-only']) {
+  const { stdout, stderr } = await execFileAsync(script, args, { windowsHide: true })
+  if (stdout !== '' || stderr !== '') {
+    throw new Error(`测试替身就绪探针不应有输出：${JSON.stringify({ stdout, stderr })}`)
+  }
+}
+
+/**
  * Put a fake `codegraph` executable first on PATH for the duration of the test. The fake answers
  * `callers -j <symbol>` from a table, so a test can produce a result, a missing symbol or a missing
  * index without installing anything.
@@ -565,8 +608,18 @@ export async function withFakeCodegraph(t, responses = {}) {
   if (process.platform === 'win32') {
     await writeFile(join(dir, 'codegraph.cmd'), `@echo off\r\nnode "${script}" %*\r\n`, 'utf8')
   } else {
-    await writeFile(join(dir, 'codegraph'), `#!/bin/sh\nexec node "${script}" "$@"\n`, 'utf8')
-    await chmod(join(dir, 'codegraph'), 0o755)
+    // The setup probe only runs this wrapper (the first-run cost macOS pays for a new executable);
+    // the real query is still a fresh child process with the product's own 4s timeout.
+    const wrapper = join(dir, 'codegraph')
+    await writeFile(wrapper, [
+      '#!/bin/sh',
+      '# Setup probe: exit 0 without answering anything (see runFixtureSetup).',
+      '[ "$1" = "--setup-only" ] && exit 0',
+      `exec node "${script}" "$@"`,
+      ''
+    ].join('\n'), 'utf8')
+    await chmod(wrapper, 0o755)
+    await runFixtureSetup(wrapper)
   }
   const previous = process.env.PATH ?? ''
   process.env.PATH = `${dir}${delimiter}${previous}`

@@ -15,8 +15,8 @@ import {
 import { detectInterfaceChange, renderIncrementPackage } from '../lib/slice-module/review-pack.js'
 import { callersAreUnknown, decideReviewScope, reviewRender } from '../lib/slice-module/review-actions.js'
 import {
-  commitAll, gitOutput, initRepo, reviewFinding, reviewResult, tempDir, withFakeCodegraph, writeDelivery,
-  writeFileIn, writeReview
+  commitAll, gitOutput, initRepo, makeLegacySlice, reviewFinding, reviewResult, runFixtureSetup, tempDir,
+  withFakeCodegraph, writeDelivery, writeFileIn, writeReview
 } from './helpers/slice-module.js'
 import {
   CONFIG, EXEC, PLUGIN_ROOT, claimTask, completeTask, resultPathOf, setupWorld, startAndConfirm
@@ -48,8 +48,16 @@ async function withSleepingCodegraph(t, { sleepSeconds = 30 } = {}) {
   const dir = await tempDir(t, 'sleep-codegraph-')
   const script = join(dir, 'codegraph')
   const pidFile = join(dir, 'pid')
-  await writeFile(script, `#!/bin/sh\necho $$ > "${pidFile}"\nsleep ${sleepSeconds}\n`, 'utf8')
+  await writeFile(script, [
+    '#!/bin/sh',
+    '# Setup probe: exit 0 before writing the pid (see runFixtureSetup).',
+    '[ "$1" = "--setup-only" ] && exit 0',
+    `echo $$ > "${pidFile}"`,
+    `sleep ${sleepSeconds}`,
+    ''
+  ].join('\n'), 'utf8')
   await chmod(script, 0o755)
+  await runFixtureSetup(script)
   const previous = process.env.PATH ?? ''
   process.env.PATH = `${dir}${delimiter}${previous}`
   t?.after?.(() => {
@@ -1015,6 +1023,9 @@ test('review-render uses the injected lookup and keeps a small increment an incr
     action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir, 'S01')
   }, EXEC)
   assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  // The review round below is an old-protocol one: it states its own verdicts and opens the fix round
+  // from them, so the Slice has to carry the stored shape of a Slice that started before this protocol.
+  await makeLegacySlice(world, 'S01')
 
   const contextOf = (collectCallers) => ({
     exec: EXEC,

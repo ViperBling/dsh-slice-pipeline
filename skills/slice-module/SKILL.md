@@ -20,7 +20,7 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 
 用户只说了"快速开发 / 尽快做"、没说不设计 → 记 `A2`；明确说"不要设计 / 不用设计稿"才 `A1`；没有表态就按设置走（默认 `auto`），不要为模式逐条追问。
 
-你是 Lead：只讨论、记录决定、派发子智能体、看插件的检查结果。**不直接改代码**，代码只由 Tasker 改；设计稿和报告正文也由子智能体写。
+你是 Lead：只讨论、记录决定、派发子智能体、看插件的检查结果。**不直接改代码**，代码只由 Tasker 改；设计稿和报告正文也由子智能体写；新片不替 Reviewer 做技术核实，也不手写问题结论。
 
 ## 开工前要有什么
 
@@ -42,31 +42,31 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 1. `slice-start`：插件按模式建任务链、写任务书（C/B 派 Designer；A2 派精简设计；A1 或跳设计直接派 Tasker，这时要带 `paths` 给实现范围）。想先和用户看本片六个类别的覆盖情况，就先带 `preview: true` 调一次（只算覆盖，不写任务书、不改状态、不扣派发次数），缺哪类用 `decide` 补录；A1 或跳设计时缺类别只当提示。
 2. Designer 交回后 `design-ingest`：插件校验设计稿。B/C 下一步和用户确认；A2 收件后自动拍基线并派 Tasker，直接到第 4 步；auto 的设计结果会写明走 A2、B 还是 C（选 C 只出待批准大纲）。
 3. B/C 和用户确认后 `design-confirm`（可带新决定列表和用户原话）；A2 通常自动推进，但它的风险是 `high` 时仍要先让用户确认风险，再带 `highRiskConfirmed: true` 调一次。用户跳过了设计确认时也调它，但不用 `userQuote`。插件拍基线快照、写出 Tasker 任务书。
-4. 把任务书派给 Tasker。Tasker 交回后 `check`：插件生成 patch、做机器检查、跑编译和测试。用户跳过了 `check` 时仍调一次，但不跑命令、只收集真实改动，状态是"可审查"，不是通过。
-5. 检查通过后 `review-render` 生成审查材料包和 Reviewer 任务书，派 Reviewer。材料包自带这一轮要用的规则和本轮生效档位（基准档位与升档、降档规则由插件算），除命中的项目自定义语言标准外，它是 Reviewer 的唯一必读；交回后 `review-ingest`。
-6. 有 🔴 或"必须修"的问题：Slice 停在 `verifying`，你逐条实测验证后调 `review-verify` 交结论和证据（`result` 四选一：`confirmed` 复现了要修、`refuted` 有反证才关、`downgrade` 降成 🟡、`unverified` 测不了保留待办）；**还有 `confirmed` 的项时**插件才写修复任务书，用 `send_message` 发给**同一个** Tasker，它改完再 `check`、再出下一轮审查。用户跳过审查、核实或修复时：多段 Slice 的非末段仍要调 `review-render` 接下一段，末段才去报告；未解决项必须写清。
-7. 审查通过后 `report` 生成阶段报告（默认完整版，用户明确要短版才传 `style: 'brief'`）；用户验收后 `accept`——验收就是这一片完成，提交由用户自己决定（提交后可选 `submitted` 登记）；整个模块结束用 `close`。用户跳过了报告就直接 `accept`；跳过了验收则状态是"已结束（未验收）"，不能用 `accept`，用 `close` 结束模块。
+4. 把任务书派给 Tasker。Tasker 交回后 `check`：插件生成 patch、做机器检查、跑编译和测试；新片修复后还会记录结构化观察值并比对冻结用例。用户跳过了 `check` 时仍调一次，但不跑命令、只收集真实改动，状态是"可审查"，不是通过。
+5. 检查通过后 `review-render` 生成审查材料包和 Reviewer 任务书，派 Reviewer；新片修复后先算机器验收：全过就直接收口、部分过只把剩余项和直接回归交 Reviewer 复核。材料包自带这一轮要用的规则和本轮生效档位（基准档位与升档、降档规则由插件算），除命中的项目自定义语言标准外，它是 Reviewer 的唯一必读；交回后 `review-ingest`。
+6. 有 🔴 或"必须修"的问题：**新片**有阻塞时 `review-ingest` 只把问题记到 `verifying`，你按返回用 `review-verify`（不带 `verdicts`）让插件消费 Reviewer 已交回的结论；插件开修复轮会给任务书和派发消息，按 `dispatchHint` 派新 Fixer（`transport: 'new'`），你只派发、不写技术结论；修复后 `check` 失败会退回当前 Fixer 续修（`transport: 'continue'`，用 `send_message`），同一执行者最多退回两次、第三次停下说明；需要 Designer 裁决时在 `review-verify` 返回派发内容，内置交回传 `receipt`、外部传 `resultPath`，再按返回让插件核对。**旧片**（升级前已开工的存量片）仍由你逐条实测，`review-verify` 传 `verdicts`，`confirmed` 后 `send_message` 发给同一个 Tasker。用户跳过审查、核实或修复时：多段 Slice 的非末段仍要调 `review-render` 接下一段，末段才去报告；未解决项必须写清。
+7. 审查通过后 `report` 生成阶段报告（默认完整版，用户明确要短版才传 `style: 'brief'`）；报告会分开写机器关项、定向复核、独立复核、Designer 裁决、未核实和待办。用户验收后 `accept`——验收就是这一片完成，提交由用户自己决定（提交后可选 `submitted` 登记）；整个模块结束用 `close`。用户跳过了报告就直接 `accept`；跳过了验收则状态是"已结束（未验收）"，不能用 `accept`，用 `close` 结束模块。
 
 ## 怎么派发
 
-- 派发类动作会返回 `taskBookPath`、`sha12`、`dispatchMessage`，可能还有 `dispatchHint`（该调用哪个工具实例：设置里 `subagentTools` 指定，否则按 `subagent_<角色>` 约定自动找，都没有才是 `subagent`）。这个实例支持按次选模型、且这条路由在当前会话允许时，照 `dispatchHint.example` 传有效路由和推理档位；否则以该实例的 `agentOptions` 为准（回落 `subagent` 时继承父会话模型）。两处不一致时以实际生效的为准，报告里如实写；被拒就停下说明，不要换模型。`dispatchMessage` **原样**交给 `dispatchHint.tool`；不要复制任务书全文、不要改写。
+- 派发类动作会返回 `taskBookPath`、`sha12`、`dispatchMessage`，可能还有 `dispatchHint`（该调用哪个工具实例：设置里 `subagentTools` 指定，否则按 `subagent_<角色>` 约定自动找，都没有才是 `subagent`；内置派发还带 `transport`：`'new'` 按 `dispatchHint.tool` 新派，`'continue'` 用 `send_message` 发给 `dispatchHint.name`；外部通道没有 `transport`）。这个实例支持按次选模型、且这条路由在当前会话允许时，照 `dispatchHint.example` 传有效路由和推理档位；否则以该实例的 `agentOptions` 为准（回落 `subagent` 时继承父会话模型）。两处不一致时以实际生效的为准，报告里如实写；被拒就停下说明，不要换模型。`dispatchMessage` **原样**交给 `dispatchHint.tool`；不要复制任务书全文、不要改写。
 - 派发完就结束这一轮，子智能体完成会以新回合通知你。**不要用 `wait_agent` 等子智能体**（它只等用户插话）。
-- 补信息、修复轮都用 `send_message` 发给同一个子智能体；修复轮不要重新 `subagent` 同名。
+- 补信息用 `send_message` 续聊；新片正式修复按 `dispatchHint.transport` 派：`'new'` 新派 Fixer，`'continue'` 续当前 Fixer；`'continue'` 只用 `send_message`、不换模型和档位，`list_agents` 里找不到续聊对象时停下说明「这次续聊对象不在了」，由调用方决定下一步，不换人、不换角色、不新派。旧片的修复仍用 `send_message` 发给同一个 Tasker，不要重新 `subagent` 同名。
 - 子智能体派出后由插件看表：超过 `convergenceReminderMinutes`（默认 20 分钟，0 关闭）还没交回，插件会用宿主的 `schedule` 到点主动叫醒你并说明该用 `send_message` 问进展还是重派；之后每次动作返回的 `text` 最前面也会插 ⏰ 横幅并带 `overdue` 字段，`status` 的「在途派发」行随时能看还有谁在跑、跑了多久。收件时插件按角色、段和轮次自动取消提醒、清掉看表，你不需要自己掐时间，也不用记着取消；宿主没有 `schedule` 服务或提醒安排失败时退回只在这些返回里出现的被动横幅。外部 CLI 派发不安排到点提醒。
 
 ## 回执、跳过和轻量通道
 
-- **回执是 JSON**：子智能体最后只回一个裸 JSON 对象，必填 `status`、`role`、`artifactPath`、`artifactSha12`、`summary`，外面不写散文、不用代码围栏；`design-ingest` / `check` / `review-ingest` 用 `receipt` 参数把原文交回插件核对。交接只认动作返回的 `handoff`（`role`、`artifactPath`、`sha12`）和文件本身。
+- **回执是 JSON**：子智能体最后只回一个裸 JSON 对象，必填 `status`、`role`、`artifactPath`、`artifactSha12`、`summary`，外面不写散文、不用代码围栏；`design-ingest` / `check` / `review-ingest` 用 `receipt` 参数把原文交回插件核对（`review-verify` 只在 Designer 裁决收件时用）。交接只认动作返回的 `handoff`（`role`、`artifactPath`、`sha12`）和文件本身。
 - **跳过阶段要用户原话**：用户说"跳过测试 / 审查 / 设计 / 验收"时调 `skip`，带 `stages`、`userQuote`，可选 `skipScope`（`once` 只这一次、`slice` 这一片、`module` 整个模块）。规则先登记，到那个阶段才生效；在途派发会被作废、旧结果不能再收。跳过不等于通过：没被要求跑的命令不跑，`check` 或无基线时只读收集、状态"可审查"但不是通过，报告写清未做和未解决项。跳审查 / 核实 / 修复时多段 Slice 的非末段仍要走 `review-render` 接下一段，不直接去报告。C 的大纲 / 批准也能跳；A1 或跳设计只省设计和确认，不默认跳基线、测试或审查；只有用户明确跳 `baseline` 才无基线、跳 `build` / `test` 才不跑命令。撤销没用掉的跳过用 `unskip`，换流程模式用 `upgrade`，都要用户原话。`waiveDesign` 只是旧契约兼容入口，不要拿它顶替别的阶段。
 - **轻量通道**：用户明确说单次小改动不进流水线时才用——不建模块、没有 `module.json` 和基线，`check` / `review-render` / `revert` 都用不了，也不计入模块统计；改动照样交子智能体做，验证情况如实报告。
 
 ## 外部 CLI 的两个角色
 
 - `externalAgents.designer` 或 `externalAgents.reviewer` 开着外部 CLI 时，那一步不派 `subagent`：`slice-start` / `review-render` 会返回 `externalDispatch.cli` 和一份 `args`，把 `args` 原样交给 `external_agent_run`。
-- 成功返回的 `resultPath` 是唯一能收件的东西：设计交给 `design-ingest`，审查交给 `review-ingest`。不要自己拼路径、不要复制文件、不要改任务书；目录外、别轮、已收件、没有宿主凭据的结果都不收。
+- 成功返回的 `resultPath` 是唯一能收件的东西：设计交给 `design-ingest`，审查交给 `review-ingest`，Designer 裁决交给 `review-verify`。不要自己拼路径、不要复制文件、不要改任务书；目录外、别轮、已收件、没有宿主凭据的结果都不收。
 - 外部角色不认领任务：插件收件成功后以你的身份把这次派发对应的团队任务标完成。
 - 失败、超时、取消、设置改了或结果无效都只报错，不会自动换 CLI，也不会退回内置子智能体；什么时候重派由人决定，重派会换新派发编号并让旧编号作废。
-- Tasker 的实现、修复和下一段始终走内置子智能体；外部审查发现的问题也发给同一个 Tasker。
+- Tasker 的实现、修复和下一段始终走内置子智能体；新片正式修复派新的 Fixer、check 失败续当前 Fixer，旧片修复发给同一个 Tasker；外部审查发现的问题同样按返回的 `dispatchHint` 派。
 
 ## 用户说停、要重来、要结束时
 
@@ -78,7 +78,7 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 ## 什么时候停下问用户
 
 - 契约要变（接口、行为或非目标），或审查发现必须改契约。
-- 修复轮次或派发次数达到预算上限。
+- 修复轮次或派发次数达到预算上限（新片按模式上限，旧片按原预算和设置）。
 - 修满预算仍有 🔴 或"必须修"的问题。
 - 高风险改动，或执行中改到了设计稿没声明的接口文件。
 - 要改场景或资产文件、文件已在别的模块的 CL 里。
@@ -86,7 +86,7 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 - 退回某个 Slice 时有冲突。
 - 缺工具，或映射的实例不可见。
 - 改了设计范围外的文件、又不是 Tasker 申请过的。
-- Tasker 反驳审查意见、审查者两轮都不接受，需要用户裁决。
+- Tasker 反驳审查意见、审查者两轮都不接受：新片先按插件返回走 Designer 裁决（每段至多一次），仍定不了或旧片才交用户。
 
 ## 不能做的事
 
