@@ -148,7 +148,7 @@
 
 ### `review-render`
 
-- 什么时候调：`check` 通过后，要派 Reviewer 时；第 2 轮起可传 `full: true` 强制全量复审；上一轮审查、核实或修复被用户跳过、这一片还有下一段时，也用它接下一段实施（不会重新派 Reviewer 审这一段，也不会把未解决项当成通过）。
+- 什么时候调：`check` 通过后，要派 Reviewer 时；第 2 轮起可传 `full: true` 强制全量复审；上一轮审查、核实或修复被用户跳过、这一片还有下一段时，也用它接下一段实施（不会重新派 Reviewer 审这一段，也不会把未解决项当成通过）。恢复段完成核实和必要复核后也在这里显式继续下一段，但只有用户明确要求继续时才调。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`；可选 `full`（布尔）。
 - 返回什么：审查材料包路径、`taskBookPath`、`sha12`、`handoff`（`role` 是 `reviewer`，指向本轮任务书）、`codeReview`（`{ reviewPath }`，内置 Reviewer 要写的审查结果文件）、`dispatchMessage`、`dispatchHint`、`resultPath`、本轮生效档位 `tier`、基准档位 `baseTier`、定档理由 `tierReason`、`convergenceReminderMinutes`、审查范围（全量还是只看增量）和原因；`dispatchHint` 的工具按 `subagent_reviewer` 约定自动找（设置里 `subagentTools.reviewer` 可覆盖，都没有才是 `subagent`）；它里面的模型和推理档位来自插件设置里该档位的配置，`route` / `effort` 留空时才跟 reviewer 角色，这一档的路由同时用于返回文字里的摘要和 `dispatchHint`，两处说的是同一个模型。那个工具实例支持按次选模型、且这条路由在当前会话允许时，就把有效路由和推理档位作为参数传下去；否则以该实例的 `agentOptions` 为准（回落普通 `subagent` 时继承父会话模型）。被拒时停下说明，让用户去 profile 的 `subagent-model-selection-settings.config.allowedModels` 确认这条路由或新开一个会话，不要换成别的模型。Reviewer 开着外部 CLI 时改给 `externalDispatch`（`cli` 和 `args`）、`codeReview` 是 `null`，把 `args` 原样交给 `external_agent_run`，返回的 `resultPath` 再交给 `review-ingest`。外部审查用完整模型 id，不传内置的推理档位和分档模型。任务书里必读只有审查材料包；用户设定的审查标准（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就标注「缺失，请报告这个路径」，让 Reviewer 报给你）、代码编写标准 `docs/coding/standard.md`、共用审查规则全文和侧重文件原文都列成按需查阅的绝对路径，只在材料包确实答不了某个具体问题时才打开。派出（含重派）时会在 Slice 上写一条按 `part` 加 `round` 认人的 Reviewer 看表并安排到点提醒（外部 CLI 派发不安排），交回后由 `review-ingest` 清掉这条并取消提醒，超时提醒见 `docs/shared/agent-dispatch.md` 的「催促提醒」一节。
 - 生效档位怎么算：以 Designer 给的基准档位（`design.reviewTier`，没写就取侧重文件的默认档位）为起点，按顺序套三条规则：实测补丁触及公开接口、头文件或共享布局时升一档且本轮不再下调（high 封顶，所有语言一致，第 1 轮也算；公开头文件只改路径、内容不变的纯改名同样算触及接口）；第 2 轮起只审增量、没有升级成全量且没有触及接口时降一档（light 为底），只降一档；其余保持基准档位。全量轮也会对整段补丁做一次接口判断（线性扫描），所以首轮也能升档。`tier` 记生效档位，`baseTier` 记基准档位，`tierReason` 是一句给人看的理由；老审查记录没有 `baseTier` / `tierReason` 时按 `tier` 当基准、理由为空照常读。
@@ -184,12 +184,21 @@
 
 - 什么时候调：`review-ingest` 把 Slice 置成 `verifying` 并给了核实清单之后，Lead 逐条实测完就调它交回结论。
 - 必填参数：`moduleDir`（或 `module`）、`sliceId`、`verdicts`（`[{ id, result, evidence }]`；`id` 是核实清单里的问题编号；`result` 四选一——`confirmed` 复现了、确实要修；`refuted` 有反证、确实不成立，才关掉；`downgrade` 能复现但后果不严重、降成 🟡 且不再是阻塞项；`unverified` 测不了或条件不足、无法证明也无法否证，问题保留、记进模块待办并在报告里明示；`evidence` 必填且不能是空串，写实际跑的命令和输出，或者代码位置）。
-- 核对什么：Slice 必须停在 `verifying`；`verdicts` 必须正好覆盖这一轮的核实清单——缺一条、多一条、编号重复都直接报错，一条结论都不记。已经交出结论的项不用再交一次，只需给还没有结论的那几条（全都有结论时不传 `verdicts` 也能调）。
+- 核对什么：Slice 必须停在 `verifying`；`verdicts` 必须正好覆盖这一轮的核实清单——缺一条、多一条、编号重复都直接报错，一条结论都不记。已经交出结论的项不用再交一次，只需给还没有结论的那几条（全都有结论时不传 `verdicts` 也能调）。黄色必须修不会再被普通黄色自动待办规则提前关闭；旧清单里只有能由编号、段、发现轮和关闭时间证明属于这次误自动关闭的红色或必须修项才重开；较早轮次的结论不顶替本轮结论，本轮已有合法结论的项不要求重交，残缺或非法结论按记录有歧义拒绝。用户明确转待办或否决的结局不改；旧轮 `fix` 只保留用户曾要求修复的记录，不阻止有确凿自动关闭证据的问题重新核实。重开后的有效结论会同步处理原自动待办：确认要修或驳回的条目移出当前待办并保留处理历史，降级或未核实只保留一条最新待办。
 - 落结论前先确认工作区还是被审的那一版：插件再比一次工作区，和最后一次 `check` 对不上就拒绝这次核实，并当场作废这一轮的审查记录和核实清单（这一轮的问题一并关掉，结论记 `invalidated`），状态按最后一次 `check` 的来源回到 `implementing`（那次 `check` 来自修复轮则回 `fixing`）。重检路径写在报错里：让 Tasker 把改动重新交回来 → `check` → `review-render` 开新的一轮，不要拿旧清单交结论。
 - 预算不够不丢结论：结论先写进问题记录，再去看派发额度。额度不够时结论照样留着，只把待核实清单收窄——`verify.issueIds` 清空并标 `pendingDispatch`，Slice 停在预算停下；用户同意加次数后用 `resolve` 回到 `verifying`，再调一次 `review-verify` 就只用补还没结论的项，已经交过的不会再问一遍。已经关掉的问题不会被后来的结论改写：用户判 `backlog` 或 `user-rejected` 关掉的那条，即使本轮的结论是 `refuted` 也不会变成 `refuted-by-verify`，它保留用户给的结局。`unverified` 是保留不是驳回：问题保持未结束、进模块待办，不能当成通过，也不能拿「复现不了」当证伪。
 - 返回什么：每条结论的结局和还剩几条要修；还有 `confirmed` 的项时当场开修复轮——扣一次派发次数、写修复清单和修复任务书，给 `findingsPath`、`findingsSha12`（这轮修复清单和它的指纹）、`implPath`（Tasker 应该写的交付文件）、`taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint` 和 `handoff`（`role` 是 `tasker`、指向修复任务书），Slice 置为 `fixing`；没有 `confirmed` 的项时（驳回、降级或未核实）这一轮算过，Slice 进 `reviewed`，`handoff` 是 `reviewer`、指向这一轮的审查结果文件。这一段后面还有下一段时，返回的是下一段的实现任务书和派发消息。开了修复轮（或交出下一段）就是又真的派给 Tasker 一次，会写一条新的 Tasker 看表并安排到点提醒，超时提醒见 `docs/shared/agent-dispatch.md` 的「催促提醒」一节。
 - 停下：修满轮次（`fix-limit`）只在每条阻塞项都有本轮结论之后才判定，预算不足也先留住结论再停；两种情况都不开修复轮，等用户决定。
-- 下一步：开了修复轮就把 `dispatchMessage` 原样发给同一个 Tasker，交回后 `check`、再 `review-render`；进 `reviewed` 就调用 `report`；还有下一段就按 `dispatchHint` 派下一次实现。
+- 下一步：开了修复轮就把 `dispatchMessage` 原样发给同一个 Tasker，交回后 `check`、再 `review-render`；进 `reviewed` 就调用 `report`；还有下一段就按 `dispatchHint` 派下一次实现。恢复段的补办不一样：核实和必要复核完成后先停在该段，用户明确要求继续时才用 `review-render` 衔接下一段，不会在这一步自动派发。
+
+### `review-recover`
+
+- 什么时候调：多段 Slice 的上一段跳过 `verify`，插件已经进入相邻下一段的 `implementing`，用户又明确要求返回补做核实。`userQuote` 必须写明当前段尚未开始实施、相关 Tasker 已停手。只能返回相邻上一段，不能指定任意目标段、问题编号、路径或强制开关。
+- 什么情况下拒绝：当前段已有有效交付（包括还没收但可识别的交付）、在途或已有检查、审查记录，或者段与轮的旧记录无法唯一证明相邻关系时直接拒绝；还有生效的跳过规则时也拒绝，先按用户授权 `unskip`。拒绝时不改模块状态，也不取消提醒。
+- 工作区没再变过：恢复上一段原来的待核实清单，状态回到 `verifying`，下一步用 `review-verify` 交结论。旧记录中只有能由编号、段、发现轮、关闭时间和自动待办写入记录共同证明是插件误关的红色或必须修项才重开；普通黄色、用户明确转待办或否决的结局不改。恢复后又发现工作区已变时，旧核实结论和旧轮次作废，但恢复编号保留，插件生成独立恢复任务书并转到可交付的重检状态，不会回到没有新凭据的普通实现状态。
+- 工作区已经手工修过：状态回到上一段的 `implementing`，插件另写一份独立的恢复任务书。写这一段的新交付 JSON 时，顶层 `recoveryId` 必须填动作返回的恢复编号，再带 `resultPath` 和这次相同的 `userQuote` 调 `check`，然后正常 `review-render`、收新审查并核实。Tasker 交付则必须在回执里带这份恢复任务书的指纹；缺指纹的旧回执不收。旧交付即使换路径、只改格式，或被撤回派发换了说法，也不能冒充新交付；用户原话或“现在不复现”不能代替构建、测试、交付、快照检查和必要复核，也不能据此把旧问题判成已修或驳回。恢复要求的这一轮审查不能再用后来登记的 `review` / `recheck` 跳过规则省掉。
+- 保留什么：基线、检查和审查历史、问题身份与旧结论、后续段定义、已用额度都保留；只清掉被撤回派发的看表、对应提醒和现役收件资格，任务书及历史文件不删。提醒取消失败会在返回里明示，不回滚已经完成的恢复。这个动作不改工作区，不调用 `revert` 或 `replan`。
+- 返回什么：`fromPart`（撤回的当前段）、`recoveredPart`（返回的上一段）、关联审查 `round`、当前 `status` 和 `next`；需要新交付时还有 `recoveryId`、独立恢复任务书 `taskBookPath` 和它的 `sha12`。`handoff` 为 `null`，不派下一段。恢复形成的待续记录绑定当时的检查编号、快照提交和审查轮，而且该轮必须已经收件并与当前检查同版本；读取既有标记时会重新计算当前授权，不直接信任已保存的 ready 字段。此后又重检出另一版本时，旧待续会撤下，必须先完成新版本审查。恢复段还没有同版本的有效审查时，预算停下不会消费跳过修复，需先给 Reviewer 加额度。`resolve` 晚些时候创建的核实清单也能按相同的段、轮和实际跳过事件恢复，不要求清单与审查收件同刻。用户明确要求继续时再调 `review-render`，这时才生成下一段的新任务书并计数。
 
 ### `resolve`
 
