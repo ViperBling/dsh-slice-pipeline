@@ -11,6 +11,7 @@ function fakeContext() {
   const registered = []
   const injected = []
   const routes = []
+  const fetchRoutes = []
   const ctx = {
     skills: {
       registerProvider(create) {
@@ -35,6 +36,22 @@ function fakeContext() {
         })
         return
       }
+      if (services[0] === 'connection') {
+        callback({
+          get: () => undefined,
+          logger: { warn() {} },
+          connection: {
+            fetch: {
+              register(route) {
+                fetchRoutes.push(route)
+                return () => {}
+              }
+            }
+          },
+          effect(create) { create() }
+        })
+        return
+      }
       if (services[0] === 'webServer') {
         callback({
           get: () => undefined,
@@ -51,7 +68,7 @@ function fakeContext() {
     },
     logger: { warn() {} }
   }
-  return { ctx, registered, injected, routes }
+  return { ctx, registered, injected, routes, fetchRoutes }
 }
 
 test('apply registers the module tool and the external agent tool', async () => {
@@ -85,6 +102,23 @@ test('apply serves the external CLI discovery route next to the legacy model rou
   for (const route of routes) {
     assert.equal(route.kind, 'exact')
     assert.equal(typeof route.handler, 'function')
+  }
+})
+
+test('apply registers the two statistics queries on the protected channel', async () => {
+  const { apply } = await import('../lib/index.js')
+  const { ctx, fetchRoutes } = fakeContext()
+
+  await apply(ctx, {})
+
+  assert.deepEqual(fetchRoutes.map((route) => route.path), [
+    '/api/slice-metrics.list-modules',
+    '/api/slice-metrics.module-detail'
+  ])
+  for (const route of fetchRoutes) {
+    assert.deepEqual(route.methods, ['POST'])
+    assert.equal(route.requestBody, 'buffered')
+    assert.equal(typeof route.fetch, 'function')
   }
 })
 

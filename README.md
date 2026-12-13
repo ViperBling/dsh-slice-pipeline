@@ -111,7 +111,14 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 ### 设置入口
 
 - **dsh-tui**：`/settings` → **Slice Pipeline**，按模块分页。
-- **Desktop / Web**：**设置 → 插件 → Slice Pipeline**。
+- **Desktop / Web**：**设置 → Slice Pipeline**，与插件通用设置是同级入口。原来的「设置 → 插件 → Slice Pipeline」页签已经去掉，不会出现两个入口。
+
+### 开发统计入口
+
+- **左侧导航「开发统计」**：在主区域打开统计页，查看当前工作区里已有模块的开发时间、检查、返工与材料。
+- **工作区右键或「···」菜单 →「查看开发统计」**：打开同一个页面，并直接选中被点击的工作区。
+
+统计页只读模块自己已经记下的记录和材料大小：不扫会话日志、不补写历史记录、不读材料正文来测大小。缺数据的数字显示「—」，只能算出部分的合计标「部分数据」；没有模块和读不出来是两种不同的提示。切换同一工作区里的会话不会改变已选工作区、模块和统计范围。设置入口和两个统计入口都不依赖订阅插件。
 
 ### 生效方式
 
@@ -156,8 +163,8 @@ dsh-slice-pipeline/
 ├─ cordis.patch.yml
 ├─ README.md / LICENSE
 ├─ lib/
-│  ├─ index.js              # host 入口：Skill provider、slice_module 与 external_agent_run、三条 claude-* 路由、tui 设置
-│  ├─ client.js             # Desktop / Web 设置页 + BetterSidebar 进度 tab
+│  ├─ index.js              # host 入口：Skill provider、slice_module 与 external_agent_run、三条 claude-* 路由、统计查询路由、tui 设置
+│  ├─ client.js             # Desktop / Web 设置页 + 开发统计页 + BetterSidebar 进度 tab
 │  ├─ config.js             # 配置 schema、模块定义、默认值和解析小工具
 │  ├─ paths.js              # 文档路径解析
 │  ├─ inject.js             # Skill 正文注入：配置摘要和模块文档路径
@@ -170,6 +177,7 @@ dsh-slice-pipeline/
 │  ├─ antigravity-model-map.js    # 模型族 / 推理档位归纳（host、tui、设置页共用）
 │  ├─ claude-sdk.js         # Claude Agent SDK 惰性安装与只读 one-shot runner
 │  ├─ tool-schema.js        # 参数 / 输出 schema 方言转换
+│  ├─ slice-metrics/        # 开发统计：两条只读查询路由、工作区归属核对、历史统计
 │  └─ slice-module/         # 模块工具本体
 │     ├─ tool.js            #   slice_module 工具定义、动作表和参数校验
 │     ├─ module-actions.js  #   init / status / decide / outline-ingest / outline-approve
