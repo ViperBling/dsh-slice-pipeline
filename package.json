@@ -10,7 +10,7 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "test": "node --test --test-timeout=120000 \"test/**/*.test.js\"",
+    "test": "node --test --test-concurrency=2 --test-timeout=120000 \"test/**/*.test.js\"",
     "test:fast": "node --test test/package.test.js test/docs.test.js test/skills-files.test.js test/skills.test.js test/host-register.test.js test/tool-schema.test.js test/config.test.js test/inject.test.js test/paths.test.js test/slice-module-config.test.js test/slice-module-tool.test.js"
   },
   "files": [

@@ -12,7 +12,7 @@
 
 | 用途 | 命令 |
 | :--- | :--- |
-| 全量测试 | `npm test`（= `node --test --test-timeout=120000 "test/**/*.test.js"`；全量跑完所有 `test/**/*.test.js`，通过 / 失败 / 跳过以实跑结果为准，耗时随机器负载波动；单条用例超过 120 秒算失败） |
+| 全量测试 | `npm test`（= `node --test --test-concurrency=2 --test-timeout=120000 "test/**/*.test.js"`；全量跑完所有 `test/**/*.test.js`，同一时间最多跑 2 个测试文件，通过 / 失败 / 跳过以实跑结果为准，耗时随机器负载波动；单条用例超过 120 秒算失败） |
 | 快测 | `npm run test:fast`（门禁加骨架里最快的那批构成的快速子集，用来小步自检；比全量快得多，耗时随机器负载波动） |
 | 单文件测试 | `node --test test/config.test.js` |
 | 开发机加载插件 | `dsh plugin --profile refactor add <本目录>`，之后完整重启 Desktop / dsh-tui |

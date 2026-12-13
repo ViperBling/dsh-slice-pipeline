@@ -26,7 +26,7 @@ const FAST_FILES = [
 test('package metadata', () => {
   assert.equal(pkg.version, '0.16.0')
   assert.match(pkg.description, /3 个 Skill/)
-  assert.equal(pkg.scripts?.test, 'node --test --test-timeout=120000 "test/**/*.test.js"')
+  assert.equal(pkg.scripts?.test, 'node --test --test-concurrency=2 --test-timeout=120000 "test/**/*.test.js"')
   const fastPrefix = 'node --test '
   const fast = pkg.scripts?.['test:fast'] ?? ''
   assert.ok(fast.startsWith(fastPrefix), `test:fast must be a node --test run: ${fast}`)
