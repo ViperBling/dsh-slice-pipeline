@@ -48,7 +48,10 @@ const FULL_CONFIG = {
   plainWords: [...DEFAULT_PLAIN_WORDS]
 }
 
-function makeTool({ teams, tools, config = FULL_CONFIG, clock = null, schedule = undefined } = {}) {
+function makeTool({
+  teams, tools, config = FULL_CONFIG, clock = null, schedule = undefined, deliveryPilot = false,
+  submissionIdentity = undefined
+} = {}) {
   return toCanonicalDefinition(createSliceModuleTool({
     pluginRoot: PLUGIN_ROOT,
     getConfig: () => config,
@@ -57,7 +60,9 @@ function makeTool({ teams, tools, config = FULL_CONFIG, clock = null, schedule =
     // A host without a scheduler is the shipped default of these tests; the reminder tests hand one in.
     getSchedule: () => schedule,
     // The clock a test can move: every watch and every reminder reads this one value.
-    now: typeof clock === 'function' ? clock : () => '2026-02-03T04:05:06.000Z'
+    now: typeof clock === 'function' ? clock : () => '2026-02-03T04:05:06.000Z',
+    deliveryPilot,
+    submissionIdentity
   }).definition)
 }
 
@@ -88,6 +93,18 @@ async function exists(target) {
 
 function resultPathOf(moduleDir) {
   return join(moduleDir, 'S01', 'results', 'S01-impl.json')
+}
+
+/** The bare JSON answer a child hands back for one artifact file: the receipt the Lead forwards. */
+async function receiptOf(artifactPath, { role = 'reviewer', summary = '这一步做完了' } = {}) {
+  const bytes = await readFile(artifactPath)
+  return {
+    status: 'ok',
+    role,
+    artifactPath,
+    artifactSha12: createHash('sha256').update(bytes).digest('hex').slice(0, 12),
+    summary
+  }
 }
 
 /** The reminder id the module document keeps for its first Slice, or undefined when it has none. */
@@ -192,7 +209,8 @@ async function writeNeighbourModule(dir, { workspaceRoot, sliceId = 'S03', statu
 
 /** A repository with one source file, plus an initialised module and an approved two-slice outline. */
 async function setupModule(t, {
-  config = FULL_CONFIG, teams = null, tools = null, neighbour = null, clock = null, schedule = undefined
+  config = FULL_CONFIG, teams = null, tools = null, neighbour = null, clock = null, schedule = undefined,
+  workflow = null, deliveryPilot = false, commands = [], submissionIdentity = undefined
 } = {}) {
   const root = await tempDir(t)
   const repo = await initRepo(join(root, 'repo'))
@@ -210,15 +228,21 @@ async function setupModule(t, {
     tools: tools === null ? fakeTools() : tools,
     config: effective,
     clock,
-    schedule
+    schedule,
+    deliveryPilot,
+    submissionIdentity
   })
   await tool.execute(initParams(moduleDir, repo, {
-    workspaces: [{ name: 'main', vcs: 'git', root: repo, build: [], tests: [] }]
+    ...(workflow === null ? {} : { workflow }),
+    workspaces: [{ name: 'main', vcs: 'git', root: repo, build: [], tests: commands }]
   }), EXEC)
-  const outlinePath = join(moduleDir, 'outline.json')
-  await writeFile(outlinePath, JSON.stringify({ slices: outlineSlices() }), 'utf8')
-  await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath }, EXEC)
-  await tool.execute({ action: 'outline-approve', moduleDir, userQuote: '大纲可以' }, EXEC)
+  // A direct mode builds its own approved outline and its one Slice; every other mode needs the outline.
+  if (workflow !== 'A1') {
+    const outlinePath = join(moduleDir, 'outline.json')
+    await writeFile(outlinePath, JSON.stringify({ slices: outlineSlices() }), 'utf8')
+    await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath }, EXEC)
+    await tool.execute({ action: 'outline-approve', moduleDir, userQuote: '大纲可以' }, EXEC)
+  }
   return { root, repo, moduleDir, tool, board, config: effective, schedule }
 }
 
@@ -1658,4 +1682,120 @@ test('a re-check that voids an open review also drops its reminder', async (t) =
   assert.equal(stored.slices[0].dispatchWatch, undefined)
   assert.deepEqual(fake.activeIds(), [])
   assert.deepEqual(reminderDeletesOf(fake).at(-1), { id: reviewerId, action: 'delete' })
+})
+
+test('a delivery Slice refuses the acceptance once the checked tree moved', async (t) => {
+  // The regression this keeps: the acceptance of a delivery is the one write a person may not take back,
+  // so it has to compare the work tree with the frozen candidate again instead of trusting the report.
+  const world = await setupModule(t, {
+    deliveryPilot: true,
+    workflow: 'A1',
+    commands: [{ name: 'unit', command: 'node -e "process.exit(0)"', timeoutMinutes: 30 }],
+    // The host that saw the hand-over names the Reviewer; without it the round registers no reviewed
+    // candidate at all (that gap has its own test below).
+    submissionIdentity: () => 'reviewer'
+  })
+  const started = await world.tool.execute({
+    action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01', paths: ['src/'], userQuote: '开始做这一片'
+  }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  await writeFileIn(world.repo, 'src/logic.cpp', 'int Compute(int value) { return value + 2; }\n')
+  await writeDelivery(resultPathOf(world.moduleDir), { filesTouched: ['src/logic.cpp'] })
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  await writeReview(rendered.resultPath, reviewResult({ checklistSize: rendered.checklistSize }))
+  const ingested = await world.tool.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath,
+    receipt: await receiptOf(rendered.resultPath)
+  }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  if ((await readModule(world.moduleDir)).slices[0].status === 'verifying') {
+    const verified = await world.tool.execute({ action: 'review-verify', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+    assert.equal(verified.ok, true, verified.text ?? verified.reason)
+  }
+  const reported = await world.tool.execute({ action: 'report', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(reported.ok, true, reported.text ?? reported.reason)
+  assert.equal((await readModule(world.moduleDir)).slices[0].status, 'delivered')
+
+  // The source moves after the report: the thing the user would accept is not on disk any more.
+  await writeFileIn(world.repo, 'src/logic.cpp', 'int Compute(int value) { return value + 3; }\n')
+  const accepted = await world.tool.execute({
+    action: 'accept', moduleDir: world.moduleDir, sliceId: 'S01', userQuote: '验收通过'
+  }, EXEC)
+  assert.equal(accepted.ok, false)
+  assert.ok(accepted.gaps.some((gap) => gap.includes('工作区又变了')), JSON.stringify(accepted.gaps))
+  const after = await readModule(world.moduleDir)
+  assert.equal(after.slices[0].status, 'delivered')
+  assert.equal(after.slices[0].acceptedAt, null)
+  assert.equal(after.slices[0].acceptQuote, null)
+})
+
+test('a delivery refuses to freeze a change nobody claimed', async (t) => {
+  // The regression this keeps: a scope is permission to change files there, not a claim that everything
+  // found there belongs to this delivery. A file the user edited after the start must not be frozen into
+  // the candidate, because the revert reverses the whole candidate and would take that file with it.
+  const world = await setupModule(t, {
+    deliveryPilot: true,
+    workflow: 'A1',
+    commands: [{ name: 'unit', command: 'node -e "process.exit(0)"', timeoutMinutes: 30 }]
+  })
+  const started = await world.tool.execute({
+    action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01', paths: ['src/'], userQuote: '开始做这一片'
+  }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  await writeFileIn(world.repo, 'src/logic.cpp', 'int Compute(int value) { return value + 2; }\n')
+  await writeFileIn(world.repo, 'src/user.cpp', 'int User() { return 7; }\n')
+  await writeDelivery(resultPathOf(world.moduleDir), { filesTouched: ['src/logic.cpp'] })
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(checked.ok, false, checked.text ?? checked.reason)
+  assert.match(JSON.stringify(checked), /没有出现在交付文件的 filesTouched/)
+  const stored = await readModule(world.moduleDir)
+  assert.equal(stored.slices[0].deliveryV2.candidate, null)
+  assert.equal(await readFile(join(world.repo, 'src/user.cpp'), 'utf8'), 'int User() { return 7; }\n')
+})
+
+test('a delivery keeps its independent-review gap when the host cannot name the reviewer', async (t) => {
+  // The regression this keeps: a receipt only proves which file came back. When the host cannot name the
+  // person who handed it in, the round still receives the file, but the planned child name of the dispatch
+  // must not become the reviewer - a pass nobody can be named for would go straight into the report.
+  const world = await setupModule(t, {
+    deliveryPilot: true,
+    workflow: 'A1',
+    commands: [{ name: 'unit', command: 'node -e "process.exit(0)"', timeoutMinutes: 30 }]
+  })
+  const started = await world.tool.execute({
+    action: 'slice-start', moduleDir: world.moduleDir, sliceId: 'S01', paths: ['src/'], userQuote: '开始做这一片'
+  }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  await writeFileIn(world.repo, 'src/logic.cpp', 'int Compute(int value) { return value + 2; }\n')
+  await writeDelivery(resultPathOf(world.moduleDir), { filesTouched: ['src/logic.cpp'] })
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir)
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  await writeReview(rendered.resultPath, reviewResult({ checklistSize: rendered.checklistSize }))
+  const ingested = await world.tool.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath,
+    receipt: await receiptOf(rendered.resultPath)
+  }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  if ((await readModule(world.moduleDir)).slices[0].status === 'verifying') {
+    const verified = await world.tool.execute({ action: 'review-verify', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+    assert.equal(verified.ok, true, verified.text ?? verified.reason)
+  }
+  // The file is recorded, the identity is not: the round says so instead of borrowing the dispatch name.
+  const stored = await readModule(world.moduleDir)
+  assert.equal(stored.slices[0].reviews[0].submittedBy?.verified, false)
+  assert.equal(stored.slices[0].reviews[0].submittedBy?.reviewer, '')
+  const reported = await world.tool.execute({ action: 'report', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
+  assert.equal(reported.ok, false, JSON.stringify(reported))
+  assert.ok(reported.gaps.some((gap) => gap.includes('独立审查')), JSON.stringify(reported.gaps))
 })

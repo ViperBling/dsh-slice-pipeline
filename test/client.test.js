@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { loadClientHarness } from './helpers/client-harness.js'
+import { comparisonOf } from '../lib/slice-metrics/comparison.js'
 
 const { exports, mount } = await loadClientHarness()
 
@@ -31,4 +32,28 @@ test('settings page reads the model catalog through the models Remote namespace'
   assert.ok(exports.inject.includes('remote.models'), 'the page must declare the models Remote namespace')
   assert.ok(!exports.inject.includes('remote.session'),
     'the catalog moved out of the session namespace; the page must not require it')
+})
+
+// The legacy comparison must never turn an unmeasured number into a zero: a sample with no execution
+// evidence keeps its work time and its resource calls unknown, and a first candidate nobody recorded
+// stays out of the first-pass denominator instead of counting as a pass or a failure.
+test('comparison keeps unknown numbers unknown instead of zero', () => {
+  const comparison = comparisonOf([{
+    sampleId: 'demo',
+    cohort: 'legacy',
+    protocol: 'legacy',
+    keys: { scopeKey: 'scope-a', risk: 'low', workloadKey: 'workload-a', acceptanceKey: 'acceptance-a' },
+    wall: { start: 0, end: 60000 },
+    executions: [],
+    resourcesKnown: false,
+    quality: { result: 'complete', firstPass: null, fixCompletedRounds: null, todos: null, postAcceptanceIssues: null }
+  }])
+  const group = comparison.groups[0]
+  assert.equal(group.time.activeMs.value, null, 'no measured work keeps the duration unknown')
+  assert.equal(group.time.activeMs.known, 0)
+  assert.equal(group.resources.unclassified.calls.value, null, 'no call evidence is not zero calls')
+  assert.equal(group.resources.unclassified.calls.known, 0)
+  assert.equal(group.quality.firstPassRate, null, 'a first candidate nobody recorded reports no rate')
+  assert.equal(group.quality.completeCount, 0)
+  assert.equal(group.quality.unconfirmed, 1)
 })
