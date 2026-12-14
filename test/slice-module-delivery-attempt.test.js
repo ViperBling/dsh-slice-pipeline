@@ -22,7 +22,9 @@ import {
   DEFAULT_BUDGET, DEFAULT_FOCUS_RULES, DEFAULT_P4_CODE_EXTENSIONS, DEFAULT_PLAIN_WORDS,
   DEFAULT_REVIEW_TIERS, DEFAULT_SNAPSHOT_WARN_MB
 } from '../lib/config.js'
-import { attemptStartStateOf, startBindingOf, startProofOf } from '../lib/slice-module/delivery-binding.js'
+import {
+  attemptStartStateOf, hasTrustedStart, startBindingOf, startProofOf
+} from '../lib/slice-module/delivery-binding.js'
 import { createDeliveryStartSeam } from '../lib/slice-module/delivery-witness.js'
 import { applyAttempt, attemptArtifactPathOf, attemptBudgetOf, attemptViewOf } from '../lib/slice-module/delivery-attempt.js'
 import { attemptObservationReportOf, attemptObservationStatusText } from '../lib/slice-module/delivery-observation.js'
@@ -152,15 +154,17 @@ function fakePublisher() {
 
 /**
  * The tool a Lead calls, built with the isolated delivery-protocol seam turned on.
- * @param options - `{ budget, seam, subagents, authorize, publisher }`; `budget` replaces the configured
- *   allowance, `seam` is the host answer about a real start, `subagents` is the host session service
- *   (null hides it), `authorize` is the host authorization judgement (a custom one replaces the
- *   default), and `publisher` is the host publish-record double (no publisher means no publish seam)
+ * @param options - `{ budget, seam, subagents, authorize, publisher, deliveryExternal }`; `budget`
+ *   replaces the configured allowance, `seam` is the host answer about a real start, `subagents` is the
+ *   host session service (null hides it), `authorize` is the host authorization judgement (a custom one
+ *   replaces the default), `publisher` is the host publish-record double (no publisher means no publish
+ *   seam), and `deliveryExternal` is the external-channel adapter (none keeps the external channel
+ *   uninstalled)
  * @returns the canonical tool
  */
 function makeTool({
   budget = DEFAULT_BUDGET, seam = null, subagents = undefined, authorize = null, publisher = null,
-  schedule = undefined, clock = null, metrics = undefined, reminderMinutes = 40
+  schedule = undefined, clock = null, metrics = undefined, reminderMinutes = 40, deliveryExternal = null
 } = {}) {
   const board = fakeAgentTeams()
   const service = subagents === undefined ? fakeSubagents() : subagents
@@ -176,7 +180,8 @@ function makeTool({
     deliveryPilot: true,
     deliveryAuthorization: typeof authorize === 'function' ? authorize : fakeAuthorization(),
     ...(typeof seam === 'function' ? { deliveryAttemptStart: seam } : {}),
-    ...(publisher === null ? {} : { deliveryArtifactProvenance: (facts) => publisher.provenance(facts) })
+    ...(publisher === null ? {} : { deliveryArtifactProvenance: (facts) => publisher.provenance(facts) }),
+    ...(deliveryExternal === null ? {} : { deliveryExternal })
   }).definition)
 }
 
@@ -1508,19 +1513,88 @@ test('delivery reminders degrade to passive without arranging anything', async (
   const plainStatus = await statusOf(plainWorld.tool, plainWorld.moduleDir)
   assert.match(plainStatus.text, /在途 S01 第 1 代 A01/)
 
-  // An external dispatch has no host subagent to wake the Lead for: passive only, no timer.
+  // A channel-`external` registration is not the built-in shape with a different label. Without the
+  // explicit external adapter it is refused before any record, allowance or timer exists, and an
+  // already spent built-in dispatch is not refunded by that refusal. The positive external path - a
+  // real external dispatch, a runner start boundary, the passive status line and no timer - lives in
+  // the external skeleton file, on the real external world.
   const external = fakeSchedule()
-  const externalWorld = await pilotWorld(t, {
+  const noAdapterWorld = await pilotWorld(t, {
     seam: async ({ attemptId }) => ({ state: 'started', run: runOfAttempt(attemptId, { observedAt: NOW }) }),
     schedule: external.schedule
   })
-  const legacyCalls = external.createCalls().length
-  await registerCall(externalWorld, { channel: 'external' })
-  const externalStarted = await attemptCall(externalWorld, 'started', { attemptId: 'A01' })
-  assert.equal(externalStarted.ok, true, externalStarted.text ?? externalStarted.reason)
-  assert.equal(externalStarted.reminder.state, 'passive')
-  assert.equal(external.createCalls().length, legacyCalls)
-  assert.match(externalStarted.text, /外部/)
+  await registerCall(noAdapterWorld)
+  const builtInStarted = await attemptCall(noAdapterWorld, 'started', { attemptId: 'A01' })
+  assert.equal(builtInStarted.ok, true, builtInStarted.text ?? builtInStarted.reason)
+  const spentBefore = attemptBudgetOf(await firstSliceOf(noAdapterWorld))
+  assert.deepEqual({ reserved: spentBefore.reserved, spent: spentBefore.spent }, { reserved: 0, spent: 1 })
+  const timerCalls = external.createCalls().length
+  const revisionBefore = (await readModule(noAdapterWorld.moduleDir)).revision
+  const noAdapterRefusal = await refusalOf(() => registerCall(noAdapterWorld, {
+    taskId: 'T02', requestId: 'r2', channel: 'external'
+  }))
+  assert.match(noAdapterRefusal, /外部通道没有安装隔离练习适配/)
+  assert.equal((await readModule(noAdapterWorld.moduleDir)).revision, revisionBefore)
+  assert.equal(external.createCalls().length, timerCalls)
+  const spentAfter = attemptBudgetOf(await firstSliceOf(noAdapterWorld))
+  assert.deepEqual({ reserved: spentAfter.reserved, spent: spentAfter.spent }, { reserved: 0, spent: 1 })
+
+  // An adapter alone is not a mapping: with no external dispatch at the current step the registration
+  // is refused as well, and still nothing is written or arranged.
+  const unmapped = fakeSchedule()
+  const unmappedWorld = await pilotWorld(t, {
+    schedule: unmapped.schedule,
+    deliveryExternal: { provenance: async () => 'unknown' }
+  })
+  const unmappedCalls = unmapped.createCalls().length
+  const unmappedRevision = (await readModule(unmappedWorld.moduleDir)).revision
+  const unmappedRefusal = await refusalOf(() => registerCall(unmappedWorld, { channel: 'external' }))
+  assert.match(unmappedRefusal, /没有可登记的外部派发/)
+  assert.equal((await readModule(unmappedWorld.moduleDir)).revision, unmappedRevision)
+  assert.equal(unmapped.createCalls().length, unmappedCalls)
+  assert.equal((await firstSliceOf(unmappedWorld)).deliveryV2.attempts.length, 0)
+
+  // The built-in run never proves an external start, and a channel-`external` record that lost its
+  // dispatch is a broken record, not the older inert built-in placeholder.
+  const externalRecord = {
+    attemptId: 'A01',
+    channel: 'external',
+    status: 'reserved',
+    sliceId: SLICE,
+    planGeneration: 1,
+    session: 'lead-1',
+    externalDispatch: {
+      dispatchId: 'dsp-external-1',
+      outDir: join(noAdapterWorld.moduleDir, SLICE, 'external-dispatch', 'dsp-external-1')
+    },
+    hostStart: runRecordOf(SLICE, 'A01'),
+    budget: { reserved: true, spent: false }
+  }
+  assert.equal(hasTrustedStart(externalRecord), false)
+  const builtInProof = startProofOf({
+    attempt: externalRecord, attempts: [externalRecord], startState: 'started', run: runRecordOf(SLICE, 'A01')
+  })
+  assert.equal(builtInProof.proven, false)
+  assert.equal(builtInProof.released, false)
+  const orphanExternal = { ...externalRecord }
+  delete orphanExternal.externalDispatch
+  assert.equal(hasTrustedStart(orphanExternal), false)
+  // ... and an external run never proves a built-in attempt either.
+  assert.equal(hasTrustedStart({
+    attemptId: 'A01',
+    channel: 'builtin',
+    status: 'running',
+    sliceId: SLICE,
+    planGeneration: 1,
+    session: 'lead-1',
+    externalRun: {
+      dispatchId: 'dsp-external-1',
+      jobId: 'job-external-1',
+      session: 'lead-1',
+      startedAt: NOW
+    },
+    budget: { reserved: false, spent: true }
+  }), false)
 
   // A moment that already passed is reported, not moved, and a restarted plugin only reads.
   const clock = { at: '2026-02-03T04:05:06.000Z' }
