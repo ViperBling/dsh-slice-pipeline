@@ -21,15 +21,18 @@ import {
   DEFAULT_REVIEW_TIERS, DEFAULT_SNAPSHOT_WARN_MB
 } from '../lib/config.js'
 import {
-  createCandidate, createDelivery, deliveryInputVersionOf, isTeamDelivery
+  createCandidate, createDelivery, deliveryInputVersionOf, formalBuiltinSelectionOf, isFormalBuiltinSlice,
+  isTeamDelivery, markFormalBuiltin, v2DispatchAccounted
 } from '../lib/slice-module/delivery-contract.js'
+import { recordExternalExecution } from '../lib/slice-module/delivery-attempt.js'
 import { installDeliveryPilotHost } from '../lib/slice-module/delivery-host.js'
 import { readModule } from '../lib/slice-module/store.js'
 import { taskBookFingerprintOf } from '../lib/slice-module/taskbook.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  commitAll, fakeAgentTeams, fakeTools, initParams, initRepo, outlineSlices, tempDir, writeFileIn, writeJson
+  commitAll, fakeAgentTeams, fakeTools, gitOutput, initParams, initRepo, outlineSlices, reviewResult,
+  tempDir, writeFileIn, writeJson, writeReview
 } from './helpers/slice-module.js'
 
 const SLICE = 'S01'
@@ -229,9 +232,13 @@ function insertedPayload({ childId = 'child-1', messageId = 'msg-1', prompt } = 
   }
 }
 
+/** The host identities of one dispatch; a later dispatch of the same world gets its own. */
+const FIRST_DISPATCH = { childId: 'child-1', messageId: 'msg-1', runId: 'run-1' }
+const SECOND_DISPATCH = { childId: 'child-2', messageId: 'msg-2', runId: 'run-2' }
+
 /** A `subagent/start` notice of the child that call started. */
-function startInfo() {
-  return { id: 'child-1', parentSessionId: 'lead-1', runId: 'run-1', provider: 'in-process', local: true }
+function startInfo({ childId = FIRST_DISPATCH.childId, runId = FIRST_DISPATCH.runId } = {}) {
+  return { id: childId, parentSessionId: 'lead-1', runId, provider: 'in-process', local: true }
 }
 
 /** The fake original subagent tool: counts entries and emits the host events the case asks for. */
@@ -280,19 +287,23 @@ async function publishArtifact(attempt, body = '{"done":true}\n') {
 }
 
 /** Hand the run's closing receipt to the adapter, so the host publication record is written. */
-async function finishRun(world, receipt) {
+async function finishRun(world, receipt, {
+  childId = FIRST_DISPATCH.childId, runId = FIRST_DISPATCH.runId
+} = {}) {
   await world.ctx.emit('subagent/end', {
-    id: 'child-1', parentSessionId: 'lead-1', runId: 'run-1', lastAssistantMessage: receipt
+    id: childId, parentSessionId: 'lead-1', runId, lastAssistantMessage: receipt
   })
   await world.installed.host.whenSettled()
 }
 
 /** Dispatch one registered attempt through the controlled channel. */
-async function dispatchOnce(world, prompt) {
+async function dispatchOnce(world, prompt, {
+  childId = FIRST_DISPATCH.childId, messageId = FIRST_DISPATCH.messageId, runId = FIRST_DISPATCH.runId
+} = {}) {
   const accepted = fakeNext(world, [
-    ['agent/inbox/inserted', insertedPayload({ prompt })],
-    ['agent/inbox/claimed', { ...insertedPayload({ prompt }), turn: 1 }],
-    ['subagent/start', startInfo()]
+    ['agent/inbox/inserted', insertedPayload({ childId, messageId, prompt })],
+    ['agent/inbox/claimed', { ...insertedPayload({ childId, messageId, prompt }), turn: 1 }],
+    ['subagent/start', startInfo({ childId, runId })]
   ])
   const outcome = await world.ctx.waterfall('tools/execute', dispatchExec(prompt), accepted.next)
   await world.installed.host.whenSettled()
@@ -614,4 +625,820 @@ test('输入版本优先冻结候选，损坏的候选不降级，基准以扩�
     { contract: { decisions: [decision('D-2'), decision('D-1')] } }, designSliceOf()
   )
   assert.equal(ordered.version.digest, reversed.version.digest)
+})
+
+/** One call and either its answer or the refusal sentence. */
+async function refusalOf(promise) {
+  try {
+    const value = await promise
+    return { ok: true, value }
+  } catch (error) {
+    return { ok: false, message: String(error?.message ?? error) }
+  }
+}
+
+/** The delivery JSON a real Tasker hands in for one implementation round. */
+function deliveryBodyOf() {
+  return `${JSON.stringify({
+    filesTouched: ['src/logic.cpp'],
+    report: { done: '按任务书改了实现', issues: '没有', next: '没有' },
+    scopeRequests: [],
+    contractQuestions: [],
+    selfCheck: '按实现规则自测过'
+  }, null, 2)}\n`
+}
+
+/** One `check` call on the Slice of the pilot world. */
+function checkCall(world, fields = {}) {
+  return world.tool.execute({ action: 'check', moduleDir: world.moduleDir, sliceId: SLICE, ...fields }, EXEC)
+}
+
+// Guard: a Slice on the formal delivery protocol only ever interprets the original its attempt really
+// received. The delivery file can sit at the registered destination and be perfectly valid; until the
+// attempt took it back with `receive`, `check` must not consume it, and after the receive it has to work
+// on exactly those bytes.
+test('实现 check 只认已收原件：receive 前拒绝，收下同一份后可跑，换字节仍拦', async (t) => {
+  const world = await directWorld(t)
+  const written = world.started
+  // The book of a controlled dispatch names the destination registration generates; the old fixed
+  // result path is not the only output it orders any more.
+  const book = await readFile(written.taskBookPath, 'utf8')
+  assert.match(book, /原件目的地/)
+  assert.equal(book.includes('S01-impl.json'), false)
+  assert.equal(written.delivery.part, SLICE)
+  await writeFileIn(world.repo, SOURCE, 'int Compute(int value) { return value + 2; }\n')
+  // Nothing is registered yet: a perfectly valid file at the old fixed result path is not this Slice's
+  // controlled delivery and must not pass the check.
+  const oldDefault = join(world.moduleDir, SLICE, 'results', 'S01-impl.json')
+  await mkdir(dirname(oldDefault), { recursive: true })
+  await writeFile(oldDefault, deliveryBodyOf(), 'utf8')
+  const notRegistered = await refusalOf(checkCall(world, { resultPath: oldDefault }))
+  assert.equal(notRegistered.ok, false)
+  assert.match(notRegistered.message, /登记/)
+  const registered = await registerCall(world, {
+    stage: 'implementation', role: 'tasker', part: SLICE,
+    taskBookPath: written.taskBookPath, taskBookSha12: written.sha12
+  })
+  assert.equal(registered.ok, true, registered.text ?? registered.reason)
+  let attempt = await attemptOf(world)
+  const body = await publishArtifact(attempt, deliveryBodyOf())
+
+  // The file is at the registered destination and the receipt would match it, but the attempt is only
+  // reserved: the business step must not read it as this round's delivery.
+  const premature = await refusalOf(checkCall(world, { resultPath: attempt.artifactPath }))
+  assert.equal(premature.ok, false)
+  assert.match(premature.message, /receive/)
+  assert.equal(((await sliceOf(world)).checks ?? []).length, 0)
+
+  await dispatchOnce(world, registered.dispatchMessage)
+  await finishRun(world, receiptOf(attempt, body))
+  const started = await startedCall(world, attempt)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  const received = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE,
+    op: 'receive', attemptId: attempt.attemptId, receipt: receiptOf(attempt, body)
+  }, EXEC)
+  assert.equal(received.ok, true, received.text ?? received.reason)
+  assert.equal((await attemptOf(world)).status, 'received')
+
+  // The received record names the bytes of that one original: rewriting the file in place is a different
+  // delivery and must not be taken as the same result.
+  await writeFile(attempt.artifactPath, body.replace('按任务书改了实现', '换了一版实现'), 'utf8')
+  const changedBytes = await refusalOf(checkCall(world, { resultPath: attempt.artifactPath }))
+  assert.equal(changedBytes.ok, false)
+  assert.match(changedBytes.message, /字节|原件/)
+  await writeFile(attempt.artifactPath, body, 'utf8')
+
+  const checked = await checkCall(world, { resultPath: attempt.artifactPath })
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  assert.equal((await sliceOf(world)).status === 'implementing', false)
+})
+
+// Guard: a receipt taken while its input version was current must not be interpreted after the input
+// moved on. The user widens the range after the receive, so the registered baseline is no longer the
+// current one and the check has to stop instead of advancing the business state on the old version.
+test('收下原件后输入变了，check 不能借旧结果推进', async (t) => {
+  const world = await directWorld(t)
+  const written = world.started
+  await writeFileIn(world.repo, SOURCE, 'int Compute(int value) { return value + 2; }\n')
+  const registered = await registerCall(world, {
+    stage: 'implementation', role: 'tasker', part: SLICE,
+    taskBookPath: written.taskBookPath, taskBookSha12: written.sha12
+  })
+  assert.equal(registered.ok, true, registered.text ?? registered.reason)
+  const attempt = await attemptOf(world)
+  const body = await publishArtifact(attempt, deliveryBodyOf())
+  await dispatchOnce(world, registered.dispatchMessage)
+  await finishRun(world, receiptOf(attempt, body))
+  await startedCall(world, attempt)
+  const received = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE,
+    op: 'receive', attemptId: attempt.attemptId, receipt: receiptOf(attempt, body)
+  }, EXEC)
+  assert.equal(received.ok, true, received.text ?? received.reason)
+
+  const widened = await world.tool.execute({
+    action: 'scope-add', moduleDir: world.moduleDir, sliceId: SLICE,
+    paths: [EXTRA], reason: '这次还要改到说明文件', userQuote: '可以顺带改这个文件'
+  }, EXEC)
+  assert.equal(widened.ok, true, widened.text ?? widened.reason)
+
+  const refused = await refusalOf(checkCall(world, { resultPath: attempt.artifactPath }))
+  assert.equal(refused.ok, false)
+  assert.match(refused.message, /输入版本/)
+  assert.equal(((await sliceOf(world)).checks ?? []).length, 0)
+})
+
+/** Drive one V2 implementation dispatch to a received original and a passing check. */
+async function checkedWorld(t) {
+  const world = await directWorld(t)
+  const written = world.started
+  await writeFileIn(world.repo, SOURCE, 'int Compute(int value) { return value + 2; }\n')
+  const registered = await registerCall(world, {
+    stage: 'implementation', role: 'tasker', part: SLICE,
+    taskBookPath: written.taskBookPath, taskBookSha12: written.sha12
+  })
+  assert.equal(registered.ok, true, registered.text ?? registered.reason)
+  const attempt = await attemptOf(world)
+  const body = await publishArtifact(attempt, deliveryBodyOf())
+  await dispatchOnce(world, registered.dispatchMessage)
+  await finishRun(world, receiptOf(attempt, body))
+  await startedCall(world, attempt)
+  const received = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE,
+    op: 'receive', attemptId: attempt.attemptId, receipt: receiptOf(attempt, body)
+  }, EXEC)
+  assert.equal(received.ok, true, received.text ?? received.reason)
+  const checked = await checkCall(world, { resultPath: attempt.artifactPath })
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  return { world, attempt }
+}
+
+// Guard: the design dispatch of a formal controlled Slice hands the Lead registration first, and its
+// book names the registered destination instead of the two fixed design files. design-ingest may only
+// interpret the design JSON the attempt received; design.md stays the companion document it always was.
+test('设计派发先登记，design-ingest 只解释已收原件', async (t) => {
+  const world = await designWorld(t)
+  const written = world.started
+  assert.equal(written.dispatchMessage ?? null, null)
+  assert.equal(written.delivery.next, 'register')
+  assert.equal(written.delivery.role, 'designer')
+  assert.equal(written.delivery.stage, 'design')
+  const book = await readFile(written.taskBookPath, 'utf8')
+  assert.match(book, /原件目的地/)
+  assert.equal(/你只能写这两个文件/.test(book), false)
+
+  const registered = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE, op: 'register',
+    taskId: 'T01', requestId: 'r1', role: 'designer', stage: 'design',
+    taskBookPath: written.taskBookPath, taskBookSha12: written.sha12
+  }, EXEC)
+  assert.equal(registered.ok, true, registered.text ?? registered.reason)
+  const attempt = await attemptOf(world)
+  const design = {
+    focus: 'plugin-dev',
+    focusReason: '只改插件自己',
+    risk: 'medium',
+    split: { needed: false, parts: [] },
+    scope: ['src/', 'test/'],
+    risks: ['检查之后工作区又变了怎么办？'],
+    verification: { commands: [], manual: [] },
+    questions: []
+  }
+  const json = await publishArtifact(attempt, `${JSON.stringify(design, null, 2)}\n`)
+  const designMd = join(world.moduleDir, SLICE, 'design.md')
+  await writeFileIn(world.moduleDir, 'S01/design.md', '# 设计稿\n\n按计划做。\n')
+  const md = await readFile(designMd, 'utf8')
+  const receipt = JSON.stringify({
+    status: 'ok',
+    role: 'designer',
+    artifactPath: attempt.artifactPath,
+    artifactSha12: sha12Of(json),
+    designPath: designMd,
+    designMdSha12: sha12Of(md),
+    summary: '设计好了',
+    questions: [],
+    taskBookSha12: attempt.taskBookSha12
+  })
+  const premature = await refusalOf(world.tool.execute({
+    action: 'design-ingest', moduleDir: world.moduleDir, sliceId: SLICE, receipt
+  }, EXEC))
+  assert.equal(premature.ok, false)
+  assert.match(premature.message, /receive/)
+
+  await dispatchOnce(world, registered.dispatchMessage, SECOND_DISPATCH)
+  await finishRun(world, receipt, SECOND_DISPATCH)
+  await startedCall(world, attempt)
+  const received = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE,
+    op: 'receive', attemptId: attempt.attemptId, receipt
+  }, EXEC)
+  assert.equal(received.ok, true, received.text ?? received.reason)
+  // The companion design.md belongs to that very handover: once the original was received, a later
+  // edit of the prose - with no receipt, or with a freshly computed digest - must not be read back as
+  // the same delivery.
+  const changedMd = '# 设计稿\n\n换过的一段话。\n'
+  await writeFileIn(world.moduleDir, 'S01/design.md', changedMd)
+  const withoutReceipt = await refusalOf(world.tool.execute({
+    action: 'design-ingest', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC))
+  assert.equal(withoutReceipt.ok, false)
+  assert.match(withoutReceipt.message, /design\.md|配套|收件|原件/)
+  const recomputed = JSON.stringify({ ...JSON.parse(receipt), designMdSha12: sha12Of(changedMd) })
+  const withNewDigest = await refusalOf(world.tool.execute({
+    action: 'design-ingest', moduleDir: world.moduleDir, sliceId: SLICE, receipt: recomputed
+  }, EXEC))
+  assert.equal(withNewDigest.ok, false)
+  assert.match(withNewDigest.message, /design\.md|配套|收件|原件/)
+  assert.equal((await sliceOf(world)).design ?? null, null)
+  await writeFileIn(world.moduleDir, 'S01/design.md', md)
+  // A later instance may interpret that received design only after checking its own caller and
+  // authorization; one that cannot check them writes no business state.
+  const noSeam = makeTool({})
+  const unauthorized = await refusalOf(noSeam.execute({
+    action: 'design-ingest', moduleDir: world.moduleDir, sliceId: SLICE, receipt
+  }, EXEC))
+  assert.equal(unauthorized.ok, false)
+  assert.match(unauthorized.message, /授权|适配/)
+  const recovered = makeTool({ deliveryAuthorization: fakeAuthorization() })
+  const ingested = await recovered.execute({
+    action: 'design-ingest', moduleDir: world.moduleDir, sliceId: SLICE, receipt
+  }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  const slice = await sliceOf(world)
+  // The business state points at the received original, never at a fixed design.json nobody wrote.
+  assert.equal(slice.design.json, attempt.artifactPath)
+  assert.equal(slice.design.md, designMd)
+  assert.equal(slice.design.risk, 'medium')
+})
+
+// Guard: the Reviewer dispatch is controlled too, and review-ingest may only interpret the result its
+// attempt received. Before the receive the file at the registered destination is not this round's
+// conclusion; after it, the round is taken back from exactly those bytes.
+test('审查派发先登记，review-ingest 只解释已收原件', async (t) => {
+  const { world } = await checkedWorld(t)
+  const rendered = await world.tool.execute({
+    action: 'review-render', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  assert.equal(rendered.dispatchMessage ?? null, null)
+  assert.equal(rendered.delivery.next, 'register')
+  assert.equal(rendered.delivery.role, 'reviewer')
+  assert.equal(rendered.delivery.part, SLICE)
+  assert.equal(rendered.delivery.round, rendered.round)
+  const book = await readFile(rendered.taskBookPath, 'utf8')
+  assert.match(book, /原件目的地/)
+
+  const registered = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE, op: 'register',
+    taskId: 'T02', requestId: 'r2', role: 'reviewer', stage: rendered.delivery.stage,
+    part: rendered.delivery.part, round: rendered.delivery.round,
+    taskBookPath: rendered.taskBookPath, taskBookSha12: rendered.sha12
+  }, EXEC)
+  assert.equal(registered.ok, true, registered.text ?? registered.reason)
+  const attempt = await attemptOf(world)
+  const value = reviewResult({ checklistSize: rendered.checklistSize })
+  await writeReview(attempt.artifactPath, value)
+  const resultBytes = await readFile(attempt.artifactPath)
+  const receipt = JSON.stringify({
+    status: 'ok',
+    role: 'reviewer',
+    artifactPath: attempt.artifactPath,
+    artifactSha12: createHash('sha256').update(resultBytes).digest('hex').slice(0, 12),
+    summary: '审完了',
+    findings: [],
+    taskBookSha12: attempt.taskBookSha12
+  })
+  const premature = await refusalOf(world.tool.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: SLICE, receipt
+  }, EXEC))
+  assert.equal(premature.ok, false)
+  assert.match(premature.message, /receive/)
+
+  await dispatchOnce(world, registered.dispatchMessage, SECOND_DISPATCH)
+  await finishRun(world, receipt, SECOND_DISPATCH)
+  await startedCall(world, attempt)
+  const received = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE,
+    op: 'receive', attemptId: attempt.attemptId, receipt
+  }, EXEC)
+  assert.equal(received.ok, true, received.text ?? received.reason)
+  // The instance that received the original is gone. A later instance may still interpret that
+  // received record, but only after checking its own caller and project authorization; one that
+  // cannot check them must not write business state, and it never falls back to a fixed result file.
+  const noSeam = makeTool({})
+  const unauthorized = await refusalOf(noSeam.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: SLICE, receipt
+  }, EXEC))
+  assert.equal(unauthorized.ok, false)
+  assert.match(unauthorized.message, /授权|适配/)
+  assert.equal((await sliceOf(world)).reviews.at(-1).ingestedAt, null)
+  const recovered = makeTool({ deliveryAuthorization: fakeAuthorization() })
+  const ingested = await recovered.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: SLICE, receipt
+  }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  const slice = await sliceOf(world)
+  const review = (Array.isArray(slice.reviews) ? slice.reviews : []).at(-1)
+  assert.equal(review.ingestedAt !== null, true)
+  assert.equal(review.resultPath, attempt.artifactPath)
+})
+
+// Guard: a formal fix round is a controlled dispatch too. The public action that opens it answers with
+// the registration guide instead of the old message, and its attempt registers against the fix book.
+test('正式修复轮由公开动作给出受控派发，登记后可交回', async (t) => {
+  const { world } = await checkedWorld(t)
+  const rendered = await world.tool.execute({
+    action: 'review-render', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  const registered = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE, op: 'register',
+    taskId: 'T02', requestId: 'r2', role: 'reviewer', stage: rendered.delivery.stage,
+    part: rendered.delivery.part, round: rendered.delivery.round,
+    taskBookPath: rendered.taskBookPath, taskBookSha12: rendered.sha12
+  }, EXEC)
+  assert.equal(registered.ok, true, registered.text ?? registered.reason)
+  const attempt = await attemptOf(world)
+  await writeReview(attempt.artifactPath, reviewResult({
+    checklistSize: rendered.checklistSize,
+    findings: [{
+      severity: 'red',
+      category: 'bug',
+      file: SOURCE,
+      line: 1,
+      issue: '读数为空时结算会崩',
+      impact: '结算直接失败',
+      fix: '补上空读数',
+      evidence: 'int Compute(int value)',
+      triggerPath: '读数为空时调用结算',
+      checkItem: null,
+      continues: null,
+      failureCondition: { when: '读数为空且带取消标记时调用结算', actual: '抛出 TypeError', expected: '返回 0' },
+      repair: {
+        origin: 'initial',
+        risk: 'normal',
+        cause: '空读数没有默认值',
+        principle: '结算入口先判断读数是否为空',
+        solution: '读数为空时返回 0',
+        cases: [],
+        failure: 'execution',
+        patch: null
+      }
+    }]
+  }))
+  const receipt = JSON.stringify({
+    status: 'ok',
+    role: 'reviewer',
+    artifactPath: attempt.artifactPath,
+    artifactSha12: await sha256Of(attempt.artifactPath).then((digest) => digest.slice(0, 12)),
+    summary: '审出一个必须修的问题',
+    findings: [{ severity: 'red', category: 'bug', file: SOURCE, line: 1 }],
+    taskBookSha12: attempt.taskBookSha12
+  })
+  await dispatchOnce(world, registered.dispatchMessage, SECOND_DISPATCH)
+  await finishRun(world, receipt, SECOND_DISPATCH)
+  await startedCall(world, attempt)
+  const received = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE,
+    op: 'receive', attemptId: attempt.attemptId, receipt
+  }, EXEC)
+  assert.equal(received.ok, true, received.text ?? received.reason)
+  const ingested = await world.tool.execute({
+    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: SLICE, receipt
+  }, EXEC)
+  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
+  assert.equal(ingested.status, 'verifying')
+  const verified = await world.tool.execute({
+    action: 'review-verify', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC)
+  assert.equal(verified.ok, true, verified.text ?? verified.reason)
+  assert.equal(verified.status, 'fixing')
+  assert.equal(verified.delivery.next, 'register')
+  assert.equal(verified.delivery.role, 'tasker')
+  assert.equal(verified.delivery.stage, 'fix')
+  assert.match(String(verified.text), /delivery-attempt/)
+  assert.equal(verified.dispatchMessage ?? null, null)
+  const fixRegistered = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE, op: 'register',
+    taskId: 'T03', requestId: 'r3', role: 'tasker', stage: 'fix',
+    part: verified.delivery.part, round: verified.delivery.round,
+    taskBookPath: verified.delivery.taskBookPath, taskBookSha12: verified.delivery.taskBookSha12
+  }, EXEC)
+  assert.equal(fixRegistered.ok, true, fixRegistered.text ?? fixRegistered.reason)
+  const fixAttempt = await attemptOf(world)
+  assert.equal(fixAttempt.stage, 'fix')
+  assert.equal(fixAttempt.taskId, 'T03')
+})
+
+/**
+ * Rewrite the outlined Slice into a verifying state that opens exactly one built-in Designer
+ * arbitration. The fixture only reaches the state `review-verify` reads; the dispatch, the registration
+ * and the receipt still go through the real actions.
+ */
+async function builtinArbitrationWorld(t) {
+  const world = await pilotBase(t)
+  const created = await world.tool.execute(initParams(world.moduleDir, world.repo, { workflow: 'C' }), EXEC)
+  assert.equal(created.ok, true, created.text ?? created.reason)
+  const outlinePath = join(world.moduleDir, 'outline.json')
+  await writeJson(outlinePath, { slices: outlineSlices() })
+  assert.equal((await world.tool.execute({ action: 'outline-ingest', moduleDir: world.moduleDir, outlinePath }, EXEC)).ok, true)
+  assert.equal((await world.tool.execute({
+    action: 'outline-approve', moduleDir: world.moduleDir, userQuote: '大纲可以'
+  }, EXEC)).ok, true)
+  const head = (await gitOutput(world.repo, ['rev-parse', 'HEAD'])).trim()
+  const source = await readFile(join(world.repo, 'src', 'logic.cpp'))
+  const module = await readModule(world.moduleDir)
+  const slice = module.slices.find((item) => item.id === SLICE)
+  const delivery = createDelivery({
+    risk: 'medium', requirements: { checks: [], rules: [], evidence: [] }, budget: {}
+  })
+  delivery.policy.authorization = {
+    quote: '按这个来', source: 'user', at: '2026-01-01T00:00:00.000Z', asOf: SLICE
+  }
+  // A verification round only judges a frozen candidate: the fixture records the one the real check
+  // would have frozen for this snapshot and policy.
+  delivery.candidate = createCandidate({ snapshotId: head, policyId: delivery.policy.policyId })
+  Object.assign(slice, {
+    status: 'verifying',
+    reviewFlow: 2,
+    workflow: 'C',
+    scope: ['src/'],
+    design: { focus: 'plugin-dev' },
+    checks: [{
+      n: 1,
+      commit: head,
+      unbased: true,
+      fileSha256: { 'src/logic.cpp': createHash('sha256').update(source).digest('hex') },
+      filesTouched: ['src/logic.cpp'],
+      fromStatus: 'implementing'
+    }],
+    verify: { issueIds: ['S01-R1-1'], part: SLICE, round: 1 },
+    issues: [{
+      id: 'S01-R1-1', part: SLICE, round: 1, severity: 'red', status: 'question',
+      question: true, mustFix: true, issue: '读数入口没有默认值'
+    }],
+    usage: { [SLICE]: { dispatches: 0, fixRounds: 0, arbitrations: 0 } },
+    dispatches: 0,
+    deliveryV2: delivery
+  })
+  await writeJson(join(world.moduleDir, 'module.json'), module)
+  return world
+}
+
+// Guard: the built-in Designer arbitration of a formal controlled Slice is a controlled dispatch too,
+// and review-verify may only interpret the decisions its attempt received. Before the receive the result
+// at the registered destination is not this round's conclusion.
+test('技术裁决先登记，review-verify 只解释已收原件', async (t) => {
+  const world = await builtinArbitrationWorld(t)
+  const dispatched = await world.tool.execute({
+    action: 'review-verify', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC)
+  assert.equal(dispatched.ok, true, dispatched.text ?? dispatched.reason)
+  assert.equal(dispatched.next, 'arbitrate')
+  assert.equal(dispatched.dispatchMessage ?? null, null)
+  assert.equal(dispatched.delivery.next, 'register')
+  assert.equal(dispatched.delivery.role, 'designer')
+  assert.equal(dispatched.delivery.stage, 'verify')
+  assert.equal(dispatched.delivery.part, SLICE)
+  assert.equal(dispatched.delivery.round, 1)
+  assert.match(String(dispatched.text), /delivery-attempt/)
+
+  const registered = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE, op: 'register',
+    taskId: 'T01', requestId: 'r1', role: 'designer', stage: 'verify', part: SLICE, round: 1,
+    taskBookPath: dispatched.taskBookPath, taskBookSha12: dispatched.sha12
+  }, EXEC)
+  assert.equal(registered.ok, true, registered.text ?? registered.reason)
+  const attempt = await attemptOf(world)
+  const body = await publishArtifact(attempt, `${JSON.stringify({
+    decisions: [{ id: 'S01-R1-1', result: 'refuted', evidence: '执行者已经用空输入跑过，返回 0' }]
+  }, null, 2)}\n`)
+  const receipt = JSON.stringify({
+    status: 'ok',
+    role: 'designer',
+    artifactPath: attempt.artifactPath,
+    artifactSha12: sha12Of(body),
+    summary: '裁决完成',
+    taskBookSha12: attempt.taskBookSha12
+  })
+  const premature = await refusalOf(world.tool.execute({
+    action: 'review-verify', moduleDir: world.moduleDir, sliceId: SLICE, receipt
+  }, EXEC))
+  assert.equal(premature.ok, false)
+  assert.match(premature.message, /receive/)
+  assert.equal((await sliceOf(world)).verify.arbitration.ingestedAt, null)
+
+  await dispatchOnce(world, registered.dispatchMessage, SECOND_DISPATCH)
+  await finishRun(world, receipt, SECOND_DISPATCH)
+  await startedCall(world, attempt)
+  const received = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE,
+    op: 'receive', attemptId: attempt.attemptId, receipt
+  }, EXEC)
+  assert.equal(received.ok, true, received.text ?? received.reason)
+  const verified = await world.tool.execute({
+    action: 'review-verify', moduleDir: world.moduleDir, sliceId: SLICE, receipt
+  }, EXEC)
+  assert.equal(verified.ok, true, verified.text ?? verified.reason)
+  const slice = await sliceOf(world)
+  assert.notEqual(slice.status, 'verifying')
+  const history = Array.isArray(slice.arbitrationHistory) ? slice.arbitrationHistory : []
+  assert.equal(history.length, 1)
+  assert.notEqual(history[0].ingestedAt, null)
+})
+
+/** Drive one V2 implementation dispatch to a received original, without taking the check. */
+async function receivedImplementationOf(t) {
+  const world = await directWorld(t)
+  const written = world.started
+  await writeFileIn(world.repo, SOURCE, 'int Compute(int value) { return value + 2; }\n')
+  const registered = await registerCall(world, {
+    stage: 'implementation', role: 'tasker', part: SLICE,
+    taskBookPath: written.taskBookPath, taskBookSha12: written.sha12
+  })
+  assert.equal(registered.ok, true, registered.text ?? registered.reason)
+  const attempt = await attemptOf(world)
+  const body = await publishArtifact(attempt, deliveryBodyOf())
+  await dispatchOnce(world, registered.dispatchMessage)
+  await finishRun(world, receiptOf(attempt, body))
+  await startedCall(world, attempt)
+  const received = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE,
+    op: 'receive', attemptId: attempt.attemptId, receipt: receiptOf(attempt, body)
+  }, EXEC)
+  assert.equal(received.ok, true, received.text ?? received.reason)
+  return { world, attempt, registered }
+}
+
+// Guard: once the formal built-in channel was selected, a later tool instance neither interprets the
+// old fixed result path nor starts another dispatch with an old book. Reading the received original is
+// allowed only when that instance can still check the real caller and the project authorization.
+test('正式开工后换工具实例：只读已收记录，没有授权不写业务状态，发派发先停', async (t) => {
+  const { world, attempt } = await receivedImplementationOf(t)
+  // A perfectly valid delivery at the old fixed result path is not this Slice's controlled delivery.
+  const oldDefault = join(world.moduleDir, SLICE, 'results', 'S01-impl.json')
+  await mkdir(dirname(oldDefault), { recursive: true })
+  await writeFile(oldDefault, deliveryBodyOf(), 'utf8')
+  const slice = await sliceOf(world)
+  assert.equal(slice.deliveryV2.formalBuiltin?.source, 'slice-start')
+
+  // No delivery adapter and no authorization boundary: the instance can show the records, but the
+  // received original must not become a business state here.
+  const plain = makeTool({})
+  const unauthorized = await refusalOf(plain.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: oldDefault
+  }, EXEC))
+  assert.equal(unauthorized.ok, false)
+  assert.match(unauthorized.message, /授权|适配/)
+  assert.equal(((await sliceOf(world)).checks ?? []).length, 0)
+  const view = await plain.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
+  assert.equal(view.ok, true, view.text ?? view.reason)
+  assert.match(String(view.text), /已收/)
+
+  // The adapter can still be installed while the current grant was taken back after the receipt: the
+  // business state is not written either.
+  const revoked = makeTool({ ...world.installed.toolOptions, deliveryAuthorization: () => 'unauthorized' })
+  const revokedCheck = await refusalOf(revoked.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: attempt.artifactPath
+  }, EXEC))
+  assert.equal(revokedCheck.ok, false)
+  assert.match(revokedCheck.message, /授权/)
+  assert.equal(((await sliceOf(world)).checks ?? []).length, 0)
+
+  // An instance that can still check the caller and the authorization may interpret the received
+  // record, but only that one: the stray old-path file is refused.
+  const recovered = makeTool({ deliveryAuthorization: fakeAuthorization() })
+  const stray = await refusalOf(recovered.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: oldDefault
+  }, EXEC))
+  assert.equal(stray.ok, false)
+  assert.match(stray.message, /原件目的地|登记/)
+  const checked = await recovered.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: attempt.artifactPath
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  assert.notEqual((await sliceOf(world)).status, 'implementing')
+
+  // A new dispatch on this recovered instance is refused before any old book, guidance or record
+  // change is produced.
+  const before = await readModule(world.moduleDir)
+  const rendered = await refusalOf(recovered.execute({
+    action: 'review-render', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC))
+  assert.equal(rendered.ok, false)
+  assert.match(rendered.message, /适配|受控/)
+  const after = await readModule(world.moduleDir)
+  assert.equal(after.revision, before.revision)
+  assert.deepEqual(after.slices.find((item) => item.id === SLICE).reviews ?? [], [])
+})
+
+// Guard: two legal tasks of the same role/stage/part/round must not hide each other. The explicit
+// original of the received task selects it; no identity at all is an ambiguity, not "the newest".
+test('同段轮两个不同任务：显式原件能解释，没有唯一身份就报歧义', async (t) => {
+  const { world, attempt: a01, registered: first } = await receivedImplementationOf(t)
+  const written = world.started
+  const second = await registerCall(world, {
+    taskId: 'T02', requestId: 'r2', stage: 'implementation', role: 'tasker', part: SLICE,
+    taskBookPath: written.taskBookPath, taskBookSha12: written.sha12
+  })
+  assert.equal(second.ok, true, second.text ?? second.reason)
+  const a02 = await attemptOf(world)
+  assert.notEqual(a02.attemptId, a01.attemptId)
+  assert.equal(a02.status, 'reserved')
+
+  const ambiguous = await refusalOf(world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC))
+  assert.equal(ambiguous.ok, false)
+  assert.match(ambiguous.message, /多个尝试|歧义|唯一/)
+  assert.equal(((await sliceOf(world)).checks ?? []).length, 0)
+
+  // The explicit path of A01 is the identity that answers which delivery this step interprets.
+  const checked = await world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: a01.artifactPath
+  }, EXEC)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  const slice = await sliceOf(world)
+  assert.notEqual(slice.status, 'implementing')
+  const live = slice.deliveryV2.attempts.find((item) => item.attemptId === a02.attemptId)
+  assert.equal(live.status, 'reserved')
+  assert.equal(first.artifactPath, a01.artifactPath)
+})
+
+// Guard: a replaced or cancelled attempt of the same task is not revived by naming its old path; the
+// current task attempt is the only one this step may interpret.
+test('同任务已替换的旧号不能被一条路径复活', async (t) => {
+  const world = await directWorld(t)
+  const written = world.started
+  const first = await registerCall(world, {
+    stage: 'implementation', role: 'tasker', part: SLICE,
+    taskBookPath: written.taskBookPath, taskBookSha12: written.sha12
+  })
+  assert.equal(first.ok, true, first.text ?? first.reason)
+  const a01 = await attemptOf(world)
+  const cancelled = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE,
+    op: 'cancel', attemptId: a01.attemptId
+  }, EXEC)
+  assert.equal(cancelled.ok, true, cancelled.text ?? cancelled.reason)
+  const second = await registerCall(world, { requestId: 'r2', stage: 'implementation', role: 'tasker', part: SLICE, taskBookPath: written.taskBookPath, taskBookSha12: written.sha12 })
+  assert.equal(second.ok, true, second.text ?? second.reason)
+  const a02 = await attemptOf(world)
+  assert.equal(a02.status, 'reserved')
+  const afterRegister = await sliceOf(world)
+  const replaced = afterRegister.deliveryV2.attempts.find((item) => item.attemptId === a01.attemptId)
+  assert.equal(replaced.status, 'replaced')
+  await publishArtifact(a01, deliveryBodyOf())
+  const revived = await refusalOf(world.tool.execute({
+    action: 'check', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: a01.artifactPath
+  }, EXEC))
+  assert.equal(revived.ok, false)
+  assert.match(revived.message, /替换|取消|结束/)
+  assert.equal(((await sliceOf(world)).checks ?? []).length, 0)
+})
+
+// Guard: a late execution record of an attempt that was already replaced only adds its own history;
+// it must not turn the task active again or take the current pointer from the live attempt.
+test('旧号被替换后，迟到的外部执行证据只补记自己，不抢任务指针', async (t) => {
+  const world = await directWorld(t)
+  const module = await readModule(world.moduleDir)
+  const slice = module.slices.find((item) => item.id === SLICE)
+  const generation = Number.isInteger(module.planGeneration) ? module.planGeneration : 1
+  const dispatchOf = (id) => ({
+    dispatchId: id, role: 'designer', stage: 'design', cli: 'claude', model: '', effortLevel: '',
+    outDir: join(world.moduleDir, SLICE, 'dispatches', id), cwd: world.repo, taskBookPath: '', taskBookSha12: '',
+    part: null, round: null,
+    at: '2026-01-01T00:00:00.000Z'
+  })
+  const attemptOfRecord = (fields) => ({
+    requestId: '', requestSha: '', role: 'designer', stage: 'design', part: null, round: null,
+    sliceId: SLICE, planGeneration: generation, policyId: slice.deliveryV2.policy.policyId,
+    taskBookPath: '', taskBookSha12: '', inputVersion: null, session: 'lead-1', channel: 'external',
+    status: 'reserved', startState: 'unknown', budget: { reserved: true, spent: false },
+    hostStart: null, createdAt: '2026-01-01T00:00:00.000Z', startedAt: null, receivedAt: null,
+    endedAt: null, result: null, lateReceipts: [], ...fields
+  })
+  slice.deliveryV2.attempts = [
+    attemptOfRecord({
+      attemptId: 'A01', taskId: 'T01', requestId: 'r1', externalDispatch: dispatchOf('D-old'),
+      startPermit: { claimId: 'claim-old', at: '2026-01-01T00:00:00.000Z', tool: 'external_agent_run', session: 'lead-1' },
+      status: 'replaced', budget: { reserved: false, spent: true }, replacedBy: 'A02'
+    }),
+    attemptOfRecord({
+      attemptId: 'A02', taskId: 'T01', requestId: 'r2', externalDispatch: dispatchOf('D-new'),
+      startPermit: { claimId: 'claim-new', at: '2026-01-01T00:00:00.000Z', tool: 'external_agent_run', session: 'lead-1' }
+    })
+  ]
+  slice.deliveryV2.tasks = [{
+    taskId: 'T01', role: 'designer', stage: 'design', part: null, round: null, status: 'active',
+    currentAttemptId: 'A02', attemptCount: 2,
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z'
+  }]
+  await writeJson(join(world.moduleDir, 'module.json'), module)
+  const recorded = await recordExternalExecution({
+    moduleDir: world.moduleDir, sliceId: SLICE, attemptId: 'A01', claimId: 'claim-old',
+    dispatchId: 'D-old', jobId: 'job-old', session: 'lead-1',
+    startedAt: '2026-01-01T00:00:00.000Z', endedAt: '2026-01-01T00:01:00.000Z',
+    status: 'completed', at: '2026-01-01T00:01:00.000Z'
+  })
+  assert.equal(recorded.changed, true, recorded.reason)
+  const after = await sliceOf(world)
+  const old = after.deliveryV2.attempts.find((item) => item.attemptId === 'A01')
+  const live = after.deliveryV2.attempts.find((item) => item.attemptId === 'A02')
+  assert.equal(old.externalRun.jobId, 'job-old')
+  assert.equal(old.status, 'replaced')
+  assert.deepEqual(old.budget, { reserved: false, spent: true })
+  assert.equal(after.deliveryV2.tasks[0].currentAttemptId, 'A02')
+  assert.equal(after.deliveryV2.tasks[0].status, 'active')
+  assert.equal(live.status, 'reserved')
+  assert.deepEqual(live.budget, { reserved: true, spent: false })
+})
+
+// Guard: the formal built-in selection is persistent and one-way, and it is never inferred from an
+// external record or from a status a person filled in. The dispatch accounting follows that same
+// selection: merely having the protocol record no longer hands out a free dispatch.
+test('正式内置选择只由持久写入或可信内置事实构成，计数跟着真实选择走', () => {
+  const base = { id: SLICE, status: 'implementing', deliveryV2: createDelivery({ risk: 'medium' }) }
+  assert.equal(formalBuiltinSelectionOf(base), null)
+  assert.equal(isFormalBuiltinSlice(base), false)
+  assert.equal(v2DispatchAccounted(base), false)
+  assert.equal(v2DispatchAccounted(base, { pilot: true }), true)
+
+  const marked = { ...base, deliveryV2: { ...base.deliveryV2 } }
+  assert.equal(markFormalBuiltin(marked, { at: '2026-01-01T00:00:00.000Z', source: 'slice-start' }), true)
+  assert.deepEqual(formalBuiltinSelectionOf(marked), { at: '2026-01-01T00:00:00.000Z', source: 'slice-start' })
+  assert.equal(isFormalBuiltinSlice(marked), true)
+  assert.equal(v2DispatchAccounted(marked), true)
+  // One-way: a later write never replaces the selection that already opened the channel.
+  assert.equal(markFormalBuiltin(marked, { at: '2026-01-02T00:00:00.000Z', source: 'review-render' }), false)
+
+  // A record written before the marker existed is recognized by its own trusted controlled facts.
+  const oldBuiltin = {
+    ...base,
+    deliveryV2: {
+      ...base.deliveryV2,
+      attempts: [{ attemptId: 'A01', channel: 'builtin', startPermit: { claimId: 'c1' } }]
+    }
+  }
+  assert.equal(isFormalBuiltinSlice(oldBuiltin), true)
+  // An external record and a hand-filled status are not built-in controlled facts.
+  const externalAttempt = {
+    ...base,
+    deliveryV2: {
+      ...base.deliveryV2,
+      attempts: [{ attemptId: 'A01', channel: 'external', externalDispatch: { dispatchId: 'D1' } }]
+    }
+  }
+  assert.equal(isFormalBuiltinSlice(externalAttempt), false)
+  // An external registration still belongs to the V2 ledger, so its dispatches keep being accounted there.
+  assert.equal(v2DispatchAccounted(externalAttempt), true)
+  const handFilled = {
+    ...base,
+    deliveryV2: {
+      ...base.deliveryV2,
+      attempts: [{ attemptId: 'A01', channel: 'builtin', status: 'running', budget: { reserved: false, spent: true } }]
+    }
+  }
+  assert.equal(isFormalBuiltinSlice(handFilled), false)
+  assert.equal(v2DispatchAccounted(handFilled), false)
+})
+
+// Guard: on a Slice that already selected the formal built-in channel, an evidence-driven failure keeps
+// its records but cuts off the old continuation: no old Tasker dispatch, no task restore, no count, no
+// old watch or reminder. The Lead is told to continue through a new controlled registration instead.
+test('正式已选后证据改判失败只留证据，不再续派旧 Tasker', async (t) => {
+  const { world } = await checkedWorld(t)
+  const before = await sliceOf(world)
+  assert.equal(before.deliveryV2.formalBuiltin?.source, 'slice-start')
+  const beforeLegacy = {
+    total: before.dispatches ?? 0,
+    usage: before.usage?.[SLICE]?.dispatches ?? 0
+  }
+  const beforeAttempts = (before.deliveryV2.attempts ?? []).length
+  const module = await readModule(world.moduleDir)
+  module.workspaces.main.build = [{ name: 'unity', command: 'Unity -batchmode -quit', external: true }]
+  await writeJson(join(world.moduleDir, 'module.json'), module)
+  const failed = await world.tool.execute({
+    action: 'evidence-add', moduleDir: world.moduleDir, sliceId: SLICE,
+    evidenceKind: 'build', by: 'lead', name: 'unity', passed: false,
+    output: 'Build finished with 3 errors'
+  }, EXEC)
+  assert.equal(failed.ok, false, failed.text ?? String(failed.reason))
+  assert.equal(failed.sendBack, false)
+  assert.equal(failed.dispatchMessage ?? null, null)
+  assert.equal(failed.dispatchHint ?? null, null)
+  assert.match(String(failed.text), /失败已.*记录/)
+  assert.match(String(failed.text), /没有派|没有扣次数/)
+  assert.match(String(failed.text), /delivery-attempt/)
+  const after = await sliceOf(world)
+  assert.equal(after.status, 'implementing')
+  assert.equal(after.checks.at(-1).passed, false)
+  assert.equal((after.verifications ?? []).some((entry) => entry.passed === false), true)
+  assert.equal(after.dispatchWatch, undefined)
+  assert.deepEqual({
+    total: after.dispatches ?? 0,
+    usage: after.usage?.[SLICE]?.dispatches ?? 0
+  }, beforeLegacy)
+  assert.equal((after.deliveryV2.attempts ?? []).length, beforeAttempts)
 })
