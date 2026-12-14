@@ -12,6 +12,7 @@ function fakeContext() {
   const injected = []
   const routes = []
   const fetchRoutes = []
+  const events = []
   const ctx = {
     skills: {
       registerProvider(create) {
@@ -19,7 +20,10 @@ function fakeContext() {
         return () => {}
       }
     },
-    on() { return () => {} },
+    on(name) {
+      events.push(name)
+      return () => {}
+    },
     inject(services, callback) {
       injected.push(services)
       if (services[0] === 'tools') {
@@ -68,7 +72,7 @@ function fakeContext() {
     },
     logger: { warn() {} }
   }
-  return { ctx, registered, injected, routes, fetchRoutes }
+  return { ctx, registered, injected, routes, fetchRoutes, events }
 }
 
 test('apply registers the module tool and the external agent tool', async () => {
@@ -84,6 +88,27 @@ test('apply registers the module tool and the external agent tool', async () => 
   for (const services of injected) {
     assert.equal(services.includes('workflowEngine'), false)
   }
+})
+
+test('the default host installs no delivery witness and subscribes no extra events', async () => {
+  const { apply } = await import('../lib/index.js')
+  const { ctx, events } = fakeContext()
+
+  await apply(ctx, {})
+
+  // The plugin itself never opens the isolated delivery exercise: it must not create a second witness
+  // or subscribe the same host events again, because that listener would retain message text of
+  // ordinary conversations for a protocol this host never enabled.
+  assert.deepEqual([...new Set(events)].sort(), [
+    'agent/assistant-stream',
+    'agent/inbox/claimed',
+    'dispose',
+    'loader/volatile-update',
+    'session/event',
+    'subagent/end',
+    'subagent/start'
+  ])
+  assert.equal(events.length, new Set(events).size)
 })
 
 test('apply serves the external CLI discovery route next to the legacy model route', async () => {
