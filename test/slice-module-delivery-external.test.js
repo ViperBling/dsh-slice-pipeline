@@ -22,7 +22,7 @@ import { attemptBudgetOf } from '../lib/slice-module/delivery-attempt.js'
 import {
   createExternalDeliveryAdapter, externalArtifactPathOf, EXTERNAL_CHANNEL
 } from '../lib/slice-module/delivery-external.js'
-import { createDelivery } from '../lib/slice-module/delivery-contract.js'
+import { createCandidate, createDelivery } from '../lib/slice-module/delivery-contract.js'
 import { installExternalDeliveryPilot } from '../lib/slice-module/delivery-host.js'
 import { dispatchDirOf } from '../lib/slice-module/external-dispatch.js'
 import { readModule } from '../lib/slice-module/store.js'
@@ -501,6 +501,9 @@ async function arbitrationWorld(t) {
   delivery.policy.authorization = {
     quote: '按这个来', source: 'user', at: '2026-01-01T00:00:00.000Z', asOf: SLICE
   }
+  // A verification round only judges a frozen candidate: this fixture records the one the real check
+  // would have frozen for this snapshot and policy, so the dispatch has a verifiable input version.
+  delivery.candidate = createCandidate({ snapshotId: head, policyId: delivery.policy.policyId })
   Object.assign(slice, {
     status: 'verifying',
     reviewFlow: 2,

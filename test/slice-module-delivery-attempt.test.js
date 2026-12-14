@@ -942,7 +942,8 @@ test('a start binding needs the host message identity and one run maps to one at
   assert.equal(replanned.attemptId, null)
   assert.match(replanned.reason, /原件/)
 
-  // Attempt numbers repeat in every Slice as well: a dispatch of S01 cannot start S02's A01.
+// Attempt numbers repeat in every Slice as well: a dispatch of the first Slice cannot start the
+// other Slice's A01.
   const otherSlice = startBindingOf({
     attempts: [attempt({ sliceId: 'S02', artifactPath: '/tmp/mod/S02/results/g1-A01.json' })],
     pending,
@@ -1334,8 +1335,8 @@ test('delivery reminders follow the attempt number and status names each attempt
   const watching = await statusOf(world.tool, world.moduleDir)
   assert.equal(watching.ok, true, watching.text ?? watching.reason)
   assert.match(watching.text, /交付尝试/)
-  assert.match(watching.text, /S01 第 1 代 A01（Tasker，任务 T01）/)
-  assert.match(watching.text, /S01 第 1 代 A02（Tasker，任务 T02）/)
+  assert.match(watching.text, new RegExp(`${SLICE} 第 1 代 A01（Tasker，任务 T01）`))
+  assert.match(watching.text, new RegExp(`${SLICE} 第 1 代 A02（Tasker，任务 T02）`))
   assert.match(watching.text, /在途/)
   assert.match(watching.text, /35 分钟/)
   assert.match(watching.text, /30 分钟/)
@@ -1393,8 +1394,8 @@ test('delivery reminders follow the attempt number and status names each attempt
   assert.equal(fake.activeIds().includes(secondReminderId), true)
 
   const afterReceive = await statusOf(world.tool, world.moduleDir)
-  assert.match(afterReceive.text, /已收 S01 第 1 代 A01（Tasker，任务 T01）/)
-  assert.match(afterReceive.text, /在途 S01 第 1 代 A02（Tasker，任务 T02）/)
+  assert.match(afterReceive.text, new RegExp(`已收 ${SLICE} 第 1 代 A01（Tasker，任务 T01）`))
+  assert.match(afterReceive.text, new RegExp(`在途 ${SLICE} 第 1 代 A02（Tasker，任务 T02）`))
 
   // Two Slices and two plans can both hold an A01: the line has to keep them apart, name what came
   // back, keep cancelled attempts as history, and never time an attempt from a bare time.
@@ -1444,16 +1445,16 @@ test('delivery reminders follow the attempt number and status names each attempt
     ]
   }
   const pureText = statusTextOfModule(pureModule)
-  assert.match(pureText, /S01 第 1 代 A01/)
-  assert.match(pureText, /S02 第 1 代 A01/)
+  assert.match(pureText, new RegExp(`${SLICE} 第 1 代 A01`))
+  assert.match(pureText, new RegExp(`${DEPENDENT} 第 1 代 A01`))
   assert.match(pureText, /任务 T01/)
   assert.match(pureText, /任务 T09/)
-  assert.match(pureText, /已收 S01 第 1 代 A02/)
-  assert.match(pureText, /待核实 S01 第 1 代 A04/)
+  assert.match(pureText, new RegExp(`已收 ${SLICE} 第 1 代 A02`))
+  assert.match(pureText, new RegExp(`待核实 ${SLICE} 第 1 代 A04`))
   assert.match(pureText, /历史/)
   assert.match(pureText, /A03/)
   assert.match(pureText, /预占还占着额度/)
-  assert.equal(/超时 S01 第 1 代 A04/.test(pureText), false, pureText)
+  assert.equal(new RegExp(`超时 ${SLICE} 第 1 代 A04`).test(pureText), false, pureText)
 
   // A module that only carries cancelled attempts still says what happened instead of an empty line.
   const cancelledOnly = {
@@ -1472,7 +1473,7 @@ test('delivery reminders follow the attempt number and status names each attempt
   }
   const cancelledText = statusTextOfModule(cancelledOnly)
   assert.match(cancelledText, /没有在途的/)
-  assert.match(cancelledText, /S01 第 1 代 A01/)
+  assert.match(cancelledText, new RegExp(`${SLICE} 第 1 代 A01`))
   assert.match(cancelledText, /已取消/)
   assert.equal(/交付尝试：。/u.test(cancelledText), false, cancelledText)
 })
@@ -1492,7 +1493,7 @@ test('delivery reminders degrade to passive without arranging anything', async (
   assert.equal(off.createCalls().length, 0)
   assert.deepEqual(off.activeIds(), [])
   const offStatus = await statusOf(offWorld.tool, offWorld.moduleDir)
-  assert.match(offStatus.text, /S01 第 1 代 A01/)
+  assert.match(offStatus.text, new RegExp(`${SLICE} 第 1 代 A01`))
   assert.match(offStatus.text, /超时提醒已关闭/)
   assert.equal(/⏰/.test(offStatus.text), false, offStatus.text)
   const offBefore = await readModule(offWorld.moduleDir)
@@ -1511,7 +1512,7 @@ test('delivery reminders degrade to passive without arranging anything', async (
   assert.equal(plainStarted.reminder.state, 'unavailable')
   assert.match(plainStarted.text, /到点提醒不可用/)
   const plainStatus = await statusOf(plainWorld.tool, plainWorld.moduleDir)
-  assert.match(plainStatus.text, /在途 S01 第 1 代 A01/)
+  assert.match(plainStatus.text, new RegExp(`在途 ${SLICE} 第 1 代 A01`))
 
   // A channel-`external` registration is not the built-in shape with a different label. Without the
   // explicit external adapter it is refused before any record, allowance or timer exists, and an
@@ -1615,14 +1616,14 @@ test('delivery reminders degrade to passive without arranging anything', async (
   assert.equal(expired.status, 'running')
   assert.equal(expired.reminder, undefined)
   const expiredStatus = await statusOf(expiredWorld.tool, expiredWorld.moduleDir)
-  assert.match(expiredStatus.text, /超时 S01 第 1 代 A01/)
+  assert.match(expiredStatus.text, new RegExp(`超时 ${SLICE} 第 1 代 A01`))
   assert.match(expiredStatus.text, /40 分钟/)
   assert.match(expiredStatus.text, /不判定这些尝试已经失败/)
   clock.at = '2026-02-03T04:30:00.000Z'
   const restarted = makeTool({ seam, schedule: expiredFake.schedule, clock: () => clock.at })
   const restartedStatus = await statusOf(restarted, expiredWorld.moduleDir)
   assert.equal(restartedStatus.ok, true, restartedStatus.text)
-  assert.match(restartedStatus.text, /超时 S01 第 1 代 A01/)
+  assert.match(restartedStatus.text, new RegExp(`超时 ${SLICE} 第 1 代 A01`))
   assert.equal(restartedStatus.handoff, undefined)
   assert.equal(restartedStatus.dispatchMessage, undefined)
   assert.equal(expiredFake.createCalls().length, expiredLegacy)
@@ -1642,7 +1643,7 @@ test('delivery reminders degrade to passive without arranging anything', async (
   assert.equal(cancelled.reminder.state, 'nothing')
   const cancelledStatus = await statusOf(cancelledWorld.tool, cancelledWorld.moduleDir)
   assert.match(cancelledStatus.text, /没有在途的/)
-  assert.match(cancelledStatus.text, /S01 第 1 代 A01/)
+  assert.match(cancelledStatus.text, new RegExp(`${SLICE} 第 1 代 A01`))
   assert.match(cancelledStatus.text, /已取消/)
   assert.equal(/交付尝试：。/u.test(cancelledStatus.text), false, cancelledStatus.text)
 })
