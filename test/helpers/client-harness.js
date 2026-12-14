@@ -7,7 +7,11 @@ function flatten(items) {
 }
 
 function createReact() {
+  // Effects queued during a render; `mount` returns a `flushEffects` hook that
+  // runs them once, so a component's first read can really be observed.
+  const effects = []
   return {
+    effects,
     createElement(type, props, ...children) {
       return { type, props: props || {}, children: flatten(children) }
     },
@@ -26,7 +30,9 @@ function createReact() {
     useRef(initial) {
       return { current: initial }
     },
-    useEffect() {}
+    useEffect(fn) {
+      effects.push(fn)
+    }
   }
 }
 
@@ -94,8 +100,20 @@ export async function loadClientHarness() {
     throw new Error('unexpected require: ' + id)
   })
 
-  function mount(value, revision = 1) {
+  /**
+   * Render the plugin settings section against a fixed config snapshot.
+   *
+   * The trailing `settings.section.icon` registration must not replace the
+   * section component, so the section registration is the one rendered. Render
+   * effects do not run on their own; a test that needs the page's first reads
+   * calls the returned `flushEffects`, which also runs their cleanup.
+   * @param value - the config value the snapshot holds.
+   * @param revision - the snapshot revision.
+   * @param options - `{ catalog }` overrides the fake `remote.models.catalog`.
+   */
+  function mount(value, revision = 1, { catalog = async () => ({ ok: true, value: { groups: [] } }) } = {}) {
     const writes = stateWrites = []
+    react.effects.length = 0
     const mutations = []
     const registration = {}
     const form = {
@@ -106,22 +124,42 @@ export async function loadClientHarness() {
     const ctx = {
       configForms: { get: () => form },
       slots: {
-        inject(name, fn) { registration.slot = name; return fn() },
-        register(def, Component) { registration.def = def; registration.Component = Component; return () => {} }
+        inject(_name, fn) { return fn() },
+        register(def, Component) {
+          if (def?.name === 'settings.section') {
+            registration.def = def
+            registration.Component = Component
+          }
+          return () => {}
+        }
       },
       remote: {
-        session: { modelCatalog: async () => {} },
+        models: { catalog },
         $on: () => () => {}
       },
       on: () => () => {}
     }
     exports.apply(ctx)
+    if (typeof registration.Component !== 'function') {
+      throw new Error('client.js registered no settings section')
+    }
     const tree = render({ type: registration.Component, props: {}, children: [] })
+    /** Run the rendered component's effects once, await their first async work, then clean up. */
+    async function flushEffects() {
+      const cleanups = []
+      for (const effect of react.effects) {
+        const cleanup = effect()
+        if (typeof cleanup === 'function') cleanups.push(cleanup)
+      }
+      await new Promise((resolve) => setImmediate(resolve))
+      for (const cleanup of cleanups) cleanup()
+    }
     return {
       tree,
       registration,
       mutations,
       stateWrites: writes,
+      flushEffects,
       byField: (id) => findField(tree, id),
       text: () => {
         const out = []
@@ -134,9 +172,9 @@ export async function loadClientHarness() {
   /**
    * Render the progress tab against a fixed jobs snapshot.
    *
-   * React effects do not run in this harness, so the component is rendered once
-   * from the snapshot alone: no polling timer, no observation and no fetch is
-   * ever started, and there is nothing left running after the call.
+   * Render effects are not flushed here, so the component is rendered once from
+   * the snapshot alone: no polling timer, no observation and no fetch is ever
+   * started, and there is nothing left running after the call.
    * @param options - `{ value, sessionId, rows, observed }`.
    */
   function mountProgressTab({ value = {}, sessionId = 'session-1', rows = [], observed = {} } = {}) {
@@ -162,7 +200,7 @@ export async function loadClientHarness() {
         register(def, Component) { registration.def = def; registration.Component = Component; return () => {} }
       },
       remote: {
-        session: { modelCatalog: async () => {} },
+        models: { catalog: async () => ({ ok: true, value: { groups: [] } }) },
         $on: () => () => {}
       },
       on: () => () => {},
