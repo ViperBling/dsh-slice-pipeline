@@ -25,12 +25,17 @@ import {
 import { attemptStartStateOf, startBindingOf, startProofOf } from '../lib/slice-module/delivery-binding.js'
 import { createDeliveryStartSeam } from '../lib/slice-module/delivery-witness.js'
 import { applyAttempt, attemptArtifactPathOf, attemptBudgetOf, attemptViewOf } from '../lib/slice-module/delivery-attempt.js'
+import { attemptObservationReportOf, attemptObservationStatusText } from '../lib/slice-module/delivery-observation.js'
 import { pathKey } from '../lib/slice-module/fs-utils.js'
 import { readModule } from '../lib/slice-module/store.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
+import { createBudget } from '../lib/slice-metrics/budget.js'
+import { readPartitionFile, resolvePartitionIdentity } from '../lib/slice-metrics/capture-store.js'
+import { createMetricsCollector } from '../lib/slice-metrics/collector.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  commitAll, fakeAgentTeams, fakeTools, initParams, initRepo, outlineSlices, tempDir, writeFileIn, writeJson
+  commitAll, fakeAgentTeams, fakeSchedule, fakeTools, initParams, initRepo, outlineSlices, tempDir,
+  writeFileIn, writeJson
 } from './helpers/slice-module.js'
 
 /** The session that drives every action of this file. */
@@ -153,22 +158,31 @@ function fakePublisher() {
  *   default), and `publisher` is the host publish-record double (no publisher means no publish seam)
  * @returns the canonical tool
  */
-function makeTool({ budget = DEFAULT_BUDGET, seam = null, subagents = undefined, authorize = null, publisher = null } = {}) {
+function makeTool({
+  budget = DEFAULT_BUDGET, seam = null, subagents = undefined, authorize = null, publisher = null,
+  schedule = undefined, clock = null, metrics = undefined, reminderMinutes = 40
+} = {}) {
   const board = fakeAgentTeams()
   const service = subagents === undefined ? fakeSubagents() : subagents
   return toCanonicalDefinition(createSliceModuleTool({
     pluginRoot: PLUGIN_ROOT,
-    getConfig: () => ({ ...FULL_CONFIG, budget: { ...budget } }),
+    getConfig: () => ({ ...FULL_CONFIG, budget: { ...budget }, convergenceReminderMinutes: reminderMinutes }),
     getTeams: () => board.teams,
     getTools: () => fakeTools(),
-    getSchedule: () => undefined,
+    getSchedule: () => schedule,
     getSubagents: () => service ?? undefined,
-    now: () => NOW,
+    now: typeof clock === 'function' ? clock : () => NOW,
+    metrics,
     deliveryPilot: true,
     deliveryAuthorization: typeof authorize === 'function' ? authorize : fakeAuthorization(),
     ...(typeof seam === 'function' ? { deliveryAttemptStart: seam } : {}),
     ...(publisher === null ? {} : { deliveryArtifactProvenance: (facts) => publisher.provenance(facts) })
   }).definition)
+}
+
+/** The path spelling the reminder text uses, so a test can look for the module directory in it. */
+function slash(value) {
+  return String(value).replaceAll('\\', '/')
 }
 
 /**
@@ -1226,4 +1240,617 @@ test('a revocation after the entry check stops the write inside the lock', async
   const after = await readModule(world.moduleDir)
   assert.equal(after.revision, before.revision)
   assert.deepEqual((await firstSliceOf(world)).deliveryV2.attempts, [])
+})
+
+// The reminder and the status line follow the attempt number, not one watch per Slice: two dispatches
+// of one role and round are two attempts with two timers, and finishing, repeating or taking a late
+// receipt for one of them must never cancel, replace or renumber the other one.
+
+/** The one attempt record the module stores for a number, or undefined. */
+async function attemptByIdOf(world, attemptId) {
+  const slice = await firstSliceOf(world)
+  return slice.deliveryV2.attempts.find((item) => item.attemptId === attemptId)
+}
+
+/** The one reminder the module stores for an attempt number. */
+async function attemptReminderIdOf(world, attemptId) {
+  return (await attemptByIdOf(world, attemptId))?.reminder?.scheduleId
+}
+
+/** Ask the module for its summary with the same Lead call the tests use everywhere else. */
+function statusOf(tool, moduleDir) {
+  return tool.execute({ action: 'status', moduleDir }, EXEC)
+}
+
+/** The host run one attempt is credited with, so two attempts never share a run. */
+function runOfAttempt(attemptId, overrides = {}) {
+  // The two attempts of the first case keep the short child names their settlements use; any further
+  // attempt gets its own child and run from its number.
+  const tag = attemptId === 'A01' ? 'a' : (attemptId === 'A02' ? 'b' : attemptId.toLowerCase())
+  return { ...RUN, childId: `child-${tag}`, runId: `run-${tag}`, messageId: `msg-${tag}`, ...overrides }
+}
+
+/** A complete host run a hand-made attempt record can carry. */
+function runRecordOf(sliceId, attemptId, observedAt = NOW) {
+  return { ...runOfAttempt(attemptId, { observedAt }), sliceId, planGeneration: 1 }
+}
+
+/** The status line of one hand-made module document. */
+function statusTextOfModule(module, now = NOW, limit = 40) {
+  return attemptObservationStatusText(
+    attemptObservationReportOf(module, { convergenceReminderMinutes: limit }, now)
+  )
+}
+
+test('delivery reminders follow the attempt number and status names each attempt', async (t) => {
+  const clock = { at: '2026-02-03T04:05:06.000Z' }
+  const fake = fakeSchedule()
+  const publisher = fakePublisher()
+  const seam = async ({ attemptId }) => ({
+    state: 'started',
+    run: runOfAttempt(attemptId, {
+      observedAt: attemptId === 'A01' ? '2026-02-03T03:30:00.000Z' : '2026-02-03T03:35:00.000Z'
+    })
+  })
+  const world = await pilotWorld(t, { seam, publisher, schedule: fake.schedule, clock: () => clock.at })
+  // The start of this world already arranged one reminder for its own built-in dispatch; from here on
+  // every new timer belongs to one delivery attempt.
+  const legacyCalls = fake.createCalls().length
+  assert.equal(legacyCalls, 1)
+
+  await registerCall(world, { taskId: 'T01', requestId: 'r1' })
+  await registerCall(world, { taskId: 'T02', requestId: 'r2' })
+  // Same role, same round, two tasks: the second registration is a second attempt, not a replacement.
+  assert.equal((await firstSliceOf(world)).deliveryV2.attempts.length, 2)
+  const firstStarted = await attemptCall(world, 'started', { attemptId: 'A01' })
+  assert.equal(firstStarted.ok, true, firstStarted.text ?? firstStarted.reason)
+  const secondStarted = await attemptCall(world, 'started', { attemptId: 'A02' })
+  assert.equal(secondStarted.ok, true, secondStarted.text ?? secondStarted.reason)
+  assert.equal(fake.createCalls().length, legacyCalls + 2)
+
+  const [firstCall, secondCall] = fake.createCalls().slice(-2)
+  assert.deepEqual(firstCall.request.timing, { kind: 'at', at: '2026-02-03T04:10:00.000Z' })
+  assert.deepEqual(secondCall.request.timing, { kind: 'at', at: '2026-02-03T04:15:00.000Z' })
+  assert.deepEqual(firstCall.request.target, { kind: 'session', sessionId: 'lead-1' })
+  assert.equal(firstCall.actorSessionId, 'lead-1')
+  assert.ok(firstCall.request.prompt.includes(slash(world.moduleDir)), firstCall.request.prompt)
+  assert.match(firstCall.request.prompt, /A01/)
+  assert.match(firstCall.request.prompt, /第 1 代/)
+  assert.match(firstCall.request.prompt, /不要据此重新派发/)
+  assert.match(secondCall.request.prompt, /A02/)
+  assert.match(firstStarted.text, /已安排到点提醒/)
+  const firstReminderId = await attemptReminderIdOf(world, 'A01')
+  const secondReminderId = await attemptReminderIdOf(world, 'A02')
+  assert.equal(typeof firstReminderId, 'string')
+  assert.equal(typeof secondReminderId, 'string')
+  assert.notEqual(firstReminderId, secondReminderId)
+
+  // Both attempts are visible at the same time, each with its own Slice, generation, task and time.
+  const watching = await statusOf(world.tool, world.moduleDir)
+  assert.equal(watching.ok, true, watching.text ?? watching.reason)
+  assert.match(watching.text, /交付尝试/)
+  assert.match(watching.text, /S01 第 1 代 A01（Tasker，任务 T01）/)
+  assert.match(watching.text, /S01 第 1 代 A02（Tasker，任务 T02）/)
+  assert.match(watching.text, /在途/)
+  assert.match(watching.text, /35 分钟/)
+  assert.match(watching.text, /30 分钟/)
+
+  // A repeated start on a later clock is the same proven transition: no new timer, no new revision, and
+  // the same reminder time stays.
+  const beforeReplay = await readModule(world.moduleDir)
+  clock.at = '2026-02-03T05:00:00.000Z'
+  const replayedStart = await attemptCall(world, 'started', { attemptId: 'A01' })
+  assert.equal(replayedStart.ok, true, replayedStart.text ?? replayedStart.reason)
+  assert.equal(replayedStart.changed, false)
+  assert.equal(replayedStart.revision, beforeReplay.revision)
+  assert.equal((await readModule(world.moduleDir)).revision, beforeReplay.revision)
+  assert.equal(fake.createCalls().length, legacyCalls + 2)
+  assert.equal(await attemptReminderIdOf(world, 'A01'), firstReminderId)
+  clock.at = '2026-02-03T04:05:06.000Z'
+
+  // The first attempt hands its original in: only its own timer goes away.
+  const first = await attemptByIdOf(world, 'A01')
+  const artifact = await writeArtifact(first.artifactPath)
+  publisher.published({
+    moduleDir: world.moduleDir, sliceId: SLICE, planGeneration: 1, attemptId: 'A01',
+    runId: runOfAttempt('A01').runId, artifactPath: artifact.path, sha256: await sha256Of(artifact.path)
+  })
+  const received = await attemptCall(world, 'receive', { attemptId: 'A01', resultPath: artifact.path })
+  assert.equal(received.ok, true, received.text ?? received.reason)
+  assert.equal(received.reminder.state, 'cancelled')
+  assert.equal(await attemptReminderIdOf(world, 'A01'), undefined)
+  assert.equal(await attemptReminderIdOf(world, 'A02'), secondReminderId)
+  assert.equal(fake.activeIds().includes(secondReminderId), true)
+  assert.equal(fake.activeIds().includes(firstReminderId), false)
+
+  // Repeating the receipt and replaying the start of the finished attempt are no-ops for the other
+  // timer: neither an old answer nor a retried event may cancel a newer attempt's reminder.
+  const beforeRepeat = await readModule(world.moduleDir)
+  const repeated = await attemptCall(world, 'receive', { attemptId: 'A01', resultPath: artifact.path })
+  assert.equal(repeated.ok, true, repeated.text ?? repeated.reason)
+  assert.equal(repeated.changed, false)
+  assert.equal(repeated.revision, beforeRepeat.revision)
+  assert.equal(repeated.reminder, undefined)
+  const replayedFinished = await attemptCall(world, 'started', { attemptId: 'A01' })
+  assert.equal(replayedFinished.ok, true, replayedFinished.text ?? replayedFinished.reason)
+  assert.equal(replayedFinished.changed, false)
+  assert.equal(replayedFinished.revision, beforeRepeat.revision)
+  assert.equal(await attemptReminderIdOf(world, 'A02'), secondReminderId)
+  assert.equal(fake.createCalls().length, legacyCalls + 2)
+  assert.equal(fake.activeIds().includes(secondReminderId), true)
+
+  // A different byte set for the finished attempt is refused, and still touches nothing of the other one.
+  await writeArtifact(first.artifactPath, '{"done":false}\n')
+  const late = await refusalOf(() => attemptCall(world, 'receive', {
+    attemptId: 'A01', resultPath: first.artifactPath
+  }))
+  assert.match(late, /对不上|字节不同/)
+  assert.equal(fake.activeIds().includes(secondReminderId), true)
+
+  const afterReceive = await statusOf(world.tool, world.moduleDir)
+  assert.match(afterReceive.text, /已收 S01 第 1 代 A01（Tasker，任务 T01）/)
+  assert.match(afterReceive.text, /在途 S01 第 1 代 A02（Tasker，任务 T02）/)
+
+  // Two Slices and two plans can both hold an A01: the line has to keep them apart, name what came
+  // back, keep cancelled attempts as history, and never time an attempt from a bare time.
+  const pureModule = {
+    planGeneration: 1,
+    slices: [
+      {
+        id: 'S01',
+        status: 'implementing',
+        deliveryV2: {
+          schema: 1,
+          attempts: [
+            {
+              attemptId: 'A01', taskId: 'T01', role: 'tasker', status: 'running',
+              sliceId: 'S01', planGeneration: 1, hostStart: runRecordOf('S01', 'A01'),
+              budget: { reserved: false, spent: true }
+            },
+            {
+              attemptId: 'A02', taskId: 'T02', role: 'tasker', status: 'received',
+              sliceId: 'S01', planGeneration: 1, hostStart: runRecordOf('S01', 'A02'),
+              budget: { reserved: false, spent: true }
+            },
+            {
+              attemptId: 'A03', taskId: 'T03', role: 'tasker', status: 'cancelled',
+              sliceId: 'S01', planGeneration: 1, hostStart: null, budget: { reserved: true, spent: false }
+            },
+            {
+              attemptId: 'A04', taskId: 'T04', role: 'reviewer', status: 'running',
+              sliceId: 'S01', planGeneration: 1, hostStart: { observedAt: NOW },
+              budget: { reserved: false, spent: true }
+            }
+          ]
+        }
+      },
+      {
+        id: 'S02',
+        status: 'implementing',
+        deliveryV2: {
+          schema: 1,
+          attempts: [{
+            attemptId: 'A01', taskId: 'T09', role: 'designer', status: 'running',
+            sliceId: 'S02', planGeneration: 1, hostStart: runRecordOf('S02', 'A01'),
+            budget: { reserved: false, spent: true }
+          }]
+        }
+      }
+    ]
+  }
+  const pureText = statusTextOfModule(pureModule)
+  assert.match(pureText, /S01 第 1 代 A01/)
+  assert.match(pureText, /S02 第 1 代 A01/)
+  assert.match(pureText, /任务 T01/)
+  assert.match(pureText, /任务 T09/)
+  assert.match(pureText, /已收 S01 第 1 代 A02/)
+  assert.match(pureText, /待核实 S01 第 1 代 A04/)
+  assert.match(pureText, /历史/)
+  assert.match(pureText, /A03/)
+  assert.match(pureText, /预占还占着额度/)
+  assert.equal(/超时 S01 第 1 代 A04/.test(pureText), false, pureText)
+
+  // A module that only carries cancelled attempts still says what happened instead of an empty line.
+  const cancelledOnly = {
+    planGeneration: 1,
+    slices: [{
+      id: 'S01',
+      status: 'implementing',
+      deliveryV2: {
+        schema: 1,
+        attempts: [{
+          attemptId: 'A01', taskId: 'T01', role: 'tasker', status: 'cancelled',
+          sliceId: 'S01', planGeneration: 1, hostStart: null, budget: { reserved: true, spent: false }
+        }]
+      }
+    }]
+  }
+  const cancelledText = statusTextOfModule(cancelledOnly)
+  assert.match(cancelledText, /没有在途的/)
+  assert.match(cancelledText, /S01 第 1 代 A01/)
+  assert.match(cancelledText, /已取消/)
+  assert.equal(/交付尝试：。/u.test(cancelledText), false, cancelledText)
+})
+
+test('delivery reminders degrade to passive without arranging anything', async (t) => {
+  // The setting 0 keeps the whole timeout side quiet: no timer and no late mark.
+  const off = fakeSchedule()
+  const offWorld = await pilotWorld(t, {
+    seam: async ({ attemptId }) => ({ state: 'started', run: runOfAttempt(attemptId, { observedAt: NOW }) }),
+    schedule: off.schedule,
+    reminderMinutes: 0
+  })
+  await registerCall(offWorld)
+  const offStarted = await attemptCall(offWorld, 'started', { attemptId: 'A01' })
+  assert.equal(offStarted.ok, true, offStarted.text ?? offStarted.reason)
+  assert.equal(offStarted.reminder.state, 'disabled')
+  assert.equal(off.createCalls().length, 0)
+  assert.deepEqual(off.activeIds(), [])
+  const offStatus = await statusOf(offWorld.tool, offWorld.moduleDir)
+  assert.match(offStatus.text, /S01 第 1 代 A01/)
+  assert.match(offStatus.text, /超时提醒已关闭/)
+  assert.equal(/⏰/.test(offStatus.text), false, offStatus.text)
+  const offBefore = await readModule(offWorld.moduleDir)
+  const offRepeated = await attemptCall(offWorld, 'started', { attemptId: 'A01' })
+  assert.equal(offRepeated.changed, false)
+  assert.equal(offRepeated.revision, offBefore.revision)
+  assert.equal(off.createCalls().length, 0)
+
+  // A host without any scheduler keeps exactly the passive side of the protocol.
+  const plainWorld = await pilotWorld(t, {
+    seam: async ({ attemptId }) => ({ state: 'started', run: runOfAttempt(attemptId, { observedAt: NOW }) })
+  })
+  await registerCall(plainWorld)
+  const plainStarted = await attemptCall(plainWorld, 'started', { attemptId: 'A01' })
+  assert.equal(plainStarted.ok, true, plainStarted.text ?? plainStarted.reason)
+  assert.equal(plainStarted.reminder.state, 'unavailable')
+  assert.match(plainStarted.text, /到点提醒不可用/)
+  const plainStatus = await statusOf(plainWorld.tool, plainWorld.moduleDir)
+  assert.match(plainStatus.text, /在途 S01 第 1 代 A01/)
+
+  // An external dispatch has no host subagent to wake the Lead for: passive only, no timer.
+  const external = fakeSchedule()
+  const externalWorld = await pilotWorld(t, {
+    seam: async ({ attemptId }) => ({ state: 'started', run: runOfAttempt(attemptId, { observedAt: NOW }) }),
+    schedule: external.schedule
+  })
+  const legacyCalls = external.createCalls().length
+  await registerCall(externalWorld, { channel: 'external' })
+  const externalStarted = await attemptCall(externalWorld, 'started', { attemptId: 'A01' })
+  assert.equal(externalStarted.ok, true, externalStarted.text ?? externalStarted.reason)
+  assert.equal(externalStarted.reminder.state, 'passive')
+  assert.equal(external.createCalls().length, legacyCalls)
+  assert.match(externalStarted.text, /外部/)
+
+  // A moment that already passed is reported, not moved, and a restarted plugin only reads.
+  const clock = { at: '2026-02-03T04:05:06.000Z' }
+  const expiredFake = fakeSchedule()
+  const seam = async ({ attemptId }) => ({
+    state: 'started',
+    run: runOfAttempt(attemptId, { observedAt: '2026-02-03T02:00:00.000Z' })
+  })
+  const expiredWorld = await pilotWorld(t, { seam, schedule: expiredFake.schedule, clock: () => clock.at })
+  const expiredLegacy = expiredFake.createCalls().length
+  await registerCall(expiredWorld)
+  const expiredStarted = await attemptCall(expiredWorld, 'started', { attemptId: 'A01' })
+  assert.equal(expiredStarted.ok, true, expiredStarted.text ?? expiredStarted.reason)
+  assert.equal(expiredStarted.reminder.state, 'expired')
+  assert.equal(expiredFake.createCalls().length, expiredLegacy)
+  assert.match(expiredStarted.text, /已经超过/)
+  const expired = await attemptByIdOf(expiredWorld, 'A01')
+  assert.equal(expired.status, 'running')
+  assert.equal(expired.reminder, undefined)
+  const expiredStatus = await statusOf(expiredWorld.tool, expiredWorld.moduleDir)
+  assert.match(expiredStatus.text, /超时 S01 第 1 代 A01/)
+  assert.match(expiredStatus.text, /40 分钟/)
+  assert.match(expiredStatus.text, /不判定这些尝试已经失败/)
+  clock.at = '2026-02-03T04:30:00.000Z'
+  const restarted = makeTool({ seam, schedule: expiredFake.schedule, clock: () => clock.at })
+  const restartedStatus = await statusOf(restarted, expiredWorld.moduleDir)
+  assert.equal(restartedStatus.ok, true, restartedStatus.text)
+  assert.match(restartedStatus.text, /超时 S01 第 1 代 A01/)
+  assert.equal(restartedStatus.handoff, undefined)
+  assert.equal(restartedStatus.dispatchMessage, undefined)
+  assert.equal(expiredFake.createCalls().length, expiredLegacy)
+  assert.equal((await attemptByIdOf(expiredWorld, 'A01')).status, 'running')
+
+  // A host that proves the attempt never started releases the reservation, and a cancelled-only Slice
+  // is history that still reads truthfully.
+  const cancelledWorld = await pilotWorld(t, {
+    seam: async () => ({ state: 'not-started', run: null })
+  })
+  await registerCall(cancelledWorld)
+  const notStarted = await attemptCall(cancelledWorld, 'started', { attemptId: 'A01' })
+  assert.equal(notStarted.ok, true, notStarted.text ?? notStarted.reason)
+  assert.equal(notStarted.changed, false)
+  const cancelled = await attemptCall(cancelledWorld, 'cancel', { attemptId: 'A01' })
+  assert.equal(cancelled.ok, true, cancelled.text ?? cancelled.reason)
+  assert.equal(cancelled.reminder.state, 'nothing')
+  const cancelledStatus = await statusOf(cancelledWorld.tool, cancelledWorld.moduleDir)
+  assert.match(cancelledStatus.text, /没有在途的/)
+  assert.match(cancelledStatus.text, /S01 第 1 代 A01/)
+  assert.match(cancelledStatus.text, /已取消/)
+  assert.equal(/交付尝试：。/u.test(cancelledStatus.text), false, cancelledStatus.text)
+})
+
+// Guard: a second write may never file a timer under a record that meanwhile means another plan, another
+// attempt or another run. A re-planned module gets no timer of the old plan, a revoked authorization
+// drops the new timer again, and the accounting of the committed start stays exactly as it was.
+test('a reminder of one plan never lands on a re-planned attempt or without authorization', async (t) => {
+  const clock = { at: '2026-02-03T04:05:06.000Z' }
+  const seam = async ({ attemptId }) => ({
+    state: 'started',
+    run: runOfAttempt(attemptId, { observedAt: '2026-02-03T04:00:00.000Z' })
+  })
+
+  // Another session replaces plan 1's attempt A01 with plan 2's during the host's create call.
+  const rePlanned = fakeSchedule()
+  const rePlannedWorld = await pilotWorld(t, {
+    seam, schedule: rePlanned.schedule, clock: () => clock.at
+  })
+  const rePlannedLegacy = rePlanned.createCalls().length
+  await registerCall(rePlannedWorld, { taskId: 'T01', requestId: 'r1' })
+  let swapped = false
+  rePlanned.setOnCreate(async () => {
+    if (swapped) return
+    swapped = true
+    const module = await readModule(rePlannedWorld.moduleDir)
+    module.planGeneration = 2
+    module.revision += 1
+    const slice = module.slices.find((item) => item.id === SLICE)
+    slice.deliveryV2.attempts = [{
+      ...slice.deliveryV2.attempts[0],
+      planGeneration: 2,
+      status: 'running',
+      startState: 'started',
+      budget: { reserved: false, spent: true },
+      hostStart: {
+        ...runRecordOf(SLICE, 'A01', '2026-02-03T03:10:00.000Z'),
+        childId: 'child-second',
+        runId: 'run-second',
+        messageId: 'msg-second',
+        planGeneration: 2
+      },
+      startedAt: NOW,
+      reminder: undefined
+    }]
+    await writeJson(join(rePlannedWorld.moduleDir, 'module.json'), module)
+  })
+  const rePlannedStarted = await attemptCall(rePlannedWorld, 'started', { attemptId: 'A01' })
+  assert.equal(rePlannedStarted.ok, true, rePlannedStarted.text ?? rePlannedStarted.reason)
+  assert.equal(rePlannedStarted.reminder.state, 'persist-failed')
+  assert.equal(rePlannedStarted.reminder.rolledBack, true)
+  assert.equal(rePlanned.createCalls().length, rePlannedLegacy + 1)
+  assert.equal(rePlanned.activeIds().length, rePlannedLegacy)
+  assert.match(rePlannedStarted.text, /没能记进尝试 A01 的记录/)
+  const rePlannedAttempt = await attemptByIdOf(rePlannedWorld, 'A01')
+  assert.equal(rePlannedAttempt.hostStart.runId, 'run-second')
+  assert.equal(rePlannedAttempt.planGeneration, 2)
+  assert.deepEqual(rePlannedAttempt.budget, { reserved: false, spent: true })
+  assert.equal(rePlannedAttempt.reminder, undefined)
+  assert.equal(rePlannedAttempt.status, 'running')
+
+  // A host that takes the project authorization back while the timer is being created refuses the
+  // second write too: the timer is withdrawn again and the committed start stays untouched.
+  let revoked = false
+  const revokedTimer = fakeSchedule()
+  const revokedWorld = await pilotWorld(t, {
+    seam,
+    schedule: revokedTimer.schedule,
+    clock: () => clock.at,
+    authorize: (facts) => (revoked ? 'unauthorized' : fakeAuthorization()(facts))
+  })
+  const revokedLegacy = revokedTimer.createCalls().length
+  await registerCall(revokedWorld, { taskId: 'T01', requestId: 'r1' })
+  revokedTimer.setOnCreate(async () => { revoked = true })
+  const revokedStarted = await attemptCall(revokedWorld, 'started', { attemptId: 'A01' })
+  assert.equal(revokedStarted.ok, true, revokedStarted.text ?? revokedStarted.reason)
+  assert.equal(revokedStarted.reminder.state, 'persist-failed')
+  assert.equal(revokedStarted.reminder.rolledBack, true)
+  assert.match(revokedStarted.text, /授权/)
+  assert.equal(revokedTimer.createCalls().length, revokedLegacy + 1)
+  assert.equal(revokedTimer.activeIds().length, revokedLegacy)
+  const revokedAttempt = await attemptByIdOf(revokedWorld, 'A01')
+  assert.equal(revokedAttempt.reminder, undefined)
+  assert.equal(revokedAttempt.status, 'running')
+  assert.deepEqual(revokedAttempt.budget, { reserved: false, spent: true })
+
+  // The two failures are reported apart: a write that is refused after the timer existed, and a timer
+  // that could not be deleted again, do not read as the same outcome.
+  const rollbackRefused = fakeSchedule()
+  const rollbackWorld = await pilotWorld(t, {
+    seam, schedule: rollbackRefused.schedule, clock: () => clock.at
+  })
+  const rollbackLegacy = rollbackRefused.createCalls().length
+  await registerCall(rollbackWorld, { taskId: 'T01', requestId: 'r1' })
+  let swappedTwice = false
+  rollbackRefused.setOnCreate(async () => {
+    if (swappedTwice) return
+    swappedTwice = true
+    const module = await readModule(rollbackWorld.moduleDir)
+    module.planGeneration = 2
+    module.revision += 1
+    await writeJson(join(rollbackWorld.moduleDir, 'module.json'), module)
+  })
+  rollbackRefused.failEdit('提醒服务这次不可用')
+  const rollbackStarted = await attemptCall(rollbackWorld, 'started', { attemptId: 'A01' })
+  assert.equal(rollbackStarted.ok, true, rollbackStarted.text ?? rollbackStarted.reason)
+  assert.equal(rollbackStarted.reminder.state, 'persist-failed')
+  assert.notEqual(rollbackStarted.reminder.rolledBack, true)
+  assert.match(rollbackStarted.reminder.rollbackReason, /提醒服务这次不可用/)
+  assert.match(rollbackStarted.text, /也没能撤掉这条提醒/)
+  assert.equal(rollbackRefused.createCalls().length, rollbackLegacy + 1)
+  assert.equal(rollbackRefused.activeIds().length, rollbackLegacy + 1)
+
+  // The same second-write premise holds when the timer is removed: a revoked authorization leaves the
+  // timer gone but keeps reporting that its number was not dropped from the record.
+  let revokeOnDelete = false
+  const clearRevoked = fakeSchedule()
+  const publisher = fakePublisher()
+  const clearWorld = await pilotWorld(t, {
+    seam,
+    schedule: clearRevoked.schedule,
+    clock: () => clock.at,
+    publisher,
+    authorize: (facts) => (revokeOnDelete ? 'unauthorized' : fakeAuthorization()(facts))
+  })
+  await registerCall(clearWorld, { taskId: 'T01', requestId: 'r1' })
+  await attemptCall(clearWorld, 'started', { attemptId: 'A01' })
+  const clearReminderId = await attemptReminderIdOf(clearWorld, 'A01')
+  const clearArtifact = await writeArtifact((await attemptByIdOf(clearWorld, 'A01')).artifactPath)
+  publisher.published({
+    moduleDir: clearWorld.moduleDir, sliceId: SLICE, planGeneration: 1, attemptId: 'A01',
+    runId: runOfAttempt('A01').runId, artifactPath: clearArtifact.path, sha256: await sha256Of(clearArtifact.path)
+  })
+  const originalEdit = clearRevoked.schedule.edit
+  clearRevoked.schedule.edit = async (...args) => {
+    revokeOnDelete = true
+    return originalEdit(...args)
+  }
+  const cleared = await attemptCall(clearWorld, 'receive', {
+    attemptId: 'A01', resultPath: clearArtifact.path
+  })
+  assert.equal(cleared.ok, true, cleared.text ?? cleared.reason)
+  assert.equal(cleared.reminder.state, 'cancel-unrecorded')
+  assert.equal(cleared.reminder.scheduleId, clearReminderId)
+  assert.match(cleared.text, /没能从记录里去掉它的编号/)
+  const clearedAttempt = await attemptByIdOf(clearWorld, 'A01')
+  assert.equal(clearedAttempt.status, 'received')
+  assert.equal(clearedAttempt.reminder.scheduleId, clearReminderId)
+  assert.equal(clearRevoked.activeIds().includes(clearReminderId), false)
+})
+
+// The metrics side groups model calls by the delivery attempt number they belong to. Two children may
+// use the same frame attempt id, and an attempt may answer with more than one call: the grouping stays
+// by the trusted run, and a delivery registration that cannot be attributed is a capture gap.
+test('delivery attempts group their model calls by the trusted run, not by a frame number', async (t) => {
+  const dshHome = await tempDir(t)
+  const collector = createMetricsCollector({ dshHome })
+  t.after(() => collector.dispose())
+  const seam = async ({ attemptId }) => ({
+    state: 'started',
+    run: runOfAttempt(attemptId, { observedAt: NOW })
+  })
+  const world = await pilotWorld(t, { seam, metrics: () => collector.observer })
+  const part = (await firstSliceOf(world)).parts[0].id
+  await registerCall(world, { taskId: 'T01', requestId: 'r1', part })
+  await attemptCall(world, 'started', { attemptId: 'A01' })
+  await registerCall(world, { taskId: 'T02', requestId: 'r2', part })
+  await attemptCall(world, 'started', { attemptId: 'A02' })
+
+  const observer = collector.observer
+  observer.onSubagentStart({ id: 'child-a', parentSessionId: 'lead-1', runId: 'run-a', local: true })
+  observer.onSubagentStart({ id: 'child-b', parentSessionId: 'lead-1', runId: 'run-b', local: true })
+  const settlement = (seq, turn) => observer.onSessionEvent({ id: 'child-a' }, {
+    type: 'assistant/message',
+    seq,
+    data: {
+      turn,
+      step: 1,
+      interrupted: false,
+      usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 },
+      message: { source: { provider: 'deepseek', model: 'deepseek-v4.1' } }
+    }
+  })
+  observer.onSessionEvent({ id: 'child-b' }, {
+    type: 'assistant/message',
+    seq: 31,
+    data: {
+      turn: 1,
+      step: 1,
+      interrupted: false,
+      usage: { inputTokens: 4, outputTokens: 1, totalTokens: 5 },
+      message: { source: { provider: 'deepseek', model: 'deepseek-v4.1' } }
+    }
+  })
+  settlement(21, 1)
+  settlement(22, 2)
+
+  // Both children open their first call with the same frame id before either ends: two attempts, one
+  // call each so far. Then each ends, the first attempt answers a second call, and the second attempt
+  // repeats its end frame. That must stay two groups with three calls in total.
+  observer.onAssistantStream({
+    agent: { id: 'child-a' }, frame: { type: 'start', attemptId: 'call-shared', turn: 1, step: 1 }
+  })
+  observer.onAssistantStream({
+    agent: { id: 'child-b' }, frame: { type: 'start', attemptId: 'call-shared', turn: 1, step: 1 }
+  })
+  observer.onAssistantStream({
+    agent: { id: 'child-a' },
+    frame: { type: 'end', attemptId: 'call-shared', outcome: { kind: 'committed', seq: 21, eventType: 'assistant/message' } }
+  })
+  observer.onAssistantStream({
+    agent: { id: 'child-b' },
+    frame: { type: 'end', attemptId: 'call-shared', outcome: { kind: 'committed', seq: 31, eventType: 'assistant/message' } }
+  })
+  observer.onAssistantStream({
+    agent: { id: 'child-a' }, frame: { type: 'start', attemptId: 'call-second', turn: 2, step: 1 }
+  })
+  observer.onAssistantStream({
+    agent: { id: 'child-a' },
+    frame: { type: 'end', attemptId: 'call-second', outcome: { kind: 'committed', seq: 22, eventType: 'assistant/message' } }
+  })
+  // A replayed end frame of the second attempt must not count a second time.
+  observer.onAssistantStream({
+    agent: { id: 'child-b' },
+    frame: { type: 'end', attemptId: 'call-shared', outcome: { kind: 'committed', seq: 31, eventType: 'assistant/message' } }
+  })
+  await collector.flush()
+
+  const module = await readModule(world.moduleDir)
+  const resolved = await resolvePartitionIdentity({ moduleDir: world.moduleDir, record: module })
+  assert.equal(resolved.ok, true)
+  const read = await readPartitionFile({
+    dshHome, partitionKey: resolved.partitionKey, identity: resolved.identity, budget: createBudget({})
+  })
+  assert.equal(read.ok, true, read.status)
+  const executions = read.doc.events.filter((event) => event.kind === 'execution'
+    && event.source === 'built-in' && event.role === 'tasker')
+  assert.equal(executions.length, 3)
+  const groups = new Map()
+  for (const event of executions) {
+    assert.equal(typeof event.dispatchKey, 'string')
+    groups.set(event.dispatchKey, (groups.get(event.dispatchKey) ?? 0) + 1)
+  }
+  assert.equal(groups.size, 2)
+  assert.deepEqual([...groups.values()].sort((left, right) => left - right), [1, 2])
+
+  // A repeated start of an attempt that is still running binds the same trusted run again and leaves
+  // no missing-evidence mark: only an unattributable delivery registration does.
+  const repeatedStart = await attemptCall(world, 'started', { attemptId: 'A01' })
+  assert.equal(repeatedStart.changed, false)
+  await collector.flush()
+  const clean = await readPartitionFile({
+    dshHome, partitionKey: resolved.partitionKey, identity: resolved.identity, budget: createBudget({})
+  })
+  assert.equal(clean.ok, true, clean.status)
+  assert.deepEqual(clean.doc.gapCaptures ?? [], [])
+
+  // A delivery registration the published record cannot attribute never falls back to the text slot;
+  // its missing calls are recorded as the existing capture gap, so the statistics read as partial.
+  const slice = module.slices.find((item) => item.id === SLICE)
+  const captureId = slice.metricsCapture.id
+  observer.registerRoleDispatch({
+    moduleDir: world.moduleDir,
+    module,
+    sliceId: SLICE,
+    role: 'tasker',
+    stage: 'implementation',
+    taskBookPath: join(world.root, 'task.md'),
+    sha12: '0123456789ab',
+    deliveryAttemptId: 'A01',
+    deliveryRun: {
+      parentSessionId: 'lead-1', childId: 'child-other', runId: 'run-other', messageId: 'msg-other', observedAt: NOW
+    }
+  })
+  observer.recordLeadWork({
+    moduleDir: world.moduleDir, module, sliceId: SLICE, work: 'lead', stage: 'implementation',
+    startedAt: NOW, endedAt: NOW, durationMs: 1
+  })
+  await collector.flush()
+  const afterGap = await readPartitionFile({
+    dshHome, partitionKey: resolved.partitionKey, identity: resolved.identity, budget: createBudget({})
+  })
+  assert.equal(afterGap.ok, true, afterGap.status)
+  assert.deepEqual(afterGap.doc.gapCaptures ?? [], [captureId])
 })
