@@ -1299,10 +1299,10 @@ test('delivery reminders follow the attempt number and status names each attempt
     })
   })
   const world = await pilotWorld(t, { seam, publisher, schedule: fake.schedule, clock: () => clock.at })
-  // The start of this world already arranged one reminder for its own built-in dispatch; from here on
-  // every new timer belongs to one delivery attempt.
+  // The controlled start of this world only signed its book: no old dispatch watch and no timer exist
+  // before a trusted start, so every timer from here on belongs to one delivery attempt number.
   const legacyCalls = fake.createCalls().length
-  assert.equal(legacyCalls, 1)
+  assert.equal(legacyCalls, 0)
 
   await registerCall(world, { taskId: 'T01', requestId: 'r1' })
   await registerCall(world, { taskId: 'T02', requestId: 'r2' })
@@ -1928,4 +1928,168 @@ test('delivery attempts group their model calls by the trusted run, not by a fra
   })
   assert.equal(afterGap.ok, true, afterGap.status)
   assert.deepEqual(afterGap.doc.gapCaptures ?? [], [captureId])
+})
+
+// Guard: a re-planned module must not hand a new dispatch the number an older plan already issued.
+// A cancelled or started request of the old plan that arrives afterwards only names a number, so the
+// numbers themselves have to stay apart; the new number is conservative (the module revision only ever
+// grows) and the archive is not needed to generate it.
+test('重开后同片发号不复用旧计划，迟到的旧号 cancel 不能关掉新尝试', async (t) => {
+  const clock = { at: '2026-02-03T04:05:06.000Z' }
+  const fake = fakeSchedule()
+  const seam = async ({ attemptId }) => ({
+    state: 'started',
+    run: runOfAttempt(attemptId, { observedAt: NOW, planGeneration: 2 })
+  })
+  const world = await pilotWorld(t, { seam, schedule: fake.schedule, clock: () => clock.at })
+  const first = await registerCall(world, { taskId: 'T01', requestId: 'r1' })
+  assert.equal(first.ok, true, first.text ?? first.reason)
+  assert.equal(first.attemptId, 'A01')
+  await attemptCall(world, 'cancel', { attemptId: 'A01' })
+  const second = await registerCall(world, { taskId: 'T02', requestId: 'r2' })
+  const third = await registerCall(world, { taskId: 'T03', requestId: 'r3' })
+  assert.deepEqual([second.attemptId, third.attemptId], ['A02', 'A03'])
+
+  const replanned = await world.tool.execute({
+    action: 'replan', moduleDir: world.moduleDir, userQuote: '方向变了，重新安排'
+  }, EXEC)
+  assert.equal(replanned.ok, true, replanned.text ?? replanned.reason)
+  const generation2 = await readModule(world.moduleDir)
+  assert.equal(generation2.planGeneration, 2)
+  // The allocator must not depend on the archive: the upper bound is the module revision, which only
+  // ever moves forward because every issued number was written to the module first.
+  await rm(join(world.moduleDir, '.archive'), { recursive: true, force: true })
+  const restarted = await world.tool.execute({
+    action: 'slice-start', moduleDir: world.moduleDir, sliceId: SLICE, paths: ['src/'], userQuote: '重新开始这一片'
+  }, EXEC)
+  assert.equal(restarted.ok, true, restarted.text ?? restarted.reason)
+  const fresh = await registerCall(world, { taskId: 'T01', requestId: 'r1' })
+  assert.equal(fresh.ok, true, fresh.text ?? fresh.reason)
+  const issued = Number(fresh.attemptId.slice(1))
+  assert.equal(Number.isInteger(issued), true)
+  assert.equal(issued > 3, true, `新计划发出的号 ${fresh.attemptId} 不应与旧计划 A01–A03 相撞`)
+
+  // The cancelled old A01 must not land on the new attempt: the number does not exist in this plan.
+  const lateCancel = await refusalOf(() => attemptCall(world, 'cancel', { attemptId: 'A01', taskId: 'T01' }))
+  assert.match(lateCancel, /查不到这次尝试 A01|修复前|重叠|歧义/)
+  const lateStarted = await refusalOf(() => attemptCall(world, 'started', { attemptId: 'A03' }))
+  assert.match(lateStarted, /查不到这次尝试 A03/)
+  const kept = await attemptByIdOf(world, fresh.attemptId)
+  assert.equal(kept.status, 'reserved')
+  assert.deepEqual(kept.budget, { reserved: true, spent: false })
+  const keptSlice = await firstSliceOf(world)
+  const keptTask = keptSlice.deliveryV2.tasks.find((task) => task.taskId === 'T01')
+  assert.equal(keptTask.currentAttemptId, fresh.attemptId)
+
+  // The correct new request still settles: the trusted start spends that very number and arranges its
+  // own reminder, and the next registration gets a further unused number.
+  const started = await attemptCall(world, 'started', { attemptId: fresh.attemptId })
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  const spent = await attemptByIdOf(world, fresh.attemptId)
+  assert.deepEqual(spent.budget, { reserved: false, spent: true })
+  assert.equal(typeof spent.reminder?.scheduleId, 'string')
+  // A late old request arriving after the new attempt really started still only names the old number:
+  // the new attempt's state, spend, task pointer and reminder stay exactly where they are.
+  const reminderBefore = spent.reminder.scheduleId
+  const lateAgain = await refusalOf(() => attemptCall(world, 'cancel', { attemptId: 'A01' }))
+  assert.match(lateAgain, /查不到这次尝试 A01/)
+  const keptAfterLate = await attemptByIdOf(world, fresh.attemptId)
+  assert.equal(keptAfterLate.status, 'running')
+  assert.deepEqual(keptAfterLate.budget, { reserved: false, spent: true })
+  assert.equal(keptAfterLate.reminder.scheduleId, reminderBefore)
+  assert.equal((await firstSliceOf(world)).deliveryV2.tasks
+    .find((task) => task.taskId === 'T01').currentAttemptId, fresh.attemptId)
+  assert.equal(fake.activeIds().includes(reminderBefore), true)
+  const nextOne = await registerCall(world, { taskId: 'T02', requestId: 'r2' })
+  assert.equal(nextOne.ok, true, nextOne.text ?? nextOne.reason)
+  assert.equal(Number(nextOne.attemptId.slice(1)) > issued, true)
+})
+
+// Guard: a number issued by a version before the allocator could prove uniqueness may be the same
+// number an older generation used. A side-effect request that names only that number cannot prove
+// which generation it means, so it stops instead of closing the live attempt; read-only views and
+// reconcile still work on the record.
+test('修复前重开的同号记录，裸号 cancel 不能关掉当前尝试', async (t) => {
+  const world = await pilotWorld(t)
+  // The old plan really issued A01-A03, so its highest number is above the one the pre-fix restart
+  // left behind in the new plan (A01). The new allocator has to stay above both.
+  await registerCall(world, { taskId: 'T01', requestId: 'old-r1' })
+  await attemptCall(world, 'cancel', { attemptId: 'A01' })
+  await registerCall(world, { taskId: 'T02', requestId: 'old-r2' })
+  const lastOld = await registerCall(world, { taskId: 'T03', requestId: 'old-r3' })
+  assert.equal(lastOld.attemptId, 'A03')
+  const replanned = await world.tool.execute({
+    action: 'replan', moduleDir: world.moduleDir, userQuote: '方向变了'
+  }, EXEC)
+  assert.equal(replanned.ok, true, replanned.text ?? replanned.reason)
+  const restarted = await world.tool.execute({
+    action: 'slice-start', moduleDir: world.moduleDir, sliceId: SLICE, paths: ['src/'], userQuote: '重新开始这一片'
+  }, EXEC)
+  assert.equal(restarted.ok, true, restarted.text ?? restarted.reason)
+
+  // A record written by the previous version restarted this Slice at A01 and carries no allocator mark.
+  const module = await readModule(world.moduleDir)
+  const slice = module.slices.find((item) => item.id === SLICE)
+  slice.deliveryV2.tasks.push({ taskId: 'T01', status: 'active', currentAttemptId: 'A01', attemptCount: 1 })
+  slice.deliveryV2.attempts.push({
+    attemptId: 'A01',
+    taskId: 'T01',
+    requestId: 'legacy-r1',
+    role: 'tasker',
+    stage: 'implementation',
+    sliceId: SLICE,
+    planGeneration: 2,
+    status: 'running',
+    startState: 'unknown',
+    artifactPath: attemptArtifactPathOf({ moduleDir: world.moduleDir, sliceId: SLICE, planGeneration: 2, attemptId: 'A01' }),
+    budget: { reserved: true, spent: false }
+  })
+  await writeJson(join(world.moduleDir, 'module.json'), module)
+
+  const refusal = await refusalOf(() => attemptCall(world, 'cancel', { attemptId: 'A01' }))
+  assert.match(refusal, /修复前|重叠|歧义|证明不了/)
+  const after = await readModule(world.moduleDir)
+  const keptSlice = after.slices.find((item) => item.id === SLICE)
+  const keptAttempt = keptSlice.deliveryV2.attempts.find((item) => item.attemptId === 'A01')
+  assert.equal(keptAttempt.status, 'running')
+  assert.deepEqual(keptAttempt.budget, { reserved: true, spent: false })
+  const keptTask = keptSlice.deliveryV2.tasks.find((task) => task.taskId === 'T01')
+  assert.equal(keptTask.currentAttemptId, 'A01')
+  // A new safe registration still works and stays above the old plan's highest number, not merely above
+  // the pre-fix leftover; the new number then cancels normally because its allocator marked it unique.
+  const nextOne = await registerCall(world, { taskId: 'T02', requestId: 'r2' })
+  assert.equal(nextOne.ok, true, nextOne.text ?? nextOne.reason)
+  assert.equal(Number(nextOne.attemptId.slice(1)) > 3, true, nextOne.attemptId)
+  const cancelled = await attemptCall(world, 'cancel', { attemptId: nextOne.attemptId })
+  assert.equal(cancelled.ok, true, cancelled.text ?? cancelled.reason)
+  // A pre-fix record of this same restarted plan that is still waiting to start is no safer: a bare
+  // "started" answer that proves no run must not downgrade it to "possibly started" either, because that
+  // would take away the one start permit the record still has.
+  const reservedModule = await readModule(world.moduleDir)
+  const reservedSlice = reservedModule.slices.find((item) => item.id === SLICE)
+  reservedSlice.deliveryV2.tasks.push({ taskId: 'T03', status: 'active', currentAttemptId: 'A02', attemptCount: 1 })
+  reservedSlice.deliveryV2.attempts.push({
+    attemptId: 'A02',
+    taskId: 'T03',
+    requestId: 'legacy-r3',
+    role: 'tasker',
+    stage: 'implementation',
+    sliceId: SLICE,
+    planGeneration: 2,
+    status: 'reserved',
+    startState: 'unknown',
+    artifactPath: attemptArtifactPathOf({ moduleDir: world.moduleDir, sliceId: SLICE, planGeneration: 2, attemptId: 'A02' }),
+    budget: { reserved: true, spent: false }
+  })
+  await writeJson(join(world.moduleDir, 'module.json'), reservedModule)
+  const startedLegacy = await attemptCall(world, 'started', { attemptId: 'A02' })
+  assert.equal(startedLegacy.changed, false)
+  const keptReserved = await attemptByIdOf(world, 'A02')
+  assert.equal(keptReserved.status, 'reserved')
+  assert.deepEqual(keptReserved.budget, { reserved: true, spent: false })
+  // A read-only view and the reconcile repair are not a side effect on the old number.
+  assert.equal((await attemptCall(world, 'reconcile')).ok, true)
+  const view = await attemptCall(world, 'reconcile', { attemptId: 'A01' })
+  assert.equal(view.ok, true, view.text ?? view.reason)
+  assert.equal(view.view.attempt.attemptId, 'A01')
 })

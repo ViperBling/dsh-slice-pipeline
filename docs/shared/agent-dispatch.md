@@ -92,7 +92,7 @@ Lead 回收后至少抽查一处关键结论的源码，再把证据分成「事
 
 `convergenceReminderMinutes` 默认 20 分钟、允许 0–60，是插件自己的一张看表：内置子智能体派出去之后一直不交回，插件会在后面每次动作的返回里提醒 Lead，也会用宿主的 `schedule` 服务安排一条一次性到点提醒，到点主动叫醒 Lead 所在的会话。它只负责发现和提醒，不会自己去催、不会重派、也不会打断子智能体；进展仍然是 Lead 来问。`slice-start` 和 `review-render` 的返回里也带这个值，就是这次看表用的分钟数。
 
-- **看表记录**：真正把任务书交给子智能体的那一次写操作，会在对应 Slice 上记一条 `dispatchWatch = { role, name, part, round, at }`——角色、子智能体名字、哪一段、第几轮、什么时候派出；安排到点提醒成功时再附一个 `scheduleId`。写的地点有七个：`slice-start` 派内置 Designer、`slice-start` 派外部 Designer、`design-confirm` 派 Tasker、`review-render` 派内置与外部 Reviewer、`review-render` 的重派、修复轮派 Tasker、下一段交给 Tasker。任务书写不进去时这条记录不写：没交出去的活不会变成看表，也就不会有假提醒。
+- **看表记录**：真正把任务书交给子智能体的那一次写操作，会在对应 Slice 上记一条 `dispatchWatch = { role, name, part, round, at }`——角色、子智能体名字、哪一段、第几轮、什么时候派出；安排到点提醒成功时再附一个 `scheduleId`。写的地点有七个：`slice-start` 派内置 Designer、`slice-start` 派外部 Designer、`design-confirm` 派 Tasker、`review-render` 派内置与外部 Reviewer、`review-render` 的重派、修复轮派 Tasker、下一段交给 Tasker。任务书写不进去时这条记录不写：没交出去的活不会变成看表，也就不会有假提醒。跑新交付协议的片不写这张旧表：签任务书只算签书，看表和按号提醒等 `delivery-attempt` 的可信 `started` 之后按尝试编号开始。
 - **到点主动提醒**：内置派发在状态写好之后，用宿主的 `schedule` 服务安排一条一次性提醒，触发时刻是「派出时刻 + 设定分钟数」，投递到 Lead 自己的会话，并把 Lead 的会话编号作为操作方传进去，避免宿主往这个会话里塞无关的变更通知。提醒里写明模块目录、Slice 编号、子智能体名字、已经过了多少分钟、设定值，以及下一步是先看一眼状态还是直接用 `send_message` 问进展或重派。一次派发只安排一条；重派、修复轮、打回和下一段会先取消旧的再安排新的，同一个 Slice 不会同时留着两条有效提醒。外部 CLI 派发不安排到点提醒，只留一条不带 `scheduleId` 的看表。
 - **每次动作都会检查**：`slice_module` 的统一入口在动作跑完之后读一遍看表。有超过设定时间的，就在返回的 `text` 最前面插一条 ⏰ 横幅，写明是哪个子智能体、什么时候派出、已经多少分钟没交回；同时给一个结构化字段 `overdue: { role, name, minutes, part, round }`。同时有几条超时时，横幅逐条列全，字段里放的是等得最久的那条的摘要。动作本身照常完成，横幅只增加信息。
 - **`status` 有「在途派发」一行**：模块摘要里固定列出还等着子智能体的 Slice、是哪个子智能体、已经派出多久、有没有超时；没有在途就写「没有」，`convergenceReminderMinutes` 是 0 时每条后面标「超时提醒已关闭」。想知道现在卡在哪就调 `status`，不用等下一次动作带横幅。

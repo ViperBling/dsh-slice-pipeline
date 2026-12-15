@@ -128,7 +128,7 @@ async function externalWorld(t, { schedule = undefined, reader = null, runner = 
   })
   const adapter = installed.adapter
   const board = fakeAgentTeams()
-  const buildModuleTool = (adapter) => toCanonicalDefinition(createSliceModuleTool({
+  const buildModuleTool = (adapter, authorization = fakeAuthorization()) => toCanonicalDefinition(createSliceModuleTool({
     pluginRoot: PLUGIN_ROOT,
     getConfig: () => CONFIG,
     getTeams: () => board.teams,
@@ -137,7 +137,7 @@ async function externalWorld(t, { schedule = undefined, reader = null, runner = 
     getSchedule: () => schedule,
     now: () => new Date().toISOString(),
     deliveryPilot: true,
-    deliveryAuthorization: fakeAuthorization(),
+    deliveryAuthorization: authorization,
     deliveryExternal: adapter
   }).definition)
   const tool = buildModuleTool(installed.adapter)
@@ -156,7 +156,7 @@ async function externalWorld(t, { schedule = undefined, reader = null, runner = 
     sessionDirFor: async () => undefined,
     ...installed.externalToolOptions
   }).definition)
-  return { root, repo, moduleDir, dshHome, tool, externalTool, schedule, buildModuleTool }
+  return { root, repo, moduleDir, dshHome, tool, externalTool, schedule, buildModuleTool, adapter: installed.adapter }
 }
 
 /** The first attempt record of the Slice. */
@@ -596,4 +596,46 @@ test('新协议的外部技术裁决不走旧派发计数，且必须先收同�
   assert.equal(history[0].dispatchId, dispatchId)
   assert.equal(slice.dispatches ?? 0, 0)
   assert.equal(slice.usage[SLICE].dispatches ?? 0, 0)
+})
+
+// Guard: an external design that was already received is a record, not a permission. Once the current
+// project grant is taken back, design-ingest may still show the received facts but must not write the
+// business state; the original session and the CLI setting stay as they were, and restoring the grant
+// lets the very same received original be interpreted normally.
+test('外部设计已收后撤权：不写业务状态，恢复授权后可解释', async (t) => {
+  const world = await externalWorld(t)
+  const { args } = await startExternalDesign(world)
+  const registered = await registerExternalDesign(world)
+  assert.equal(registered.ok, true, registered.text ?? registered.reason)
+  const ran = await world.externalTool.execute({ ...args }, EXEC)
+  assert.equal(ran.ok, true, ran.text ?? ran.reason)
+  const received = await world.tool.execute({
+    action: 'delivery-attempt', moduleDir: world.moduleDir, sliceId: SLICE,
+    op: 'receive', attemptId: 'A01', resultPath: ran.resultPath
+  }, EXEC)
+  assert.equal(received.ok, true, received.text ?? received.reason)
+  const before = await readModule(world.moduleDir)
+
+  // Same adapter, same session, same dispatch - only the project grant is gone.
+  const revoked = world.buildModuleTool(world.adapter, () => 'unauthorized')
+  const refused = await outcomeOf(revoked.execute({
+    action: 'design-ingest', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: ran.resultPath
+  }, EXEC))
+  assert.equal(refused.ok, false)
+  assert.match(refused.message, /授权/)
+  const after = await readModule(world.moduleDir)
+  assert.equal(after.revision, before.revision)
+  const kept = after.slices.find((item) => item.id === SLICE)
+  assert.equal(kept.status, 'designing')
+  assert.equal(kept.design ?? null, null)
+  assert.equal(kept.designDispatch.ingestedAt, null)
+
+  // The grant comes back: the received original is interpreted as usual.
+  const allowed = await world.tool.execute({
+    action: 'design-ingest', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: ran.resultPath
+  }, EXEC)
+  assert.equal(allowed.ok, true, allowed.text ?? allowed.reason)
+  const ingested = (await readModule(world.moduleDir)).slices.find((item) => item.id === SLICE)
+  assert.notEqual(ingested.designDispatch.ingestedAt, null)
+  assert.notEqual(ingested.design ?? null, null)
 })
