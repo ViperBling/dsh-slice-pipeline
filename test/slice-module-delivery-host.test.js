@@ -25,8 +25,9 @@ import { readModule } from '../lib/slice-module/store.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  commitAll, fakeAgentTeams, fakeTools, initParams, initRepo, tempDir, writeFileIn
+  commitAll, deliveryGuidanceFixture, fakeAgentTeams, fakeTools, initParams, initRepo, tempDir, writeFileIn
 } from './helpers/slice-module.js'
+import { routeAdapterOf } from './helpers/delivery-writers.js'
 
 const SLICE = 'S01'
 const SOURCE = 'src/logic.cpp'
@@ -34,7 +35,28 @@ const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const EXEC = { agent: { id: 'lead-1' } }
 
 /** The very tool definition object the trusted composition hands to the pilot. */
-const SUBAGENT_DEFINITION = { name: 'subagent' }
+const SUBAGENT_DEFINITION = {
+  name: 'subagent',
+  parameters: {
+    type: 'object',
+    properties: {
+      description: { type: 'string' },
+      prompt: { type: 'string' },
+      provider: { type: 'string' },
+      model: { type: 'string' },
+      reasoning_effort: { type: 'string' }
+    }
+  }
+}
+
+/** The trusted route classification the isolated composition injects. */
+const ROUTE_CAPABILITIES = [{
+  channel: 'builtin', role: 'tasker', duty: 'execute', tool: 'subagent', modelSelection: true,
+  provider: 'deepseek', model: 'deepseek-v4.1', effort: 'high', costClass: 'low'
+}]
+
+/** The per-call override the Lead passes, matching the dispatched role settings. */
+const ROUTE_ARGS = { provider: 'deepseek', model: 'deepseek-v4.1', reasoning_effort: 'high' }
 
 /** A config with every setting the actions read, so nothing falls back to a default by accident. */
 const FULL_CONFIG = {
@@ -115,6 +137,7 @@ function makeTool(toolOptions) {
     getTools: () => fakeTools(),
     getSubagents: () => fakeSubagents(),
     now: () => new Date().toISOString(),
+    deliveryGuidance: deliveryGuidanceFixture(),
     ...toolOptions
   }).definition)
 }
@@ -132,11 +155,16 @@ async function pilotWorld(t) {
     toolNames: ['subagent'],
     definitions: [SUBAGENT_DEFINITION],
     getSubagents: () => fakeSubagents(),
+    getTools: () => fakeTools(),
+    getModelSelection: () => ({ allowedRoutes: () => [{ provider: 'deepseek', model: 'deepseek-v4.1' }] }),
+    route: routeAdapterOf({ capabilities: ROUTE_CAPABILITIES }),
     authorization: fakeAuthorization(),
     logger: { warn() {} }
   })
   const tool = makeTool(installed.toolOptions)
-  const created = await tool.execute(initParams(moduleDir, repo, { workflow: 'A1' }), EXEC)
+  const created = await tool.execute(initParams(moduleDir, repo, {
+    workflow: 'A1', acceptance: ['受控通道只接受绑定的派发，并留下可核的启动证据']
+  }), EXEC)
   assert.equal(created.ok, true, created.text ?? created.reason)
   const started = await tool.execute({
     action: 'slice-start', moduleDir, sliceId: SLICE, paths: ['src/'], userQuote: '开始做这一片'
@@ -179,7 +207,7 @@ function dispatchExec(prompt, definition = SUBAGENT_DEFINITION) {
     agent: { id: 'lead-1' },
     definition,
     token: Symbol('dsh.tool.execution'),
-    arguments: { description: '委托一件事', prompt }
+    arguments: { description: '委托一件事', prompt, ...ROUTE_ARGS }
   }
 }
 

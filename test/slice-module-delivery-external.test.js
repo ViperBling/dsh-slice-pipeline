@@ -29,9 +29,10 @@ import { readModule } from '../lib/slice-module/store.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import { fakeJobs } from './helpers/fake-jobs.js'
+import { externalRouteObservationsOf, routeAdapterOf } from './helpers/delivery-writers.js'
 import {
-  commitAll, fakeAgentTeams, fakeSchedule, fakeTools, gitOutput, initParams, initRepo, outlineSlices,
-  tempDir, writeFileIn, writeJson
+  commitAll, deliveryGuidanceFixture, fakeAgentTeams, fakeSchedule, fakeTools, gitOutput, initParams, initRepo,
+  outlineSlices, tempDir, writeFileIn, writeJson
 } from './helpers/slice-module.js'
 
 const SLICE = 'S01'
@@ -55,6 +56,23 @@ const CONFIG = {
   focusRules: [...DEFAULT_FOCUS_RULES],
   p4CodeExtensions: [...DEFAULT_P4_CODE_EXTENSIONS],
   plainWords: [...DEFAULT_PLAIN_WORDS]
+}
+
+/** The trusted final selection and actual route observations of the isolated external Designer. */
+const ROUTE_SELECTION = {
+  channel: 'external', tool: 'external_agent_run', cli: 'claude', model: 'claude-test', effort: 'xhigh'
+}
+const EXTERNAL_CAPABILITIES = [{
+  channel: 'external', role: 'designer', duty: 'readonly', cli: 'claude', model: 'claude-test', effort: 'xhigh'
+}]
+
+/** The trusted route adapter of the isolated external pilot; the selection resolves the CLI default. */
+function externalRoute() {
+  return routeAdapterOf({
+    capabilities: EXTERNAL_CAPABILITIES,
+    selection: () => ROUTE_SELECTION,
+    observations: ({ execution }) => externalRouteObservationsOf(execution, { model: 'claude-test', effort: 'xhigh' })
+  })
 }
 
 /** The isolated authorization boundary: a quote plus the same caller and root. */
@@ -124,6 +142,8 @@ async function externalWorld(t, { schedule = undefined, reader = null, runner = 
     modules: [moduleDir],
     authorization: fakeAuthorization(),
     getSubagents: () => ({ async rootOf(agent) { return { id: String(agent?.id ?? '') } } }),
+    getTools: () => toolsWithExternal(),
+    route: externalRoute(),
     readPublication: reader
   })
   const adapter = installed.adapter
@@ -137,8 +157,10 @@ async function externalWorld(t, { schedule = undefined, reader = null, runner = 
     getSchedule: () => schedule,
     now: () => new Date().toISOString(),
     deliveryPilot: true,
+    deliveryGuidance: deliveryGuidanceFixture(),
     deliveryAuthorization: authorization,
-    deliveryExternal: adapter
+    deliveryExternal: adapter,
+    deliveryRoute: installed.toolOptions.deliveryRoute
   }).definition)
   const tool = buildModuleTool(installed.adapter)
   const created = await tool.execute(initParams(moduleDir, repo), EXEC)
@@ -584,6 +606,27 @@ test('新协议的外部技术裁决不走旧派发计数，且必须先收同�
     op: 'receive', attemptId: 'A01', resultPath: ran.resultPath
   }, EXEC)
   assert.equal(received.ok, true, received.text ?? received.reason)
+  // The entrance grant passed, but the host took it back before the write: the received original and
+  // the in-flight arbitration stay as they are, and restoring the grant lets the same original settle.
+  const beforeLate = await readModule(world.moduleDir)
+  let authCalls = 0
+  const lateRevoked = world.buildModuleTool(world.adapter, (facts) => {
+    authCalls += 1
+    return authCalls === 1 ? fakeAuthorization()(facts) : 'unauthorized'
+  })
+  const lateRefusal = await outcomeOf(lateRevoked.execute({
+    action: 'review-verify', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: ran.resultPath
+  }, EXEC))
+  assert.equal(lateRefusal.ok, false)
+  assert.match(lateRefusal.message, /授权/)
+  assert.ok(authCalls >= 2, `入口与写入前都应核对授权，实际 ${authCalls} 次`)
+  assert.equal((await readModule(world.moduleDir)).revision, beforeLate.revision)
+  slice = await sliceOf(world)
+  assert.equal(slice.status, 'verifying')
+  assert.equal(slice.verify.arbitration.ingestedAt, null)
+  assert.deepEqual(slice.arbitrationHistory ?? [], [])
+  assert.equal((await attemptOf(world)).status, 'received')
+
   const verified = await world.tool.execute({
     action: 'review-verify', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: ran.resultPath
   }, EXEC)
@@ -629,6 +672,26 @@ test('外部设计已收后撤权：不写业务状态，恢复授权后可解�
   assert.equal(kept.status, 'designing')
   assert.equal(kept.design ?? null, null)
   assert.equal(kept.designDispatch.ingestedAt, null)
+
+  // A grant taken back after the entry check and before the state replacement stops the write; the
+  // received original and the revision stay, and restoring the grant lets design-ingest finish.
+  let authCalls = 0
+  const lateRevoked = world.buildModuleTool(world.adapter, (facts) => {
+    authCalls += 1
+    return authCalls < 3 ? fakeAuthorization()(facts) : 'unauthorized'
+  })
+  const lateRefusal = await outcomeOf(lateRevoked.execute({
+    action: 'design-ingest', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: ran.resultPath
+  }, EXEC))
+  assert.equal(lateRefusal.ok, false)
+  assert.match(lateRefusal.message, /授权/)
+  assert.ok(authCalls >= 3, `入口与写入前都应核对授权，实际 ${authCalls} 次`)
+  const afterLate = await readModule(world.moduleDir)
+  assert.equal(afterLate.revision, before.revision)
+  const keptLate = afterLate.slices.find((item) => item.id === SLICE)
+  assert.equal(keptLate.status, 'designing')
+  assert.equal(keptLate.design ?? null, null)
+  assert.equal(keptLate.designDispatch.ingestedAt, null)
 
   // The grant comes back: the received original is interpreted as usual.
   const allowed = await world.tool.execute({

@@ -125,6 +125,58 @@ export function outlineSlices() {
 }
 
 /**
+ * Approved minimum-guidance fixture for the isolated V2 delivery exercises.
+ *
+ * It only exists for the tests that construct an isolated pilot tool: it supplies the structured
+ * fields the task and design records cannot carry (complex/critical guidance and the retry
+ * principle), so the recorded deliverable, acceptance and write area stay the real task facts. It is
+ * never a production default and it can only add missing fields; a test that needs a missing or
+ * stopped assessment removes fields per stage through `byStage` and supplies verified stop facts
+ * through `facts`.
+ * @param options - `{ guidance, facts, byStage }`; `byStage[stage]` is `{ guidance?, facts?, omit? }`,
+ *   `omit` removes named approved fields for that stage
+ * @returns a trusted `deliveryGuidance` constructor seam for `createSliceModuleTool`
+ */
+export function deliveryGuidanceFixture({ guidance = {}, facts = {}, byStage = {} } = {}) {
+  const approved = {
+    interfaces: '沿用现有模块边界和调用方签名，只改任务范围内的行为，不改对外契约',
+    algorithm: '在现有实现结构上做最小修改，不引入新依赖、新调度或新的共享状态',
+    edgeInputs: '空输入、重复调用、边界值和已有工作区改动都要保持既有行为',
+    failureBranches: '失败时如实返回错误并写进交付说明，不吞掉失败或伪造通过',
+    order: '先核对批准范围与基线，再改实现，最后用批准命令验证',
+    ownership: '写区由本片写者独占；范围外文件不动，改动留给用户提交',
+    invariants: '已确认决定、冻结边界和既有行为保持不变',
+    counterexamples: '只让测试变绿、只改验证依据或只恢复输出都不算完成',
+    measurement: '在同一快照上用已批准命令验证，并如实记录命令与结果',
+    principle: '先确认根因对应的最小边界，再在直接路径上修复，不扩散到无关调用方'
+  }
+  const removeKeys = (target, keys) => {
+    for (const key of Array.isArray(keys) ? keys : []) delete target[key]
+    return target
+  }
+  return (context = {}) => {
+    const stage = typeof context?.stage === 'string' ? context.stage : ''
+    const override = stage !== '' && byStage !== null && typeof byStage === 'object' && Object.hasOwn(byStage, stage)
+      ? byStage[stage]
+      : {}
+    const stageGuidance = override !== null && typeof override === 'object' && override.guidance !== undefined
+      ? override.guidance
+      : {}
+    const stageFacts = override !== null && typeof override === 'object' && override.facts !== undefined
+      ? override.facts
+      : {}
+    const value = { ...approved }
+    removeKeys(value, override?.omit)
+    Object.assign(value, guidance)
+    Object.assign(value, stageGuidance)
+    return {
+      guidance: value,
+      facts: { ...(facts ?? {}), ...(stageFacts ?? {}) }
+    }
+  }
+}
+
+/**
  * In-memory stand-in for the `agentTeams` service. Tasks start unowned; `claim` moves a task to
  * in_progress, which is what the real board requires before `complete`. The service can be switched
  * on by the plugin itself (`setEnabled`), and a test can make that switch fail.

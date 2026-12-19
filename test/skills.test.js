@@ -207,10 +207,16 @@ test('a CRLF SKILL.md parses the same as an LF one', async () => {
 })
 
 test('host exports stay stable and use the shared schema', () => {
-  assert.deepEqual(Object.keys(host).sort(), ['Config', 'apply', 'default', 'inject', 'name'])
+  assert.deepEqual(Object.keys(host).sort(), [
+    'Config', 'apply', 'default', 'inject',
+    'installDeliveryPilotHost', 'installExternalDeliveryPilot', 'name'
+  ])
   assert.equal(Config, SharedConfig)
+  assert.equal(typeof host.installDeliveryPilotHost, 'function')
+  assert.equal(typeof host.installExternalDeliveryPilot, 'function')
   assert.deepEqual(host.inject, ['skills', 'llm'])
   assert.equal(host.name, 'dsh-slice-pipeline')
+  // The isolated pilot installers stay named exports only: the default plugin entry never installs them.
   assert.deepEqual(host.default, { Config, apply, inject: host.inject, name: host.name })
 })
 

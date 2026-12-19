@@ -11,12 +11,13 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  DEFAULT_BUDGET, DEFAULT_FOCUS_RULES, DEFAULT_P4_CODE_EXTENSIONS, DEFAULT_PLAIN_WORDS,
-  DEFAULT_REVIEW_TIERS, DEFAULT_SNAPSHOT_WARN_MB
+  DEFAULT_BUDGET, DEFAULT_CODE_PROFILES, DEFAULT_FOCUS_RULES, DEFAULT_P4_CODE_EXTENSIONS,
+  DEFAULT_PLAIN_WORDS, DEFAULT_REVIEW_TIERS, DEFAULT_SNAPSHOT_WARN_MB
 } from '../lib/config.js'
 import {
   deliveryBlockers, deliveryNeedsIndependentReview, independentReviewEvidenceOf
@@ -25,7 +26,8 @@ import { readModule } from '../lib/slice-module/store.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  commitAll, fakeAgentTeams, fakeTools, initParams, initRepo, tempDir, writeDelivery, writeFileIn, writeJson
+  commitAll, deliveryGuidanceFixture, fakeAgentTeams, fakeTools, initParams, initRepo, tempDir, writeDelivery,
+  writeFileIn, writeJson
 } from './helpers/slice-module.js'
 
 const EXEC = { agent: { id: 'lead-1' } }
@@ -57,16 +59,18 @@ const FULL_CONFIG = {
 }
 
 /** The tool a Lead calls, built with the isolated delivery-protocol seam turned on. */
-function makeTool() {
+function makeTool({ config = FULL_CONFIG, toolOptions = {} } = {}) {
   const board = fakeAgentTeams()
   return toCanonicalDefinition(createSliceModuleTool({
     pluginRoot: PLUGIN_ROOT,
-    getConfig: () => FULL_CONFIG,
+    getConfig: () => config,
     getTeams: () => board.teams,
     getTools: () => fakeTools(),
     getSchedule: () => undefined,
     now: () => '2026-02-03T04:05:06.000Z',
-    deliveryPilot: true
+    deliveryPilot: true,
+    deliveryGuidance: deliveryGuidanceFixture(),
+    ...toolOptions
   }).definition)
 }
 
@@ -78,7 +82,7 @@ function makeTool() {
  *   may also write fixtures, `skips` are stage names the user skips before the start
  * @returns `{ root, repo, moduleDir, tool }`
  */
-async function pilotWorld(t, { prepare = null, skips = [] } = {}) {
+async function pilotWorld(t, { prepare = null, skips = [], config = FULL_CONFIG, toolOptions = {} } = {}) {
   const root = await tempDir(t)
   const repo = await initRepo(join(root, 'repo'))
   await writeFileIn(repo, SOURCE, 'int Compute(int value) { return value + 1; }\n')
@@ -86,9 +90,10 @@ async function pilotWorld(t, { prepare = null, skips = [] } = {}) {
   await commitAll(repo, '初始提交')
   const commands = prepare === null ? { build: [], tests: [] } : await prepare({ root, repo })
   const moduleDir = join(root, 'module')
-  const tool = makeTool()
+  const tool = makeTool({ config, toolOptions })
   const created = await tool.execute(initParams(moduleDir, repo, {
     workflow: 'A1',
+    acceptance: ['实现结果能通过检查并冻结为候选'],
     workspaces: [{
       name: 'main',
       vcs: 'git',
@@ -108,20 +113,41 @@ async function pilotWorld(t, { prepare = null, skips = [] } = {}) {
     }, EXEC)
     assert.equal(skipped.ok, true, skipped.text ?? skipped.reason)
   }
-  return { root, repo, moduleDir, tool }
+  return { root, repo, moduleDir, tool, config }
 }
 
 /** Start the Slice of a pilot world direct, with the source scope named by the caller. */
-async function startPilot(world) {
+async function startPilot(world, paths = ['src/']) {
   const started = await world.tool.execute({
     action: 'slice-start',
     moduleDir: world.moduleDir,
     sliceId: SLICE,
-    paths: ['src/'],
+    paths,
     userQuote: '开始做这一片'
   }, EXEC)
   assert.equal(started.ok, true, started.text ?? started.reason)
+  // The first real start freezes the complete policy beside the protocol: a full stable identity,
+  // its provenance, the command definitions it bound and the approved rule basis for later checks.
+  const policy = (await sliceOf(world)).deliveryV2.policy
+  assert.match(String(policy.policyId ?? ''), /^[0-9a-f]{64}$/)
+  assert.equal(Array.isArray(policy.commands), true)
+  assert.equal(Array.isArray(policy.sources), true)
+  assert.equal(Array.isArray(policy.ruleBasis?.standards), true)
+  assert.equal(policy.authorization?.quote, '开始做这一片')
   return started
+}
+
+/** Run one action that may throw, keeping both the returned refusal and the thrown message. */
+async function outcomeOf(factory) {
+  return factory().then(
+    (value) => ({ ok: value.ok === true, value }),
+    (error) => ({ ok: false, error })
+  )
+}
+
+/** The Chinese sentence behind one refused or thrown action. */
+function problemOf(outcome) {
+  return String(outcome.error?.message ?? outcome.value?.reason ?? outcome.value?.text ?? '')
 }
 
 /** The Slice record as the module stores it now. */
@@ -343,7 +369,7 @@ test('only a host-verified identity turns a review into independent-review evide
 })
 
 test('a review whose submission the host never verified registers no evidence', () => {
-  const candidate = { candidateId: 'candidate-1', snapshotId: 'snapshot-1' }
+  const candidate = { candidateId: 'candidate-1', snapshotId: CHECK_COMMIT }
   const check = { n: 1, commit: CHECK_COMMIT }
   const slice = { activeExecutor: { name: 'tasker-s01' }, designDispatch: { name: 'designer-s01' } }
   const review = {
@@ -369,7 +395,7 @@ test('a review whose submission the host never verified registers no evidence', 
   assert.equal(verified.identitySource, 'host-identity')
   assert.equal(verified.reviewer, 'reviewer-1')
   assert.equal(verified.candidateId, 'candidate-1')
-  assert.equal(verified.snapshotId, 'snapshot-1')
+  assert.equal(verified.snapshotId, CHECK_COMMIT)
   assert.equal(verified.check, 1)
   assert.equal(verified.passed, true)
 })
@@ -474,4 +500,379 @@ test('a start without HEAD is not confused with a HEAD that could not be read', 
   assert.ok(text !== null, 'revert must still refuse at the evidence it cannot read')
   assert.equal(/读不出开工时或现在的提交/.test(text), false, text)
   assert.match(text, /记录不能用来退回/)
+})
+
+/** One directory-first-match world with a marker build command and mutable codeProfiles. */
+async function policyMappingWorld(t, { authorize = false } = {}) {
+  const calls = []
+  const config = { ...FULL_CONFIG }
+  let marker = ''
+  const world = await pilotWorld(t, {
+    config,
+    prepare: async ({ root }) => {
+      marker = join(root, 'mapping-build-ran.txt')
+      return {
+        build: [{
+          name: 'marker',
+          command: `node -e "require('node:fs').appendFileSync(process.argv[1], 'x')" "${marker}"`,
+          timeoutMinutes: 30
+        }],
+        tests: []
+      }
+    },
+    toolOptions: {
+      deliveryPolicyAuthorization: (facts) => {
+        calls.push(facts)
+        return authorize ? 'authorized' : 'unauthorized'
+      }
+    }
+  })
+  return { world, config, calls, marker }
+}
+
+test('目录范围的首命中不能靠配置改成 none 或删映射绕过，无关配置与真实 patch 路径按原依据复核', async (t) => {
+  const runCase = async (mutate, { authorize = false, paths = ['src/'] } = {}) => {
+    const { world, config, calls, marker } = await policyMappingWorld(t, { authorize })
+    const started = await startPilot(world, paths)
+    assert.equal(started.ok, true, started.text ?? started.reason)
+    const beforePolicy = (await sliceOf(world)).deliveryV2.policy
+    mutate(config)
+    await changeSource(world)
+    await writeDelivery(resultPathOf(world), { filesTouched: [SOURCE] })
+    const outcome = await outcomeOf(() => runCheck(world))
+    return { world, config, calls, marker, outcome, beforePolicy }
+  }
+
+  const plain = await runCase(() => {})
+  assert.equal(plain.outcome.ok, true, problemOf(plain.outcome))
+  const plainSlice = await sliceOf(plain.world)
+  assert.equal(plainSlice.deliveryV2.policy.requirements.rules.some((item) => item.id === 'code-standard:cpp'), true)
+  assert.equal(plain.calls.length, 0)
+  assert.equal(await readFile(plain.marker, 'utf8'), 'x')
+
+  // A new configuration entry that does not change the real files' effective hits is not a new
+  // approval and must not ask for one or re-freeze the old policy.
+  const irrelevant = await runCase((config) => {
+    config.codeProfiles = [{ glob: 'docs/**', focus: '', standard: 'none' }, ...DEFAULT_CODE_PROFILES]
+  })
+  assert.equal(irrelevant.outcome.ok, true, problemOf(irrelevant.outcome))
+  assert.equal(irrelevant.calls.length, 0)
+  assert.equal((await sliceOf(irrelevant.world)).deliveryV2.policy.requirements.rules
+    .some((item) => item.id === 'code-standard:cpp'), true)
+  assert.equal(await readFile(irrelevant.marker, 'utf8'), 'x')
+
+  // Replacing the approved `cpp` mapping with `none`, or removing it, removes the effective hit on the
+  // real file. Authorization cannot delete the approved requirement or swap the mapping table, so the
+  // check refuses before running commands and leaves the module state exactly as it was.
+  for (const mutate of [
+    (config) => { config.codeProfiles = [{ glob: 'src/**', focus: '', standard: 'none' }, ...DEFAULT_CODE_PROFILES] },
+    (config) => { config.codeProfiles = DEFAULT_CODE_PROFILES.filter((entry) => entry.glob !== '**/*.cpp') }
+  ]) {
+    for (const authorize of [false, true]) {
+      const refused = await runCase(mutate, { authorize })
+      assert.equal(refused.outcome.ok, false)
+      assert.match(problemOf(refused.outcome), /映射|命中|规则/)
+      assert.equal(refused.calls.length, 0, '映射对不上时不能拿一次授权换表')
+      const slice = await sliceOf(refused.world)
+      assert.equal(slice.status, 'implementing')
+      assert.equal((slice.checks ?? []).length, 0)
+      assert.equal(slice.deliveryV2.candidate ?? null, null)
+      assert.equal(slice.deliveryV2.policy.policyId, refused.beforePolicy.policyId)
+      assert.deepEqual(slice.deliveryV2.policy.ruleBasis.profiles, refused.beforePolicy.ruleBasis.profiles)
+      await assert.rejects(() => readFile(refused.marker, 'utf8'))
+    }
+  }
+
+  // Same policy id and changed policy id alike: restoring the original approved mapping lets the check
+  // run, keeps the cpp hard requirement, and the review package carries the C/C++ core rules.
+  for (const paths of [['src/'], [SOURCE, 'src/']]) {
+    const authorized = await runCase((config) => {
+      config.codeProfiles = [{ glob: 'src/**', focus: '', standard: 'none' }, ...DEFAULT_CODE_PROFILES]
+    }, { authorize: true, paths })
+    assert.equal(authorized.outcome.ok, false, `paths=${JSON.stringify(paths)}`)
+    const sliceBefore = await sliceOf(authorized.world)
+    assert.equal(sliceBefore.status, 'implementing')
+    assert.equal((sliceBefore.checks ?? []).length, 0)
+    assert.equal(sliceBefore.deliveryV2.policy.policyId, authorized.beforePolicy.policyId)
+    const restoredConfig = authorized.config
+    restoredConfig.codeProfiles = [...DEFAULT_CODE_PROFILES]
+    const checked = await runCheck(authorized.world)
+    assert.equal(checked.ok, true, checked.text ?? checked.reason)
+    const after = await sliceOf(authorized.world)
+    assert.equal(after.deliveryV2.policy.requirements.rules.some((item) => item.id === 'code-standard:cpp'), true)
+    assert.equal(await readFile(authorized.marker, 'utf8'), 'x')
+    const rendered = await authorized.world.tool.execute({
+      action: 'review-render', moduleDir: authorized.world.moduleDir, sliceId: SLICE
+    }, EXEC)
+    assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+    const pack = await readFile(rendered.packagePath, 'utf8')
+    assert.match(pack, /#### C\/C\+\+/)
+    assert.equal(/本轮没有命中插件自带语言标准的核心规则/.test(pack), false)
+  }
+})
+
+test('没有扩展名的真实 patch 文件按 patchFiles 命中，复核旧批准映射也用它', async (t) => {
+  let policyPath = ''
+  const config = { ...FULL_CONFIG }
+  const world = await pilotWorld(t, {
+    config,
+    prepare: async ({ root, repo }) => {
+      policyPath = join(root, 'Makefile-policy.md')
+      await writeFile(policyPath, 'make policy\n', 'utf8')
+      config.codeProfiles = [{ glob: 'src/Makefile', focus: '', standard: policyPath }]
+      await writeFileIn(repo, 'src/Makefile', 'all:\n\techo old\n')
+      return { build: [], tests: [] }
+    }
+  })
+  const started = await startPilot(world)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  await writeFileIn(world.repo, 'src/Makefile', 'all:\n\techo new\n')
+  await writeDelivery(resultPathOf(world), { filesTouched: ['src/Makefile'] })
+  const checked = await runCheck(world)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  const ruleId = `code-standard:${policyPath}`
+  assert.equal((await sliceOf(world)).deliveryV2.policy.requirements.rules.some((item) => item.id === ruleId), true)
+  assert.equal((await sliceOf(world)).deliveryV2.policy.requirements.rules
+    .find((item) => item.id === ruleId)?.version, createHash('sha256').update('make policy\n').digest('hex'))
+
+  // The frozen profile is replayed with the same `patchFiles` input: removing the current mapping
+  // cannot make the approved extensionless hit disappear; the check refuses before running commands,
+  // and restoring the mapping lets the original hit be derived again.
+  const calls = []
+  let replayPol = ''
+  const replayConfig = { ...FULL_CONFIG }
+  const replayWorld = await pilotWorld(t, {
+    config: replayConfig,
+    prepare: async ({ root, repo }) => {
+      replayPol = join(root, 'Makefile-policy.md')
+      await writeFile(replayPol, 'make policy\n', 'utf8')
+      replayConfig.codeProfiles = [{ glob: 'src/Makefile', focus: '', standard: replayPol }]
+      await writeFileIn(repo, 'src/Makefile', 'all:\n\techo old\n')
+      return { build: [], tests: [] }
+    },
+    toolOptions: {
+      deliveryPolicyAuthorization: (facts) => {
+        calls.push(facts)
+        return 'unauthorized'
+      }
+    }
+  })
+  assert.equal((await startPilot(replayWorld)).ok, true)
+  replayConfig.codeProfiles = []
+  await writeFileIn(replayWorld.repo, 'src/Makefile', 'all:\n\techo new\n')
+  await writeDelivery(resultPathOf(replayWorld), { filesTouched: ['src/Makefile'] })
+  const refused = await outcomeOf(() => runCheck(replayWorld))
+  assert.equal(refused.ok, false)
+  assert.match(problemOf(refused), /映射|命中|规则/)
+  assert.equal(calls.length, 0)
+  const afterRefusal = await sliceOf(replayWorld)
+  assert.equal(afterRefusal.status, 'implementing')
+  assert.equal((afterRefusal.checks ?? []).length, 0)
+  replayConfig.codeProfiles = [{ glob: 'src/Makefile', focus: '', standard: replayPol }]
+  const restored = await runCheck(replayWorld)
+  assert.equal(restored.ok, true, restored.text ?? restored.reason)
+  assert.equal((await sliceOf(replayWorld)).deliveryV2.policy.requirements.rules
+    .some((item) => item.id === `code-standard:${replayPol}`), true)
+  assert.equal(calls.length, 0)
+})
+
+test('换版或命令更新授权保留原批准映射，同目录异语言按原映射并入，夹带删映射会被拒绝', async (t) => {
+  const config = { ...FULL_CONFIG }
+  let cppPolicy = ''
+  let csPolicy = ''
+  const calls = []
+  const world = await pilotWorld(t, {
+    config,
+    prepare: async ({ root }) => {
+      cppPolicy = join(root, 'cpp-policy.md')
+      csPolicy = join(root, 'cs-policy.md')
+      await writeFile(cppPolicy, 'cpp policy v1\n', 'utf8')
+      await writeFile(csPolicy, 'cs policy v1\n', 'utf8')
+      config.codeProfiles = [
+        { glob: '**/*.cpp', focus: '', standard: cppPolicy },
+        { glob: '**/*.cs', focus: '', standard: csPolicy }
+      ]
+      return {
+        build: [{ name: 'one', command: 'node -e "process.exit(0)"', timeoutMinutes: 30 }],
+        tests: []
+      }
+    },
+    toolOptions: {
+      deliveryPolicyAuthorization: (facts) => {
+        calls.push(facts)
+        return 'authorized'
+      }
+    }
+  })
+  assert.equal((await startPilot(world)).ok, true)
+  await changeSource(world)
+  await writeDelivery(resultPathOf(world), { filesTouched: [SOURCE] })
+  const first = await runCheck(world)
+  assert.equal(first.ok, true, first.text ?? first.reason)
+  assert.equal(calls.length, 0)
+  let slice = await sliceOf(world)
+  assert.equal(slice.deliveryV2.policy.requirements.rules.some((rule) => rule.id === `code-standard:${cppPolicy}`), true)
+  assert.equal(slice.deliveryV2.policy.ruleBasis.profiles.ext.some((rule) => rule.glob === '**/*.cs'), true)
+
+  // Standard content and the command table change while the cs mapping is deleted: the authorized update
+  // must carry the approved mapping forward instead of adopting the mutable configuration's table.
+  await writeFile(cppPolicy, 'cpp policy v2 changed\n', 'utf8')
+  config.codeProfiles = [{ glob: '**/*.cpp', focus: '', standard: cppPolicy }]
+  const stored = await readModule(world.moduleDir)
+  stored.workspaces.main.build.push({
+    name: 'two', command: 'node -e "process.exit(0)"', timeoutMinutes: 30
+  })
+  await writeJson(join(world.moduleDir, 'module.json'), stored)
+  await changeSource(world, 'int Compute(int value) { return value + 3; }\n')
+  await writeDelivery(resultPathOf(world), { filesTouched: [SOURCE] })
+  const second = await runCheck(world)
+  assert.equal(second.ok, true, second.text ?? second.reason)
+  assert.equal(calls.length > 0, true)
+  slice = await sliceOf(world)
+  assert.equal(slice.deliveryV2.policy.commands.length, 2)
+  assert.equal(slice.deliveryV2.policy.requirements.rules.find((rule) => rule.id === `code-standard:${cppPolicy}`)?.version,
+    createHash('sha256').update('cpp policy v2 changed\n').digest('hex'))
+  assert.equal(slice.deliveryV2.policy.ruleBasis.profiles.ext.some((rule) => rule.glob === '**/*.cs'), true)
+
+  // A same-directory different-language file later in the real diff is still matched against the
+  // approved mapping; the deleted mapping cannot swallow it, so the check refuses until it is restored.
+  await writeFileIn(world.repo, 'src/b.cs', 'class B { }\n')
+  await writeDelivery(resultPathOf(world), { filesTouched: [SOURCE, 'src/b.cs'] })
+  const swallowed = await outcomeOf(() => runCheck(world))
+  assert.equal(swallowed.ok, false)
+  assert.match(problemOf(swallowed), /映射|命中|规则/)
+  slice = await sliceOf(world)
+  assert.equal(slice.status, 'checked')
+  assert.equal(slice.checks.length, 2)
+
+  config.codeProfiles = [
+    { glob: '**/*.cpp', focus: '', standard: cppPolicy },
+    { glob: '**/*.cs', focus: '', standard: csPolicy }
+  ]
+  const restored = await runCheck(world)
+  assert.equal(restored.ok, true, restored.text ?? restored.reason)
+  slice = await sliceOf(world)
+  assert.equal(slice.checks.length, 3)
+  assert.equal(slice.deliveryV2.policy.requirements.rules.some((rule) => rule.id === `code-standard:${csPolicy}`), true)
+  const rendered = await world.tool.execute({
+    action: 'review-render', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+})
+
+test('标准内容换版授权正常更新规则版本，保留原批准映射，审查按新版本继续', async (t) => {
+  const config = { ...FULL_CONFIG }
+  let cppPolicy = ''
+  const calls = []
+  const world = await pilotWorld(t, {
+    config,
+    prepare: async ({ root }) => {
+      cppPolicy = join(root, 'cpp-policy.md')
+      await writeFile(cppPolicy, 'cpp policy v1\n', 'utf8')
+      config.codeProfiles = [{ glob: '**/*.cpp', focus: '', standard: cppPolicy }]
+      return { build: [], tests: [] }
+    },
+    toolOptions: {
+      deliveryPolicyAuthorization: (facts) => {
+        calls.push(facts)
+        return 'authorized'
+      }
+    }
+  })
+  assert.equal((await startPilot(world)).ok, true)
+  await changeSource(world)
+  await writeDelivery(resultPathOf(world), { filesTouched: [SOURCE] })
+  const first = await runCheck(world)
+  assert.equal(first.ok, true, first.text ?? first.reason)
+  assert.equal(calls.length, 0)
+  const firstPolicy = (await sliceOf(world)).deliveryV2.policy
+
+  // Only the standard content changes; the mapping is identical. Authorization updates the bound rule
+  // version and carries the same approved profiles forward instead of refusing every configuration read.
+  await writeFile(cppPolicy, 'cpp policy v2\n', 'utf8')
+  await changeSource(world, 'int Compute(int value) { return value + 3; }\n')
+  await writeDelivery(resultPathOf(world), { filesTouched: [SOURCE] })
+  const second = await runCheck(world)
+  assert.equal(second.ok, true, second.text ?? second.reason)
+  assert.equal(calls.length > 0, true)
+  const slice = await sliceOf(world)
+  assert.equal(slice.deliveryV2.policy.requirements.rules
+    .find((rule) => rule.id === `code-standard:${cppPolicy}`)?.version,
+  createHash('sha256').update('cpp policy v2\n').digest('hex'))
+  assert.deepEqual(slice.deliveryV2.policy.ruleBasis.profiles.ext, [
+    { glob: '**/*.cpp', standard: cppPolicy }
+  ])
+  const history = slice.deliveryV2.policyHistory ?? []
+  assert.equal(history.length, 2)
+  assert.equal(history.at(-1).policyId, firstPolicy.policyId)
+  assert.deepEqual(history.at(-1).ruleBasis.profiles, firstPolicy.ruleBasis.profiles)
+  const rendered = await world.tool.execute({
+    action: 'review-render', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+})
+
+/** One working tree whose only changed file is `src/<dirName>/Makefile`, with the mapping added before or after check. */
+async function textPathWorld(t, { dirName, mappingBefore = false }) {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const changed = `src/${dirName}/Makefile`
+  await writeFileIn(repo, changed, 'all:\n\techo old\n')
+  await commitAll(repo, '初始提交')
+  const moduleDir = join(root, 'module')
+  const config = { ...FULL_CONFIG }
+  if (mappingBefore) {
+    config.codeProfiles = [{ glob: `src/${dirName}/**`, focus: '', standard: 'cpp' }, ...DEFAULT_CODE_PROFILES]
+  }
+  const tool = makeTool({ config })
+  assert.equal((await tool.execute(initParams(moduleDir, repo, {
+    workflow: 'A1', workspaces: [{ name: 'main', vcs: 'git', root: repo, build: [], tests: [] }]
+  }), EXEC)).ok, true)
+  const started = await tool.execute({
+    action: 'slice-start', moduleDir, sliceId: SLICE, paths: ['src/'], userQuote: '开始做这一片'
+  }, EXEC)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  await writeFileIn(repo, changed, 'all:\n\techo new\n')
+  await writeDelivery(join(moduleDir, SLICE, 'results', `${SLICE}-impl.json`), { filesTouched: [changed] })
+  const world = { root, repo, moduleDir, tool, config }
+  return { world, config, changed }
+}
+
+test('中文路径的真实改动按原始字节解码，与 ascii 对照和审查重派一致，未漂移对照正常出规则', async (t) => {
+  for (const dirName of ['中文', 'ascii']) {
+    const { world, config } = await textPathWorld(t, { dirName })
+    const checked = await runCheck(world)
+    assert.equal(checked.ok, true, checked.text ?? checked.reason)
+    // The mapping is added only after the check: this is a real drift review-render must refuse.
+    config.codeProfiles = [{ glob: `src/${dirName}/**`, focus: '', standard: 'cpp' }, ...DEFAULT_CODE_PROFILES]
+    const rendered = await outcomeOf(() => world.tool.execute({
+      action: 'review-render', moduleDir: world.moduleDir, sliceId: SLICE
+    }, EXEC))
+    assert.equal(rendered.ok, false, `${dirName} 的漂移不能被 review-render 放行`)
+    assert.match(problemOf(rendered), /审查规则和冻结候选对不上|规则/)
+    const slice = await sliceOf(world)
+    assert.equal((slice.reviews ?? []).length, 0)
+    assert.equal(slice.status, 'checked')
+  }
+
+  // Non-drift control: the mapping is approved before the check, so the UTF-8 path matches and the
+  // review package carries the C/C++ core rules.
+  const { world, config } = await textPathWorld(t, { dirName: '中文', mappingBefore: true })
+  const checked = await runCheck(world)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  assert.equal((await sliceOf(world)).deliveryV2.policy.requirements.rules
+    .some((item) => item.id === 'code-standard:cpp'), true)
+  const rendered = await world.tool.execute({
+    action: 'review-render', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  const pack = await readFile(rendered.packagePath, 'utf8')
+  assert.match(pack, /#### C\/C\+\+/)
+  // The record the re-dispatch reads carries the same UTF-8 path the human patch and the package show.
+  const reviewFiles = (await sliceOf(world)).reviews.at(-1)?.files ?? []
+  assert.deepEqual(reviewFiles, ['src/中文/Makefile'])
+  const resent = await world.tool.execute({
+    action: 'review-render', moduleDir: world.moduleDir, sliceId: SLICE
+  }, EXEC)
+  assert.equal(resent.ok, true, resent.text ?? resent.reason)
 })

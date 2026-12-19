@@ -26,19 +26,25 @@ import {
   attemptStartStateOf, hasTrustedStart, startBindingOf, startProofOf
 } from '../lib/slice-module/delivery-binding.js'
 import { createDeliveryStartSeam } from '../lib/slice-module/delivery-witness.js'
-import { applyAttempt, attemptArtifactPathOf, attemptBudgetOf, attemptViewOf } from '../lib/slice-module/delivery-attempt.js'
+import {
+  applyAttempt, attemptArtifactPathOf, attemptBudgetOf, attemptViewOf, createDeliveryRouteSeam
+} from '../lib/slice-module/delivery-attempt.js'
 import { attemptObservationReportOf, attemptObservationStatusText } from '../lib/slice-module/delivery-observation.js'
 import { pathKey } from '../lib/slice-module/fs-utils.js'
-import { readModule } from '../lib/slice-module/store.js'
+import { readModule, updateModule } from '../lib/slice-module/store.js'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { createBudget } from '../lib/slice-metrics/budget.js'
 import { readPartitionFile, resolvePartitionIdentity } from '../lib/slice-metrics/capture-store.js'
 import { createMetricsCollector } from '../lib/slice-metrics/collector.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  commitAll, fakeAgentTeams, fakeSchedule, fakeTools, initParams, initRepo, outlineSlices, tempDir,
-  writeFileIn, writeJson
+  commitAll, deliveryGuidanceFixture, fakeAgentTeams, fakeSchedule, fakeTools, initParams, initRepo, outlineSlices,
+  tempDir, writeFileIn, writeJson
 } from './helpers/slice-module.js'
+import {
+  defaultWriterEvidence, fixtureNormalExecutionOf, fixtureObservationOf, fixtureReleaseObservationOf
+} from './helpers/delivery-writers.js'
+import { builtinRouteObservationsOf, routeAdapterOf } from './helpers/delivery-writers.js'
 
 /** The session that drives every action of this file. */
 const EXEC = { agent: { id: 'lead-1' } }
@@ -152,19 +158,55 @@ function fakePublisher() {
   }
 }
 
+/** The trusted route classification, selection and actual route observations of these isolated cases. */
+function defaultRouteSeam() {
+  const route = { provider: 'deepseek', model: 'deepseek-v4.1' }
+  const effortOf = (attempt) => {
+    const role = String(attempt?.role ?? '')
+    if (role === 'designer') return 'max'
+    if (role === 'reviewer') return 'low'
+    return 'high'
+  }
+  return createDeliveryRouteSeam({
+    getTools: () => fakeTools(),
+    route: routeAdapterOf({
+      allowedRoutes: [route],
+      capabilities: [
+        {
+          channel: 'builtin', role: 'tasker', duty: 'execute', tool: 'subagent', modelSelection: true,
+          provider: route.provider, model: route.model, effort: 'high', costClass: 'low'
+        },
+        {
+          channel: 'builtin', role: 'designer', duty: 'readonly', tool: 'subagent', modelSelection: true,
+          provider: route.provider, model: route.model, effort: 'max', costClass: 'low'
+        },
+        {
+          channel: 'builtin', role: 'reviewer', duty: 'readonly', tool: 'subagent', modelSelection: true,
+          provider: route.provider, model: route.model, effort: 'low', costClass: 'low'
+        }
+      ],
+      observations: ({ attempt, execution }) => builtinRouteObservationsOf(execution, {
+        provider: route.provider, model: route.model, effort: effortOf(attempt)
+      })
+    })
+  })
+}
+
 /**
  * The tool a Lead calls, built with the isolated delivery-protocol seam turned on.
- * @param options - `{ budget, seam, subagents, authorize, publisher, deliveryExternal }`; `budget`
+ * @param options - `{ budget, seam, subagents, authorize, publisher, deliveryExternal, writerEvidence }`; `budget`
  *   replaces the configured allowance, `seam` is the host answer about a real start, `subagents` is the
  *   host session service (null hides it), `authorize` is the host authorization judgement (a custom one
  *   replaces the default), `publisher` is the host publish-record double (no publisher means no publish
- *   seam), and `deliveryExternal` is the external-channel adapter (none keeps the external channel
- *   uninstalled)
+ *   seam), `deliveryExternal` is the external-channel adapter (none keeps the external channel
+ *   uninstalled), and `writerEvidence` is the trusted writer observation fixture (the default isolated
+ *   fixture models the existing multi-task cases; null proves a world with no writer observation)
  * @returns the canonical tool
  */
 function makeTool({
   budget = DEFAULT_BUDGET, seam = null, subagents = undefined, authorize = null, publisher = null,
-  schedule = undefined, clock = null, metrics = undefined, reminderMinutes = 40, deliveryExternal = null
+  schedule = undefined, clock = null, metrics = undefined, reminderMinutes = 40, deliveryExternal = null,
+  writerEvidence = defaultWriterEvidence()
 } = {}) {
   const board = fakeAgentTeams()
   const service = subagents === undefined ? fakeSubagents() : subagents
@@ -178,7 +220,10 @@ function makeTool({
     now: typeof clock === 'function' ? clock : () => NOW,
     metrics,
     deliveryPilot: true,
+    deliveryGuidance: deliveryGuidanceFixture(),
     deliveryAuthorization: typeof authorize === 'function' ? authorize : fakeAuthorization(),
+    deliveryWriteEvidence: typeof writerEvidence === 'function' ? writerEvidence : undefined,
+    deliveryRoute: defaultRouteSeam(),
     ...(typeof seam === 'function' ? { deliveryAttemptStart: seam } : {}),
     ...(publisher === null ? {} : { deliveryArtifactProvenance: (facts) => publisher.provenance(facts) }),
     ...(deliveryExternal === null ? {} : { deliveryExternal })
@@ -204,7 +249,9 @@ async function pilotWorld(t, options = {}) {
   await commitAll(repo, '初始提交')
   const moduleDir = join(root, 'module')
   const tool = makeTool(options)
-  const created = await tool.execute(initParams(moduleDir, repo, { workflow: 'A1' }), EXEC)
+  const created = await tool.execute(initParams(moduleDir, repo, {
+    workflow: 'A1', acceptance: ['实现结果能通过检查并从基线核出真实改动']
+  }), EXEC)
   assert.equal(created.ok, true, created.text ?? created.reason)
   const started = await tool.execute({
     action: 'slice-start',
@@ -271,7 +318,23 @@ function registerCall(world, fields = {}) {
 
 /** The default host answer: this attempt started as a real run. */
 function startedAnswer(overrides = {}) {
-  return { state: 'started', run: { ...RUN, ...overrides } }
+  return { state: 'started', run: { ...RUN, tool: 'subagent', ...overrides } }
+}
+
+/** Freeze the pre-dispatch route selection a host admission would have written on the attempt. */
+async function seedRouteSelectionOf(world, attemptId = 'A01') {
+  const module = await readModule(world.moduleDir)
+  const updated = await updateModule(world.moduleDir, module.revision, (draft) => {
+    const slice = (Array.isArray(draft.slices) ? draft.slices : []).find((item) => item.id === SLICE)
+    const attempt = (slice?.deliveryV2?.attempts ?? []).find((item) => item.attemptId === attemptId)
+    if (attempt === undefined) throw new Error(`missing attempt ${attemptId}`)
+    const role = String(attempt.role ?? '')
+    attempt.routeSelection = {
+      channel: 'builtin', tool: 'subagent', provider: 'deepseek', model: 'deepseek-v4.1',
+      effort: role === 'designer' ? 'max' : (role === 'reviewer' ? 'low' : 'high')
+    }
+  })
+  return updated.module
 }
 
 /** The SHA-256 prefix a `register` call has to name for one file. */
@@ -370,6 +433,7 @@ test('a receipt is only taken when the host bound a run to that attempt', async 
   const publisher = fakePublisher()
   const world = await pilotWorld(t, { seam: async () => answer, publisher })
   await registerCall(world)
+  await seedRouteSelectionOf(world)
   const attempt = await firstAttemptOf(world)
   const artifact = await writeArtifact(attempt.artifactPath)
   const before = await readModule(world.moduleDir)
@@ -707,6 +771,7 @@ test('another authorized root continues the same attempt and an unauthorized roo
   const publisher = fakePublisher()
   const world = await pilotWorld(t, { seam: async () => startedAnswer(), publisher })
   await registerCall(world)
+  await seedRouteSelectionOf(world)
   const attempt = await firstAttemptOf(world)
   await attemptCall(world, 'started', { attemptId: 'A01' })
   const artifact = await writeArtifact(attempt.artifactPath)
@@ -1171,6 +1236,7 @@ test('a full receipt is taken once only with a matching trusted publish record',
   const world = await pilotWorld(t, { seam: async () => startedAnswer(), publisher })
   const book = await taskBookOf(world)
   await registerCall(world, { taskBookPath: book.path, taskBookSha12: book.sha12 })
+  await seedRouteSelectionOf(world)
   await attemptCall(world, 'started', { attemptId: 'A01' })
   const attempt = await firstAttemptOf(world)
   const artifact = await writeArtifact(attempt.artifactPath)
@@ -1273,7 +1339,7 @@ function runOfAttempt(attemptId, overrides = {}) {
   // The two attempts of the first case keep the short child names their settlements use; any further
   // attempt gets its own child and run from its number.
   const tag = attemptId === 'A01' ? 'a' : (attemptId === 'A02' ? 'b' : attemptId.toLowerCase())
-  return { ...RUN, childId: `child-${tag}`, runId: `run-${tag}`, messageId: `msg-${tag}`, ...overrides }
+  return { ...RUN, tool: 'subagent', childId: `child-${tag}`, runId: `run-${tag}`, messageId: `msg-${tag}`, ...overrides }
 }
 
 /** A complete host run a hand-made attempt record can carry. */
@@ -1306,6 +1372,7 @@ test('delivery reminders follow the attempt number and status names each attempt
 
   await registerCall(world, { taskId: 'T01', requestId: 'r1' })
   await registerCall(world, { taskId: 'T02', requestId: 'r2' })
+  await seedRouteSelectionOf(world, 'A01')
   // Same role, same round, two tasks: the second registration is a second attempt, not a replacement.
   assert.equal((await firstSliceOf(world)).deliveryV2.attempts.length, 2)
   const firstStarted = await attemptCall(world, 'started', { attemptId: 'A01' })
@@ -1770,6 +1837,7 @@ test('a reminder of one plan never lands on a re-planned attempt or without auth
     authorize: (facts) => (revokeOnDelete ? 'unauthorized' : fakeAuthorization()(facts))
   })
   await registerCall(clearWorld, { taskId: 'T01', requestId: 'r1' })
+  await seedRouteSelectionOf(clearWorld, 'A01')
   await attemptCall(clearWorld, 'started', { attemptId: 'A01' })
   const clearReminderId = await attemptReminderIdOf(clearWorld, 'A01')
   const clearArtifact = await writeArtifact((await attemptByIdOf(clearWorld, 'A01')).artifactPath)
@@ -2092,4 +2160,63 @@ test('修复前重开的同号记录，裸号 cancel 不能关掉当前尝试', 
   const view = await attemptCall(world, 'reconcile', { attemptId: 'A01' })
   assert.equal(view.ok, true, view.text ?? view.reason)
   assert.equal(view.view.attempt.attemptId, 'A01')
+})
+
+// Guard: a cancelled attempt is not proof that its writable processes exited. A trusted observation
+// that still reports residual writable background keeps the write area closed; only after every process
+// is proven exited, non-reactivatable and covered by the host may the re-dispatch register.
+test('旧写者已取消但没有可信退出证明时，重派不接管原写区', async (t) => {
+  let phase = 'residual'
+  let world
+  const writerEvidence = async (request) => {
+    const target = request.target
+    const blocker = (request.writers ?? []).find((item) => item.kind === 'attempt')
+    return fixtureObservationOf(request, {
+      target: {
+        kind: 'attempt',
+        attemptId: target.attemptId,
+        requestId: target.requestId,
+        sliceId: target.sliceId,
+        planGeneration: target.planGeneration,
+        taskId: target.taskId,
+        baselineDigest: target.baselineDigest,
+        policyId: target.policyId,
+        session: target.session,
+        executionId: 'exec-target',
+        execution: fixtureNormalExecutionOf(world.repo)
+      },
+      others: blocker === undefined ? [] : [fixtureReleaseObservationOf(blocker, phase === 'residual'
+        ? {
+          state: 'exited',
+          canReactivate: true,
+          allWritableProcessesExited: false,
+          processes: [{ id: 'proc-a01-build', kind: 'build', status: 'running' }],
+          raw: 'isolated fixture: background build still running'
+        }
+        : {
+          state: 'exited',
+          canReactivate: false,
+          allWritableProcessesExited: true
+        })]
+    })
+  }
+  world = await pilotWorld(t, { writerEvidence })
+  const first = await registerCall(world)
+  assert.equal(first.ok, true, first.text ?? first.reason)
+  const cancelled = await attemptCall(world, 'cancel', { attemptId: first.attemptId })
+  assert.equal(cancelled.ok, true, cancelled.text ?? cancelled.reason)
+  const before = await readModule(world.moduleDir)
+  await assert.rejects(
+    () => registerCall(world, { taskId: 'T01', requestId: 'r2' }),
+    /写区|宿主|可信|退出|进程|激活/
+  )
+  const after = await readModule(world.moduleDir)
+  assert.equal(after.revision, before.revision)
+  assert.equal(after.slices[0].deliveryV2.attempts.length, 1)
+  phase = 'exited'
+  const takeover = await registerCall(world, { taskId: 'T01', requestId: 'r2' })
+  assert.equal(takeover.ok, true, takeover.text ?? takeover.reason)
+  const taken = await readModule(world.moduleDir)
+  assert.equal(taken.slices[0].deliveryV2.attempts.length, 2)
+  assert.ok(taken.revision > before.revision)
 })

@@ -25,8 +25,8 @@ import { classifyFile, codeExtensionsOf, deriveP4HumanReviewPatch } from '../lib
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
 import {
-  commitAll, fakeAgentTeams, fakeSchedule, fakeTools, gitOutput, initParams, initRepo, makeLegacySlice,
-  outlineSlices, reviewResult, tempDir, writeDelivery, writeFileIn, writeReview
+  commitAll, deliveryGuidanceFixture, fakeAgentTeams, fakeSchedule, fakeTools, gitOutput, initParams, initRepo,
+  makeLegacySlice, outlineSlices, reviewResult, tempDir, writeDelivery, writeFileIn, writeReview
 } from './helpers/slice-module.js'
 
 const EXEC = { agent: { id: 'lead-1' } }
@@ -62,6 +62,7 @@ function makeTool({
     // The clock a test can move: every watch and every reminder reads this one value.
     now: typeof clock === 'function' ? clock : () => '2026-02-03T04:05:06.000Z',
     deliveryPilot,
+    ...(deliveryPilot ? { deliveryGuidance: deliveryGuidanceFixture() } : {}),
     submissionIdentity
   }).definition)
 }
@@ -234,6 +235,7 @@ async function setupModule(t, {
   })
   await tool.execute(initParams(moduleDir, repo, {
     ...(workflow === null ? {} : { workflow }),
+    ...(workflow === 'A1' ? { acceptance: ['实现结果能通过检查并从基线核出真实改动'] } : {}),
     workspaces: [{ name: 'main', vcs: 'git', root: repo, build: [], tests: commands }]
   }), EXEC)
   // A direct mode builds its own approved outline and its one Slice; every other mode needs the outline.
@@ -1707,7 +1709,19 @@ test('a delivery Slice refuses the acceptance once the checked tree moved', asyn
   assert.equal(checked.ok, true, checked.text ?? checked.reason)
   const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
   assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
-  await writeReview(rendered.resultPath, reviewResult({ checklistSize: rendered.checklistSize }))
+  // The C++ change really hits code-standard:cpp. The Reviewer supplies the actual basis for that rule
+  // in its result: id and frozen version plus the changed line it checked; the server binds it to this
+  // round's candidate, the received review original and the checked patch before the rule can pass.
+  const requiredRule = (await readModule(world.moduleDir)).slices[0].deliveryV2.policy.requirements.rules
+    .find((item) => item.id === 'code-standard:cpp')
+  assert.ok(requiredRule !== undefined, '冻结政策应要求 code-standard:cpp')
+  await writeReview(rendered.resultPath, {
+    ...reviewResult({ checklistSize: rendered.checklistSize }),
+    ruleResults: [{
+      id: requiredRule.id, version: requiredRule.version, result: 'passed',
+      evidence: [{ file: 'src/logic.cpp', line: 1 }]
+    }]
+  })
   const ingested = await world.tool.execute({
     action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath,
     receipt: await receiptOf(rendered.resultPath)
@@ -1781,7 +1795,19 @@ test('a delivery keeps its independent-review gap when the host cannot name the 
   assert.equal(checked.ok, true, checked.text ?? checked.reason)
   const rendered = await world.tool.execute({ action: 'review-render', moduleDir: world.moduleDir, sliceId: 'S01' }, EXEC)
   assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
-  await writeReview(rendered.resultPath, reviewResult({ checklistSize: rendered.checklistSize }))
+  // The C++ change really hits code-standard:cpp. The Reviewer supplies the actual basis for that rule
+  // in its result: id and frozen version plus the changed line it checked; the server binds it to this
+  // round's candidate, the received review original and the checked patch before the rule can pass.
+  const requiredRule = (await readModule(world.moduleDir)).slices[0].deliveryV2.policy.requirements.rules
+    .find((item) => item.id === 'code-standard:cpp')
+  assert.ok(requiredRule !== undefined, '冻结政策应要求 code-standard:cpp')
+  await writeReview(rendered.resultPath, {
+    ...reviewResult({ checklistSize: rendered.checklistSize }),
+    ruleResults: [{
+      id: requiredRule.id, version: requiredRule.version, result: 'passed',
+      evidence: [{ file: 'src/logic.cpp', line: 1 }]
+    }]
+  })
   const ingested = await world.tool.execute({
     action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: rendered.resultPath,
     receipt: await receiptOf(rendered.resultPath)
