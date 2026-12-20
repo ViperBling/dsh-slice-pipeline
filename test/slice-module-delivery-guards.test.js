@@ -530,29 +530,98 @@ async function policyMappingWorld(t, { authorize = false } = {}) {
   return { world, config, calls, marker }
 }
 
-test('目录范围的首命中不能靠配置改成 none 或删映射绕过，无关配置与真实 patch 路径按原依据复核', async (t) => {
-  const runCase = async (mutate, { authorize = false, paths = ['src/'] } = {}) => {
-    const { world, config, calls, marker } = await policyMappingWorld(t, { authorize })
-    const started = await startPilot(world, paths)
-    assert.equal(started.ok, true, started.text ?? started.reason)
-    const beforePolicy = (await sliceOf(world)).deliveryV2.policy
-    mutate(config)
-    await changeSource(world)
-    await writeDelivery(resultPathOf(world), { filesTouched: [SOURCE] })
-    const outcome = await outcomeOf(() => runCheck(world))
-    return { world, config, calls, marker, outcome, beforePolicy }
-  }
+/**
+ * One directory-first-match case of the mapping guard: start the Slice, mutate this world's own
+ * configuration, change the tracked source, hand in the delivery and run the check.
+ *
+ * Every case builds its own world, so the cases below stay independent of each other and each one
+ * fits far inside the per-case time limit a full run enforces.
+ * @param t - node:test context
+ * @param mutate - change applied to this world's own configuration before the check
+ * @param options - `{ authorize, paths }`; `authorize` is what the policy seam answers
+ * @returns `{ world, config, calls, marker, outcome, beforePolicy }`
+ */
+async function policyMappingCase(t, mutate, { authorize = false, paths = ['src/'] } = {}) {
+  const { world, config, calls, marker } = await policyMappingWorld(t, { authorize })
+  const started = await startPilot(world, paths)
+  assert.equal(started.ok, true, started.text ?? started.reason)
+  const beforePolicy = (await sliceOf(world)).deliveryV2.policy
+  mutate(config)
+  await changeSource(world)
+  await writeDelivery(resultPathOf(world), { filesTouched: [SOURCE] })
+  const outcome = await outcomeOf(() => runCheck(world))
+  return { world, config, calls, marker, outcome, beforePolicy }
+}
 
-  const plain = await runCase(() => {})
+/** The `src/**` mapping replaced by `none`: the real file loses its effective hit. */
+const noneMapping = (config) => {
+  config.codeProfiles = [{ glob: 'src/**', focus: '', standard: 'none' }, ...DEFAULT_CODE_PROFILES]
+}
+
+/** The approved cpp extension mapping removed from the table: the real file loses its effective hit. */
+const removedMapping = (config) => {
+  config.codeProfiles = DEFAULT_CODE_PROFILES.filter((entry) => entry.glob !== '**/*.cpp')
+}
+
+/**
+ * The refusal the mapping guard owes: no command ran, no authorization was taken for the swap, and
+ * the module state is exactly the one the start froze.
+ * @param refused - the case result of a mapping that no longer hits the real file
+ */
+async function assertMappingRefused(refused) {
+  assert.equal(refused.outcome.ok, false)
+  assert.match(problemOf(refused.outcome), /映射|命中|规则/)
+  assert.equal(refused.calls.length, 0, '映射对不上时不能拿一次授权换表')
+  const slice = await sliceOf(refused.world)
+  assert.equal(slice.status, 'implementing')
+  assert.equal((slice.checks ?? []).length, 0)
+  assert.equal(slice.deliveryV2.candidate ?? null, null)
+  assert.equal(slice.deliveryV2.policy.policyId, refused.beforePolicy.policyId)
+  assert.deepEqual(slice.deliveryV2.policy.ruleBasis.profiles, refused.beforePolicy.ruleBasis.profiles)
+  await assert.rejects(() => readFile(refused.marker, 'utf8'))
+}
+
+/**
+ * Restoring the original approved mapping lets the same world run its check, keeps the cpp hard
+ * requirement, and the review package carries the C/C++ core rules.
+ * @param authorized - the case result of the refused world whose configuration is restored
+ * @param paths - the source scope the Slice was started with
+ */
+async function assertMappingRestored(authorized, paths) {
+  assert.equal(authorized.outcome.ok, false, `paths=${JSON.stringify(paths)}`)
+  const sliceBefore = await sliceOf(authorized.world)
+  assert.equal(sliceBefore.status, 'implementing')
+  assert.equal((sliceBefore.checks ?? []).length, 0)
+  assert.equal(sliceBefore.deliveryV2.policy.policyId, authorized.beforePolicy.policyId)
+  const restoredConfig = authorized.config
+  restoredConfig.codeProfiles = [...DEFAULT_CODE_PROFILES]
+  const checked = await runCheck(authorized.world)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  const after = await sliceOf(authorized.world)
+  assert.equal(after.deliveryV2.policy.requirements.rules.some((item) => item.id === 'code-standard:cpp'), true)
+  assert.equal(await readFile(authorized.marker, 'utf8'), 'x')
+  const rendered = await authorized.world.tool.execute({
+    action: 'review-render', moduleDir: authorized.world.moduleDir, sliceId: SLICE
+  }, EXEC)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  const pack = await readFile(rendered.packagePath, 'utf8')
+  assert.match(pack, /#### C\/C\+\+/)
+  assert.equal(/本轮没有命中插件自带语言标准的核心规则/.test(pack), false)
+}
+
+test('目录范围的首命中不能靠配置改成 none 或删映射绕过，无关配置与真实 patch 路径按原依据复核（原样配置：检查通过并保留 cpp 硬要求）', async (t) => {
+  const plain = await policyMappingCase(t, () => {})
   assert.equal(plain.outcome.ok, true, problemOf(plain.outcome))
   const plainSlice = await sliceOf(plain.world)
   assert.equal(plainSlice.deliveryV2.policy.requirements.rules.some((item) => item.id === 'code-standard:cpp'), true)
   assert.equal(plain.calls.length, 0)
   assert.equal(await readFile(plain.marker, 'utf8'), 'x')
+})
 
-  // A new configuration entry that does not change the real files' effective hits is not a new
-  // approval and must not ask for one or re-freeze the old policy.
-  const irrelevant = await runCase((config) => {
+// A new configuration entry that does not change the real files' effective hits is not a new
+// approval and must not ask for one or re-freeze the old policy.
+test('目录范围的首命中不能靠配置改成 none 或删映射绕过，无关配置与真实 patch 路径按原依据复核（新增无关配置条目：不是新批准，也不重冻政策）', async (t) => {
+  const irrelevant = await policyMappingCase(t, (config) => {
     config.codeProfiles = [{ glob: 'docs/**', focus: '', standard: 'none' }, ...DEFAULT_CODE_PROFILES]
   })
   assert.equal(irrelevant.outcome.ok, true, problemOf(irrelevant.outcome))
@@ -560,55 +629,37 @@ test('目录范围的首命中不能靠配置改成 none 或删映射绕过，�
   assert.equal((await sliceOf(irrelevant.world)).deliveryV2.policy.requirements.rules
     .some((item) => item.id === 'code-standard:cpp'), true)
   assert.equal(await readFile(irrelevant.marker, 'utf8'), 'x')
+})
 
-  // Replacing the approved `cpp` mapping with `none`, or removing it, removes the effective hit on the
-  // real file. Authorization cannot delete the approved requirement or swap the mapping table, so the
-  // check refuses before running commands and leaves the module state exactly as it was.
-  for (const mutate of [
-    (config) => { config.codeProfiles = [{ glob: 'src/**', focus: '', standard: 'none' }, ...DEFAULT_CODE_PROFILES] },
-    (config) => { config.codeProfiles = DEFAULT_CODE_PROFILES.filter((entry) => entry.glob !== '**/*.cpp') }
-  ]) {
-    for (const authorize of [false, true]) {
-      const refused = await runCase(mutate, { authorize })
-      assert.equal(refused.outcome.ok, false)
-      assert.match(problemOf(refused.outcome), /映射|命中|规则/)
-      assert.equal(refused.calls.length, 0, '映射对不上时不能拿一次授权换表')
-      const slice = await sliceOf(refused.world)
-      assert.equal(slice.status, 'implementing')
-      assert.equal((slice.checks ?? []).length, 0)
-      assert.equal(slice.deliveryV2.candidate ?? null, null)
-      assert.equal(slice.deliveryV2.policy.policyId, refused.beforePolicy.policyId)
-      assert.deepEqual(slice.deliveryV2.policy.ruleBasis.profiles, refused.beforePolicy.ruleBasis.profiles)
-      await assert.rejects(() => readFile(refused.marker, 'utf8'))
-    }
-  }
+// Replacing the approved `cpp` mapping with `none`, or removing it, removes the effective hit on the
+// real file. Authorization cannot delete the approved requirement or swap the mapping table, so the
+// check refuses before running commands and leaves the module state exactly as it was.
+test('目录范围的首命中不能靠配置改成 none 或删映射绕过，无关配置与真实 patch 路径按原依据复核（映射改成 none 且未授权：拒绝，状态不变）', async (t) => {
+  await assertMappingRefused(await policyMappingCase(t, noneMapping, { authorize: false }))
+})
 
-  // Same policy id and changed policy id alike: restoring the original approved mapping lets the check
-  // run, keeps the cpp hard requirement, and the review package carries the C/C++ core rules.
-  for (const paths of [['src/'], [SOURCE, 'src/']]) {
-    const authorized = await runCase((config) => {
-      config.codeProfiles = [{ glob: 'src/**', focus: '', standard: 'none' }, ...DEFAULT_CODE_PROFILES]
-    }, { authorize: true, paths })
-    assert.equal(authorized.outcome.ok, false, `paths=${JSON.stringify(paths)}`)
-    const sliceBefore = await sliceOf(authorized.world)
-    assert.equal(sliceBefore.status, 'implementing')
-    assert.equal((sliceBefore.checks ?? []).length, 0)
-    assert.equal(sliceBefore.deliveryV2.policy.policyId, authorized.beforePolicy.policyId)
-    const restoredConfig = authorized.config
-    restoredConfig.codeProfiles = [...DEFAULT_CODE_PROFILES]
-    const checked = await runCheck(authorized.world)
-    assert.equal(checked.ok, true, checked.text ?? checked.reason)
-    const after = await sliceOf(authorized.world)
-    assert.equal(after.deliveryV2.policy.requirements.rules.some((item) => item.id === 'code-standard:cpp'), true)
-    assert.equal(await readFile(authorized.marker, 'utf8'), 'x')
-    const rendered = await authorized.world.tool.execute({
-      action: 'review-render', moduleDir: authorized.world.moduleDir, sliceId: SLICE
-    }, EXEC)
-    assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
-    const pack = await readFile(rendered.packagePath, 'utf8')
-    assert.match(pack, /#### C\/C\+\+/)
-    assert.equal(/本轮没有命中插件自带语言标准的核心规则/.test(pack), false)
-  }
+test('目录范围的首命中不能靠配置改成 none 或删映射绕过，无关配置与真实 patch 路径按原依据复核（映射改成 none 且已授权：仍拒绝，状态不变）', async (t) => {
+  await assertMappingRefused(await policyMappingCase(t, noneMapping, { authorize: true }))
+})
+
+test('目录范围的首命中不能靠配置改成 none 或删映射绕过，无关配置与真实 patch 路径按原依据复核（删掉 cpp 映射且未授权：拒绝，状态不变）', async (t) => {
+  await assertMappingRefused(await policyMappingCase(t, removedMapping, { authorize: false }))
+})
+
+test('目录范围的首命中不能靠配置改成 none 或删映射绕过，无关配置与真实 patch 路径按原依据复核（删掉 cpp 映射且已授权：仍拒绝，状态不变）', async (t) => {
+  await assertMappingRefused(await policyMappingCase(t, removedMapping, { authorize: true }))
+})
+
+// Same policy id and changed policy id alike: restoring the original approved mapping lets the check
+// run, keeps the cpp hard requirement, and the review package carries the C/C++ core rules.
+test('目录范围的首命中不能靠配置改成 none 或删映射绕过，无关配置与真实 patch 路径按原依据复核（paths 为 src/：恢复原映射后检查通过，审查包带 C/C++ 核心规则）', async (t) => {
+  const paths = ['src/']
+  await assertMappingRestored(await policyMappingCase(t, noneMapping, { authorize: true, paths }), paths)
+})
+
+test('目录范围的首命中不能靠配置改成 none 或删映射绕过，无关配置与真实 patch 路径按原依据复核（paths 为源文件加 src/：恢复原映射后检查通过，审查包带 C/C++ 核心规则）', async (t) => {
+  const paths = [SOURCE, 'src/']
+  await assertMappingRestored(await policyMappingCase(t, noneMapping, { authorize: true, paths }), paths)
 })
 
 test('没有扩展名的真实 patch 文件按 patchFiles 命中，复核旧批准映射也用它', async (t) => {
@@ -630,7 +681,7 @@ test('没有扩展名的真实 patch 文件按 patchFiles 命中，复核旧批�
   await writeDelivery(resultPathOf(world), { filesTouched: ['src/Makefile'] })
   const checked = await runCheck(world)
   assert.equal(checked.ok, true, checked.text ?? checked.reason)
-  const ruleId = `code-standard:${policyPath}`
+  const ruleId = `code-standard:${policyPath.replaceAll('\\', '/')}`
   assert.equal((await sliceOf(world)).deliveryV2.policy.requirements.rules.some((item) => item.id === ruleId), true)
   assert.equal((await sliceOf(world)).deliveryV2.policy.requirements.rules
     .find((item) => item.id === ruleId)?.version, createHash('sha256').update('make policy\n').digest('hex'))
@@ -672,7 +723,7 @@ test('没有扩展名的真实 patch 文件按 patchFiles 命中，复核旧批�
   const restored = await runCheck(replayWorld)
   assert.equal(restored.ok, true, restored.text ?? restored.reason)
   assert.equal((await sliceOf(replayWorld)).deliveryV2.policy.requirements.rules
-    .some((item) => item.id === `code-standard:${replayPol}`), true)
+    .some((item) => item.id === `code-standard:${replayPol.replaceAll('\\', '/')}`), true)
   assert.equal(calls.length, 0)
 })
 
@@ -711,7 +762,7 @@ test('换版或命令更新授权保留原批准映射，同目录异语言按�
   assert.equal(first.ok, true, first.text ?? first.reason)
   assert.equal(calls.length, 0)
   let slice = await sliceOf(world)
-  assert.equal(slice.deliveryV2.policy.requirements.rules.some((rule) => rule.id === `code-standard:${cppPolicy}`), true)
+  assert.equal(slice.deliveryV2.policy.requirements.rules.some((rule) => rule.id === `code-standard:${cppPolicy.replaceAll('\\', '/')}`), true)
   assert.equal(slice.deliveryV2.policy.ruleBasis.profiles.ext.some((rule) => rule.glob === '**/*.cs'), true)
 
   // Standard content and the command table change while the cs mapping is deleted: the authorized update
@@ -730,7 +781,7 @@ test('换版或命令更新授权保留原批准映射，同目录异语言按�
   assert.equal(calls.length > 0, true)
   slice = await sliceOf(world)
   assert.equal(slice.deliveryV2.policy.commands.length, 2)
-  assert.equal(slice.deliveryV2.policy.requirements.rules.find((rule) => rule.id === `code-standard:${cppPolicy}`)?.version,
+  assert.equal(slice.deliveryV2.policy.requirements.rules.find((rule) => rule.id === `code-standard:${cppPolicy.replaceAll('\\', '/')}`)?.version,
     createHash('sha256').update('cpp policy v2 changed\n').digest('hex'))
   assert.equal(slice.deliveryV2.policy.ruleBasis.profiles.ext.some((rule) => rule.glob === '**/*.cs'), true)
 
@@ -753,7 +804,7 @@ test('换版或命令更新授权保留原批准映射，同目录异语言按�
   assert.equal(restored.ok, true, restored.text ?? restored.reason)
   slice = await sliceOf(world)
   assert.equal(slice.checks.length, 3)
-  assert.equal(slice.deliveryV2.policy.requirements.rules.some((rule) => rule.id === `code-standard:${csPolicy}`), true)
+  assert.equal(slice.deliveryV2.policy.requirements.rules.some((rule) => rule.id === `code-standard:${csPolicy.replaceAll('\\', '/')}`), true)
   const rendered = await world.tool.execute({
     action: 'review-render', moduleDir: world.moduleDir, sliceId: SLICE
   }, EXEC)
@@ -797,7 +848,7 @@ test('标准内容换版授权正常更新规则版本，保留原批准映射�
   assert.equal(calls.length > 0, true)
   const slice = await sliceOf(world)
   assert.equal(slice.deliveryV2.policy.requirements.rules
-    .find((rule) => rule.id === `code-standard:${cppPolicy}`)?.version,
+    .find((rule) => rule.id === `code-standard:${cppPolicy.replaceAll('\\', '/')}`)?.version,
   createHash('sha256').update('cpp policy v2\n').digest('hex'))
   assert.deepEqual(slice.deliveryV2.policy.ruleBasis.profiles.ext, [
     { glob: '**/*.cpp', standard: cppPolicy }

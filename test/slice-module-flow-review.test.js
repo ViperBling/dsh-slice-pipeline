@@ -846,7 +846,7 @@ test('a new-protocol Slice starts with reviewFlow, verifies without Lead verdict
   assert.equal(verified.status, 'fixing')
   assert.equal(verified.dispatchHint.transport, 'new')
   assert.equal(verified.dispatchHint.name, 'tasker-s01-r1')
-  assert.match(String(verified.implPath), /\/S01-fix-R1\.json$/)
+  assert.match(String(verified.implPath), /[\\/]S01-fix-R1\.json$/)
   assert.ok(existsSync(join(world.moduleDir, 'S01', 'results')), '修复结果目录不存在')
   const fixing = (await readModule(world.moduleDir)).slices[0]
   assert.equal(fixing.usage.S01.fixRounds, 1)
