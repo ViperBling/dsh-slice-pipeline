@@ -6,6 +6,10 @@ import { REVIEW_TIER_KEYS, WORKFLOW_MODES } from '../lib/config.js'
 import { renderModuleDoc } from '../lib/slice-module/module-doc.js'
 import { childNameOf, designerPrompt } from '../lib/slice-module/taskbook.js'
 import { readModule } from '../lib/slice-module/store.js'
+import { createDeliveryHostProvider, createDeliveryProductHost } from '../lib/slice-module/delivery-product-host.js'
+import {
+  createTrustedDeliveryComposition, hostSummaryFactsOf, moduleProgressSummaryOf, workspaceModuleGroupsOf
+} from '../lib/slice-module/delivery-composition.js'
 import {
   ACTION_NAMES, SLICE_MODULE_TOOL, createSliceModuleTool, registerSliceModuleTool, sliceModuleToolStatus
 } from '../lib/slice-module/tool.js'
@@ -52,6 +56,17 @@ test('the canonical definition keeps the fixed parameter table', () => {
   assert.deepEqual(canonical.parameters.properties.action.enum, ACTION_NAMES)
   assert.ok(canonical.parameters.properties.action.enum.includes('revert'))
   assert.ok(canonical.parameters.properties.action.enum.includes('evidence-add'))
+  // The dynamic schedule and the pause / resume actions enter through the same fixed table.
+  for (const action of ['schedule', 'suspend', 'resume']) {
+    assert.ok(canonical.parameters.properties.action.enum.includes(action), action)
+  }
+  assert.equal(canonical.parameters.properties.changes.type, 'array')
+  assert.equal(canonical.parameters.properties.previewId.type, 'string')
+  assert.equal(canonical.parameters.properties.interruptId.type, 'string')
+  // Authorization seams are never request parameters.
+  for (const forbidden of ['scheduleApproval', 'deliverySuspension', 'deliveryIsolation']) {
+    assert.equal(Object.hasOwn(canonical.parameters.properties, forbidden), false, forbidden)
+  }
   assert.equal(canonical.parameters.properties.workspaces.type, 'array')
   assert.equal(canonical.parameters.properties.workspaces.items.type, 'object')
   assert.equal(canonical.parameters.properties.workspaces.items.additionalProperties, true)
@@ -1062,4 +1077,467 @@ test('a once skip waits for its stage and never becomes a pass or an acceptance'
   assert.equal(after.status, 'finished')
   assert.equal(after.acceptedAt, null, 'skipping acceptance must never write an acceptance')
   assert.equal(after.acceptQuote, null)
+})
+
+test('a wired delivery host gates the call, reads status only and reports its gaps', async (t) => {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const created = await makeTool().execute(initParams(moduleDir, repo))
+  assert.equal(created.ok, true, created.text)
+  const before = await readModule(moduleDir)
+
+  const asked = []
+  const host = {
+    // No trusted port at all: this installation may neither ask a person nor open the protocol.
+    toolOptions: {},
+    async admit(call) {
+      asked.push(call.action)
+      if (call.action === 'decide') return { ok: false, problem: '宿主没有放行这次动作' }
+      return { ok: true, protocol: 'team-v2', readOnly: call.action === 'status' }
+    },
+    async diagnose() {
+      return {
+        ok: true,
+        readOnly: true,
+        installation: { version: '0.0.0' },
+        formalEntry: { connected: false, missing: ['person-verification'], unproven: [] },
+        scope: null,
+        facts: { durableRecordReadable: false },
+        listeners: { mounted: false },
+        heldOperations: [],
+        consent: null,
+        generations: null,
+        workspaces: [],
+        gaps: [],
+        experimental: [],
+        nextSteps: []
+      }
+    }
+  }
+  const wired = toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: '/p',
+    getConfig: () => ({}),
+    getDeliveryHost: () => host
+  }).definition)
+
+  // A refusal stops the call before anything runs: no decision is recorded and the module is untouched.
+  await assert.rejects(
+    wired.execute({ action: 'decide', moduleDir, text: '记一条', reason: '因为', userQuote: '同意' }),
+    /宿主没有放行这次动作/
+  )
+  assert.equal((await readModule(moduleDir)).revision, before.revision)
+
+  // A read-only status renders the state, carries the host diagnostics and writes nothing.
+  const answer = await wired.execute({ action: 'status', moduleDir })
+  assert.equal(answer.readOnly, true)
+  assert.equal((await readModule(moduleDir)).revision, before.revision)
+  assert.ok(answer.text.includes('宿主交付能力（只读诊断）'), answer.text)
+  assert.ok(answer.text.includes('person-verification'), answer.text)
+  assert.deepEqual(asked, ['decide', 'status'])
+
+  // Nothing this installation cannot serve is published.
+  assert.equal(Object.hasOwn(wired.parameters.properties, 'leadOperation'), false)
+  assert.equal(Object.hasOwn(wired.parameters.properties, 'deliveryMode'), false)
+})
+
+// --- V2.1 public wiring: schedule / suspend / resume and the trusted host ports -------------------
+
+/** Tool built with extra trusted constructor seams (never request parameters). */
+function makeSeamedTool(extra = {}) {
+  return toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: '/p',
+    getConfig: () => ({}),
+    getTeams: () => undefined,
+    getTools: () => undefined,
+    ...extra
+  }).definition)
+}
+
+const SEAMED_EXEC = { agent: { id: 'lead-1' }, callId: 'call-1' }
+
+/** A module with an approved two-Slice outline; S01 planned and S02 planned depending on S01. */
+async function approvedOutlineModule(t) {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(root, 'module')
+  const tool = makeSeamedTool()
+  await tool.execute(initParams(moduleDir, repo))
+  const outlinePath = join(moduleDir, 'outline.json')
+  await writeJson(outlinePath, { slices: outlineSlices() })
+  await tool.execute({ action: 'outline-ingest', moduleDir, outlinePath })
+  await tool.execute({ action: 'outline-approve', moduleDir, userQuote: '大纲可以' })
+  return { root, repo, moduleDir, tool }
+}
+
+/** Put a suspended record on S01 and its matching interruption marker on S02. */
+async function markModuleSuspended(moduleDir, root) {
+  const doc = JSON.parse(await readFile(join(moduleDir, 'module.json'), 'utf8'))
+  doc.slices[0].suspension = {
+    status: 'suspended', id: 'SUS-S01-1', interruptId: 'S02',
+    requestedAt: '2026-12-21T04:00:00.000Z', problem: ''
+  }
+  doc.slices[1].interruption = {
+    suspensionId: 'SUS-S01-1', suspendedSliceId: 'S01', status: 'active',
+    areaRoot: join(root, 'independent'), sharedWithMain: false,
+    baseline: { id: 'b1', commit: 'abc', sha256: 'def' }, assignedAt: '2026-12-21T04:01:00.000Z'
+  }
+  await writeFile(join(moduleDir, 'module.json'), `${JSON.stringify(doc, null, 2)}\n`, 'utf8')
+}
+
+test('schedule previews read-only and an uncontrolled entry refuses confirmation', async (t) => {
+  const { moduleDir, tool } = await approvedOutlineModule(t)
+  const before = await readModule(moduleDir)
+  const changes = [{ op: 'append', slice: { title: '补丁片', delivers: '补一点', acceptance: ['说得清'], size: 'small', focus: 'plugin-dev' } }]
+  const preview = await tool.execute({ action: 'schedule', moduleDir, changes, preview: true }, SEAMED_EXEC)
+  assert.equal(preview.ok, true, preview.text)
+  assert.equal(preview.preview, true)
+  assert.match(String(preview.previewId), /^pv_/)
+  const afterPreview = await readModule(moduleDir)
+  assert.equal(afterPreview.revision, before.revision)
+  assert.deepEqual(afterPreview.slices.map((item) => item.id), ['S01', 'S02'])
+
+  // No trusted approval seam: only the preview is available, and the confirmation writes nothing.
+  await assert.rejects(
+    () => tool.execute({ action: 'schedule', moduleDir, changes, previewId: preview.previewId }, SEAMED_EXEC),
+    /没有接入受信宿主排期审批/
+  )
+  assert.equal((await readModule(moduleDir)).revision, before.revision)
+
+  // The new parameters belong to their own actions; another action cannot smuggle them in.
+  for (const bad of [{ changes: [] }, { previewId: 'pv_x' }, { interruptId: 'S02' }]) {
+    await assert.rejects(() => tool.execute({ action: 'status', moduleDir, ...bad }, SEAMED_EXEC), /只用于/)
+  }
+})
+
+test('schedule confirmation pins the call and lets the trusted synchronous final check refuse', async (t) => {
+  const { moduleDir } = await approvedOutlineModule(t)
+  const changes = [{ op: 'append', slice: { title: '补丁片', delivers: '补一点', acceptance: ['说得清'], size: 'small', focus: 'plugin-dev' } }]
+  const asked = []
+  let refuseFinal = false
+  const wired = makeSeamedTool({
+    scheduleApproval: {
+      async ask(request) {
+        asked.push(request)
+        return { answers: [{ id: request.questions[0].id, selected: [request.questions[0].intent.approve] }] }
+      },
+      finalCheck() { return refuseFinal ? { ok: false, problem: '同步末核拒绝：授权已撤回' } : { ok: true } }
+    }
+  })
+  const before = await readModule(moduleDir)
+  const preview = await wired.execute({ action: 'schedule', moduleDir, changes, preview: true }, SEAMED_EXEC)
+  assert.equal(preview.ok, true, preview.text)
+
+  // The final check refuses inside the write tick: nothing is published and the preview is not spent.
+  refuseFinal = true
+  await assert.rejects(
+    () => wired.execute({ action: 'schedule', moduleDir, changes, previewId: preview.previewId }, SEAMED_EXEC),
+    /同步末核拒绝/
+  )
+  assert.equal((await readModule(moduleDir)).revision, before.revision)
+  assert.equal(asked.length, 1)
+  assert.equal(asked[0].agent, SEAMED_EXEC.agent)
+  assert.equal(asked[0].callId, 'call-1')
+  assert.equal(asked[0].questions.length, 1)
+  assert.equal(asked[0].questions[0].id, 'call-1')
+  assert.equal(asked[0].questions[0].intent.kind, 'approval')
+
+  refuseFinal = false
+  const confirmed = await wired.execute({ action: 'schedule', moduleDir, changes, previewId: preview.previewId }, SEAMED_EXEC)
+  assert.equal(confirmed.ok, true, confirmed.text)
+  assert.equal(confirmed.revision, before.revision + 1)
+  const after = await readModule(moduleDir)
+  assert.deepEqual(after.slices.map((item) => item.id), ['S01', 'S02', 'S03'])
+  // The new actions never advance a stage, dispatch, add a reminder or prepend an overdue banner.
+  assert.equal(confirmed.overdue, undefined)
+  assert.equal(confirmed.progress, undefined)
+  assert.equal(after.slices.some((item) => item.dispatchWatch !== undefined), false)
+})
+
+test('a suspended module makes status read-only and blocks schedule, module actions and harmless host operations', async (t) => {
+  const { moduleDir, root, tool } = await approvedOutlineModule(t)
+  await markModuleSuspended(moduleDir, root)
+  const frozen = await readModule(moduleDir)
+
+  const status = await tool.execute({ action: 'status', moduleDir }, SEAMED_EXEC)
+  assert.equal(status.ok, true, status.text)
+  assert.equal(status.readOnly, true)
+  assert.equal((await readModule(moduleDir)).revision, frozen.revision)
+
+  const changes = [{ op: 'append', slice: { title: '补丁片', delivers: '补一点', acceptance: ['说得清'], size: 'small', focus: 'plugin-dev' } }]
+  await assert.rejects(() => tool.execute({ action: 'schedule', moduleDir, changes, preview: true }, SEAMED_EXEC), /挂起|停写/)
+  // A module-level action cannot borrow an unrelated Slice id to slip past the pause.
+  await assert.rejects(
+    () => tool.execute({ action: 'skip', moduleDir, sliceId: 'S02', stages: ['test'], userQuote: '跳过' }, SEAMED_EXEC),
+    /挂起|停写/
+  )
+  await assert.rejects(
+    () => tool.execute({ action: 'decide', moduleDir, sliceId: 'S02', text: '记一条', reason: '因为', userQuote: '好' }, SEAMED_EXEC),
+    /挂起|停写/
+  )
+  assert.equal((await readModule(moduleDir)).revision, frozen.revision)
+
+  const calls = []
+  const host = {
+    toolOptions: {},
+    async admit() { return { ok: true, protocol: 'legacy' } },
+    async requestLeadOperation(request) { calls.push(request); return { ok: true, operation: { id: 'op-1', kind: request.kind } } },
+    async diagnose() { return { ok: false } }
+  }
+  const wired = toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: '/p', getConfig: () => ({}), getDeliveryHost: () => host
+  }).definition)
+  // Stop-loss revoke stays available while suspended.
+  const revoked = await wired.execute({ action: 'host-operation', moduleDir, leadOperation: 'revoke' }, SEAMED_EXEC)
+  assert.equal(revoked.ok, true, revoked.text)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].kind, 'revoke')
+  // The designated interrupt Slice may still obtain its own start confirmation while really suspended.
+  const started = await wired.execute({
+    action: 'host-operation', moduleDir, leadOperation: 'start-confirmation', sliceId: 'S02'
+  }, SEAMED_EXEC)
+  assert.equal(started.ok, true, started.text)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].sliceId, 'S02')
+  // Another Slice, no Slice, rollback and upgrade are refused before the host is asked.
+  for (const bad of [
+    { leadOperation: 'start-confirmation', sliceId: 'S01' },
+    { leadOperation: 'start-confirmation' },
+    { leadOperation: 'rollback' },
+    { leadOperation: 'upgrade' }
+  ]) {
+    const refused = await wired.execute({ action: 'host-operation', moduleDir, ...bad }, SEAMED_EXEC)
+    assert.equal(refused.ok, false, JSON.stringify(bad))
+    assert.equal(refused.changed, false)
+  }
+  assert.equal(calls.length, 2)
+  assert.equal((await readModule(moduleDir)).revision, frozen.revision)
+})
+
+test('suspend and resume fail closed without the trusted suspension port', async (t) => {
+  const { moduleDir, tool } = await approvedOutlineModule(t)
+  await assert.rejects(
+    () => tool.execute({ action: 'suspend', moduleDir, sliceId: 'S01', interruptId: 'S02' }, SEAMED_EXEC),
+    /deliverySuspension|挂起/
+  )
+  await assert.rejects(
+    () => tool.execute({ action: 'resume', moduleDir, sliceId: 'S01' }, SEAMED_EXEC),
+    /deliverySuspension|挂起/
+  )
+})
+
+test('the product host refuses a suspended module at admit and relay; composition passes only trusted optional ports', async (t) => {
+  const { moduleDir, root } = await approvedOutlineModule(t)
+  await markModuleSuspended(moduleDir, root)
+  const ctx = { get: () => undefined }
+  const plainHost = createDeliveryProductHost(ctx, { provider: null, inherit: false })
+  const admitted = await plainHost.admit({ action: 'schedule', params: {}, moduleDir, sliceId: '' })
+  assert.equal(admitted.ok, false)
+  assert.match(String(admitted.problem), /挂起|停写/)
+  const statusAdmit = await plainHost.admit({ action: 'status', params: {}, moduleDir, sliceId: '' })
+  assert.equal(statusAdmit.ok, true)
+
+  const relayHost = createDeliveryProductHost(ctx, {
+    inherit: false,
+    provider: createDeliveryHostProvider({ coordinator: { source: 'host', relay: async () => ({ ok: true }) } })
+  })
+  const relayed = await relayHost.relayRequest({
+    agent: { id: 'lead-1' }, moduleDir, action: 'decision', sources: [{ rootId: 'lead-1', messageId: 'm1' }]
+  })
+  assert.equal(relayed.ok, false)
+  assert.match(String(relayed.problem), /挂起|停写|中继/)
+
+  const suspensionPort = {
+    approve() {}, seal() {}, quiesce() {}, proveInterruptArea() {}, verifyResume() {}, finalCheck() {}, release() {}
+  }
+  const isolationPort = { factsOf: () => null }
+  const evidence = async () => ({})
+  const composition = createTrustedDeliveryComposition(ctx, {
+    installation: { installId: 'install-001', hostId: 'host-00001' },
+    deliverySuspension: suspensionPort,
+    deliveryIsolation: isolationPort,
+    deliveryIntegrationEvidence: evidence
+  })
+  assert.equal(composition.provider.seams.deliverySuspension.value, suspensionPort)
+  assert.equal(composition.provider.seams.deliveryIsolation.value, isolationPort)
+  assert.equal(composition.provider.seams.deliveryIntegrationEvidence.value, evidence)
+  assert.equal(composition.blockers.some((blocker) => ['delivery-suspension', 'isolation-facts', 'integration-evidence'].includes(blocker.id)), false)
+  const installed = composition.install()
+  assert.equal(installed.ok, true)
+  const diagnosis = await installed.host.diagnose({ moduleDir })
+  const states = Object.fromEntries(diagnosis.capabilities.map((item) => [item.id, item.state]))
+  assert.equal(states['delivery-suspension'], 'connected')
+  assert.equal(states['isolation-facts'], 'connected')
+  assert.equal(states['integration-evidence'], 'connected')
+  installed.dispose()
+})
+
+// --- V2.1 remaining: strict P4 / mixed-workspace ports and the read-only summary entry ------------
+
+/** A small mixed module record: one real git area and one P4 area with a pre-registered CL. */
+async function writeMixedP4Module(root) {
+  const repo = await initRepo(join(root, 'repo'))
+  const p4Root = join(root, 'repo-p4')
+  await mkdir(join(p4Root, 'Assets'), { recursive: true })
+  const moduleDir = join(root, 'module')
+  await mkdir(moduleDir, { recursive: true })
+  const doc = {
+    schemaVersion: 1,
+    module: 'v21remix',
+    title: '混合样例',
+    revision: 3,
+    planGeneration: 1,
+    workspaces: {
+      main: { name: 'main', vcs: 'git', root: repo, build: [], tests: [] },
+      art: {
+        name: 'art', vcs: 'p4', root: p4Root, build: [], tests: [],
+        p4: { client: 'v21sim-client', port: 'ssl:v21sim:1666', user: 'v21sim-user', charset: 'utf8', clientRoot: p4Root }
+      }
+    },
+    slices: [
+      { id: 'S01', title: 'Git 区', status: 'planned', workspace: 'main', dependsOn: [], focus: 'plugin-dev' },
+      { id: 'S02', title: 'P4 区', status: 'planned', workspace: 'art', dependsOn: [], focus: 'plugin-dev' }
+    ],
+    cls: { art: { number: 4242 } },
+    contract: { goal: '受信接线', nonGoals: [], acceptance: ['离线正反例'], decisions: [] }
+  }
+  await writeFile(join(moduleDir, 'module.json'), `${JSON.stringify(doc, null, 2)}\n`, 'utf8')
+  return { repo, p4Root, moduleDir, doc }
+}
+
+test('the default installation reports a P4/mixed module unqualified, never as pure Git; readSummary leaks no identity', async (t) => {
+  const root = await tempDir(t)
+  const { moduleDir } = await writeMixedP4Module(root)
+  const ctx = { get: () => undefined }
+  const host = createDeliveryProductHost(ctx, {
+    inherit: false,
+    provider: createDeliveryHostProvider({ installation: { installId: 'install-secret-1', hostId: 'host-secret-1' } })
+  })
+  const diag = await host.diagnose({ moduleDir })
+  assert.equal(diag.p4.port, 'missing')
+  assert.equal(diag.p4.realP4Enabled, false)
+  assert.equal(diag.p4.realP4Allowed, false)
+  assert.equal(diag.p4.mode, 'isolated-simulation')
+  assert.equal(diag.workspaceSummary.kind, 'mixed')
+  assert.equal(diag.workspaceSummary.hasP4, true)
+  assert.equal(diag.workspaceSummary.ok, false)
+  assert.equal(diag.canStartV2, false)
+  assert.equal(diag.canRequestAuthorization, false)
+  const main = diag.workspaces.find((area) => area.name === 'main')
+  const art = diag.workspaces.find((area) => area.name === 'art')
+  assert.equal(main.state, 'static-eligible')
+  assert.equal(art.eligible, false)
+  assert.equal(art.state, 'unqualified')
+  assert.ok(art.gaps.some((gap) => /p4Trusted|P4/.test(gap)))
+  assert.ok(diag.formalEntry.missing.includes('workspaces:art'))
+  assert.ok(diag.gaps.some((gap) => gap.id === 'workspaces:art' && /不按纯 Git 放行/.test(gap.missing)))
+  assert.equal(diag.capabilities.find((item) => item.id === 'p4-strict').state, 'missing')
+
+  // A durable record that answers but no P4 seam: the controlled start is refused as mixed, not as Git.
+  const noP4 = createDeliveryProductHost(ctx, {
+    inherit: false,
+    provider: createDeliveryHostProvider({
+      installation: { installId: 'install-secret-1', hostId: 'host-secret-1' },
+      holdAuthority: {
+        async current() { return { ok: true, held: [] } },
+        currentSync() { return { ok: true, held: [] } },
+        async entries() { return { ok: true, all: true, scopes: [], entries: [] } }
+      }
+    })
+  })
+  const refused = await noP4.admit({
+    action: 'slice-start', params: { deliveryMode: 'team-v2' }, moduleDir, sliceId: 'S01'
+  })
+  assert.equal(refused.ok, false)
+  assert.match(String(refused.problem), /P4/)
+  assert.match(String(refused.problem), /不按纯 Git 放行/)
+
+  // The read-only summary returns only sanitized data although the raw diagnosis holds the identity.
+  assert.equal(diag.installation.installId, 'install-secret-1')
+  const read = await host.readSummary({ moduleDir })
+  assert.equal(read.ok, true)
+  assert.equal(read.readOnly, true)
+  assert.equal(read.summary.readOnly, true)
+  const text = JSON.stringify(read)
+  for (const sentinel of ['install-secret-1', 'host-secret-1', 'authorizations', 'rootId', 'sessionId']) {
+    assert.equal(text.includes(sentinel), false, `readSummary must not carry ${sentinel}`)
+  }
+  const missing = await host.readSummary({ moduleDir: join(root, 'missing-module') })
+  assert.equal(missing.ok, false)
+  assert.equal(missing.readOnly, true)
+  assert.equal(JSON.stringify(missing).includes(root), false)
+  assert.equal(JSON.stringify(missing).includes('authorizations'), false)
+  // The pure summary projections are re-exported from the existing delivery-composition subpath.
+  for (const fn of [hostSummaryFactsOf, moduleProgressSummaryOf, workspaceModuleGroupsOf]) {
+    assert.equal(typeof fn, 'function')
+  }
+})
+
+test('the trusted composition wires the strict P4 / per-item revert ports and refuses realP4Enabled', async (t) => {
+  const root = await tempDir(t)
+  const { moduleDir, p4Root } = await writeMixedP4Module(root)
+  const ctx = { get: () => undefined }
+  const p4 = { bin: join(p4Root, 'fake-p4.exe'), prefixArgs: [], env: {} }
+  const p4Trusted = {
+    identity: () => ({
+      server: 'ssl:v21sim:1666', user: 'v21sim-user', client: 'v21sim-client',
+      clientRoot: p4Root, unicode: 'enabled', charset: 'utf8', caseRule: 'sensitive'
+    }),
+    openedOwners: () => [],
+    emptyOpened: () => true
+  }
+  const workspacesPort = { p4, p4Trusted }
+  const revertPort = { timeoutMs: 1000, async authorizeItem() { return { ok: true } } }
+  const composition = createTrustedDeliveryComposition(ctx, {
+    installation: { installId: 'install-001', hostId: 'host-00001' },
+    deliveryWorkspaces: workspacesPort,
+    deliveryRevert: revertPort
+  })
+  assert.equal(composition.provider.seams.deliveryWorkspaces.value, workspacesPort)
+  assert.equal(composition.provider.seams.deliveryRevert.value, revertPort)
+  const host = createDeliveryProductHost(ctx, { provider: composition.provider, inherit: false })
+  assert.equal(host.toolOptions.deliveryWorkspaces, workspacesPort)
+  assert.equal(host.toolOptions.p4, p4)
+  assert.equal(host.toolOptions.p4Trusted, p4Trusted)
+  assert.equal(host.toolOptions.deliveryRevert, revertPort)
+  const diag = await host.diagnose({ moduleDir })
+  assert.equal(diag.p4.port, 'connected-simulation')
+  assert.equal(diag.p4.realP4Enabled, false)
+  const art = diag.workspaces.find((area) => area.name === 'art')
+  assert.equal(art.p4.port, 'connected-simulation')
+  assert.equal(art.p4.realP4Enabled, false)
+  assert.equal(art.p4.preRegisteredCl, 4242)
+  // The fixture has no explicit pre-registration binding, so the area is still unqualified; the port
+  // itself is wired and reported honestly instead of the old static "P4 unsupported" sentence.
+  assert.equal(art.eligible, false)
+  assert.ok(art.gaps.some((gap) => /预登记|preRegistered/.test(gap)), JSON.stringify(art.gaps))
+  assert.equal(diag.capabilities.find((item) => item.id === 'p4-strict').state, 'connected')
+  assert.equal(diag.capabilities.find((item) => item.id === 'strict-revert').state, 'connected')
+
+  // A port claiming real P4 is refused: nothing of it reaches the tool and the area stays unqualified.
+  const realWorlds = { ...workspacesPort, p4Trusted: { ...p4Trusted, realP4Enabled: true } }
+  const realComposition = createTrustedDeliveryComposition(ctx, {
+    installation: { installId: 'install-001', hostId: 'host-00001' },
+    deliveryWorkspaces: realWorlds
+  })
+  const realHost = createDeliveryProductHost(ctx, { provider: realComposition.provider, inherit: false })
+  assert.equal(realHost.toolOptions.p4Trusted, undefined)
+  assert.equal(realHost.toolOptions.p4, undefined)
+  const realDiag = await realHost.diagnose({ moduleDir })
+  assert.equal(realDiag.p4.realP4Enabled, false)
+  assert.equal(realDiag.p4.port, 'missing')
+  assert.equal(realDiag.workspaces.find((area) => area.name === 'art').eligible, false)
+  assert.ok(realDiag.gaps.some((gap) => /realP4Enabled/.test(gap.missing)))
+
+  // The real tool context receives the same trusted ports through the host (never a request parameter).
+  let seen = null
+  const tool = toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: '/p', getConfig: () => ({}), getDeliveryHost: () => host,
+    handlers: { status: (call, context) => { seen = context; return { ok: true, text: 'stub' } } }
+  }).definition)
+  await tool.execute({ action: 'status', moduleDir })
+  assert.ok(seen !== null)
+  assert.equal(seen.p4Trusted, p4Trusted)
+  assert.equal(seen.deliveryWorkspaces, workspacesPort)
+  assert.equal(seen.deliveryRevert, revertPort)
 })

@@ -3,8 +3,8 @@
  * `FAKE_P4_STATE`, records every invocation in `state.calls`, and writes the file back after
  * mutating it (so the test can inspect what the plugin did).
  *
- * Supported: `-ztag info`, `-ztag opened`, `change -o [n]`, `change -i`, `print -q <path>#have` and
- * `revert -k -c <n> <file>`. Any other command exits 1.
+ * Supported: `-ztag info`, `-ztag opened`, `client -o <client>`, `change -o [n]`, `change -i`,
+ * `print -q <path>#have` and `revert -k -c <n> <file>`. Any other command exits 1.
  *
  * Everything the last two commands need, and every extra state key below, is opt-in: a state file
  * that only carries `info`, `opened`, `changes`, `nextChange`, `infoError`, `openedError`,
@@ -32,6 +32,10 @@
  * - `ambiguousPath`: `{ mode: 'allow' }` lets a path argument that carries `*`, `...`, `//`, `#`,
  *   `@` or `%` through; by default such an argument is refused instead of guessed.
  * - `matchCase`: `'insensitive'` makes path matching ignore case (the default is exact).
+ * - `clientView`: the `View` lines `client -o <client>` answers with; defaults to
+ *   `//depot/... //<client>/...` so the pre-existing fixtures keep mapping as before.
+ *   `clientSpec` (optional `{ client, root, view }`) overrides the client name, root and View;
+ *   `clientError` makes `client -o` fail with that message.
  * - `callLog`: `true` appends every invocation to `<state>.calls.jsonl`. `print` and `revert` always
  *   append to `<state>.prints.jsonl` and `<state>.reverts.jsonl`, one line per file, before the
  *   answer is produced, so a call that is killed by a timeout is still on record.
@@ -42,16 +46,67 @@
 
 import { appendFileSync, readFileSync, writeFileSync, writeSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const statePath = process.env.FAKE_P4_STATE
-if (statePath === undefined || statePath === '') {
-  process.stderr.write('FAKE_P4_STATE is not set\n')
-  process.exit(2)
+/**
+ * The shared handler is exported so a test can answer read-only commands in-process without spawning
+ * this script. The command line at the bottom of the file calls the same handler, so the two paths
+ * cannot drift apart.
+ */
+
+/** Internal control-flow marker: an answer thrown here replaces `process.exit` for both callers. */
+const EXIT = Symbol('fake-p4-exit')
+
+// One invocation at a time: runFakeP4 is synchronous and resets every field before it reads the state.
+let statePath = ''
+let state = null
+let argv = []
+let globals = {}
+let rest = []
+let command = undefined
+let args = []
+let identity = {}
+
+/**
+ * Split the leading global arguments from the command arguments. The handler and the read-only
+ * predicate both use this, so they always agree on where the command starts.
+ * @param list - arguments after the script path
+ * @returns `{ globals, rest }`
+ */
+function splitGlobals(list) {
+  let index = 0
+  const found = {}
+  while (index < list.length) {
+    const arg = list[index]
+    if (arg === '-c' || arg === '-C' || arg === '-p' || arg === '-u') {
+      found[arg.slice(1)] = list[index + 1]
+      index += 2
+      continue
+    }
+    if (arg === '-ztag') {
+      index += 1
+      continue
+    }
+    break
+  }
+  return { globals: found, rest: list.slice(index) }
 }
-const state = JSON.parse(readFileSync(statePath, 'utf8'))
-const argv = process.argv.slice(2)
-state.calls ??= []
-state.calls.push([...argv])
+
+/**
+ * Whether an invocation is one of the read-only commands an in-process caller may hand to the
+ * shared handler: `info`, `opened`, `change -o`, `client -o` and `print`. Anything else
+ * (a `revert -k` command, `change -i`, an unknown command) is left to a real child process.
+ * @param list - arguments after the script path
+ * @returns true when the invocation is read-only
+ */
+export function isReadOnlyFakeP4Args(list) {
+  if (!Array.isArray(list)) return false
+  const { rest: tail } = splitGlobals(list)
+  const [name, flag] = tail
+  if (name === 'info' || name === 'opened' || name === 'print') return true
+  return (name === 'change' || name === 'client') && flag === '-o'
+}
 
 /**
  * Append one line to the create-request ledger next to the state file. The state file itself is read
@@ -72,40 +127,40 @@ function save() {
   writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`)
 }
 
-/** Print to stdout and exit 0. */
+/** Answer with stdout text, persist the state and exit 0. */
 function ok(text) {
-  process.stdout.write(text)
   save()
-  process.exit(0)
+  throw { [EXIT]: { code: 0, stdout: toBytes(text), stderr: Buffer.alloc(0) } }
 }
 
-/** Print to stderr and exit 1. */
+/** Answer with a stderr line, persist the state and exit 1. */
 function fail(text) {
-  process.stderr.write(`${text}\n`)
   save()
-  process.exit(1)
+  throw { [EXIT]: { code: 1, stdout: Buffer.alloc(0), stderr: toBytes(`${text}\n`) } }
 }
 
-// Global arguments may be repeated before the command; `-ztag` is a command modifier.
-let index = 0
-const globals = {}
-while (index < argv.length) {
-  const arg = argv[index]
-  if (arg === '-c' || arg === '-C' || arg === '-p' || arg === '-u') {
-    globals[arg.slice(1)] = argv[index + 1]
-    index += 2
-    continue
-  }
-  if (arg === '-ztag') {
-    index += 1
-    continue
-  }
-  break
+/** Convert one stream value to the exact bytes a child process would have written. */
+function toBytes(value) {
+  return Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'utf8')
 }
-state.globals = { ...(state.globals ?? {}), ...globals }
-const rest = argv.slice(index)
-const command = rest[0]
-const args = rest.slice(1)
+
+/** Write a whole buffer to a file descriptor, so an explicit exit cannot truncate it. */
+function writeAllSync(fd, value) {
+  const bytes = toBytes(value)
+  let offset = 0
+  while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset)
+}
+
+/** Answer with the configured streams, persist the state and exit with the configured code. */
+function answer({ stdout = '', stderr = '', code = 0 } = {}) {
+  save()
+  throw { [EXIT]: { code, stdout: toBytes(stdout), stderr: toBytes(stderr) } }
+}
+
+/** Stay inside the command for a while without spinning, so a test can hold a window open. */
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
 
 /** Whether a value is a plain object. */
 function isPlainObject(value) {
@@ -127,21 +182,6 @@ function decodeClientPath(path) {
   return String(path).replaceAll('%40', '@').replaceAll('%23', '#').replaceAll('%25', '%').replaceAll('%2A', '*')
 }
 
-/** Write a whole buffer to a file descriptor, so an explicit exit cannot truncate it. */
-function writeAllSync(fd, value) {
-  const bytes = Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'utf8')
-  let offset = 0
-  while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset)
-}
-
-/** Print the configured streams, persist the state and exit with the configured code. */
-function answer({ stdout = '', stderr = '', code = 0 } = {}) {
-  if (stdout !== '') writeAllSync(1, stdout)
-  if (stderr !== '') writeAllSync(2, stderr)
-  save()
-  process.exit(code)
-}
-
 /** Append one JSON line next to the state file; appending survives two writers at once. */
 function appendJsonl(suffix, line) {
   try {
@@ -155,6 +195,39 @@ function appendJsonl(suffix, line) {
 function commandKeyOf(name, rest2) {
   if (name === 'change') return rest2[0] === '-o' ? 'change -o' : rest2[0] === '-i' ? 'change -i' : 'change'
   return String(name ?? '')
+}
+
+/** Whether a configured response or `#have` spec asks this invocation to wait. */
+function hasTimingConfig(value) {
+  return isPlainObject(value)
+    && (value.hang === true || (Number.isInteger(value.delayMs) && value.delayMs > 0))
+}
+
+/** Whether `state.responses[commandKey]` configures any wait for this read command. */
+function responseHasTiming(commandKey) {
+  const table = isPlainObject(state.responses) ? state.responses : {}
+  const configured = table[commandKey]
+  const entries = Array.isArray(configured) ? configured : isPlainObject(configured) ? [configured] : []
+  return entries.some((entry) => hasTimingConfig(entry))
+}
+
+/** Whether a `print` could take a timing-configured `#have` from have / opened[].have / haveDefault. */
+function printHaveHasTiming() {
+  const have = isPlainObject(state.have) ? state.have : {}
+  if (Object.values(have).some((spec) => hasTimingConfig(spec))) return true
+  const opened = Array.isArray(state.opened) ? state.opened : []
+  if (opened.some((entry) => isPlainObject(entry) && hasTimingConfig(entry.have))) return true
+  return hasTimingConfig(state.haveDefault)
+}
+
+/**
+ * Whether answering this read command in-process could block on a configured wait. Timings for a
+ * different command key (including `revert`) never count here.
+ */
+function readMayBlockInProcess(name, rest2) {
+  const key = commandKeyOf(name, rest2)
+  if (responseHasTiming(key)) return true
+  return key === 'print' && printHaveHasTiming()
 }
 
 /** The client name and client root the state answers with. */
@@ -525,166 +598,238 @@ function handleRevert() {
   })
 }
 
-const identity = isPlainObject(state.identity) ? state.identity : {}
-const commandKey = commandKeyOf(command, args)
-if (state.callLog === true) {
-  appendJsonl('.calls.jsonl', {
-    kind: 'call', argv: [...argv], command: String(command ?? ''), args: [...args], globals: { ...globals }
+/**
+ * Run one fake P4 invocation in this process and return exactly what the command line would have
+ * written and exited with. The state file is read fresh on every call; every side effect (calls,
+ * ledgers, state writes) happens the way the command line does it. The CLI below calls this handler.
+ *
+ * `inProcessReadOnly` is only for the test's in-process read transport. When it is true and the read
+ * command's fixture could wait (`responses` timing, or for `print` a waiting `#have` from `have`,
+ * `opened[].have` or `haveDefault`), the handler returns `{ fallbackToCli: true }` after reading the
+ * state and parsing the command but before touching calls, responseUses, ledgers or the state file,
+ * so the caller can run the real CLI and let the parent-side timeout timer stay alive.
+ * @param options - `{ argv, statePath, stdin?, readStdin?, inProcessReadOnly? }`; `argv` is the arguments after the script path
+ * @returns `{ code, stdout, stderr }` (Buffers with the exact output bytes), or `{ fallbackToCli: true }` for a timing read
+ */
+export function runFakeP4({
+  argv: inputArgv = [], statePath: inputStatePath = '', stdin = '', readStdin = null, inProcessReadOnly = false
+} = {}) {
+  statePath = inputStatePath
+  if (statePath === undefined || statePath === '') {
+    return { code: 2, stdout: Buffer.alloc(0), stderr: Buffer.from('FAKE_P4_STATE is not set\n', 'utf8') }
+  }
+  state = JSON.parse(readFileSync(statePath, 'utf8'))
+  argv = Array.isArray(inputArgv) ? [...inputArgv] : []
+  const split = splitGlobals(argv)
+  if (inProcessReadOnly === true && isReadOnlyFakeP4Args(split.rest)
+    && readMayBlockInProcess(split.rest[0], split.rest.slice(1))) {
+    return { fallbackToCli: true }
+  }
+  globals = split.globals
+  rest = split.rest
+  command = rest[0]
+  args = rest.slice(1)
+  state.calls ??= []
+  state.calls.push([...argv])
+  try {
+    state.globals = { ...(state.globals ?? {}), ...globals }
+    identity = isPlainObject(state.identity) ? state.identity : {}
+    const commandKey = commandKeyOf(command, args)
+    if (state.callLog === true) {
+      appendJsonl('.calls.jsonl', {
+        kind: 'call', argv: [...argv], command: String(command ?? ''), args: [...args], globals: { ...globals }
+      })
+    }
+    identityGuard()
+    respondWithOverride(commandKey)
+
+    /** One `... key value` record as text. */
+    function record(fields) {
+      return Object.entries(fields).map(([key, value]) => `... ${key} ${value ?? ''}`).join('\n')
+    }
+
+    if (command === 'info') {
+      if (state.infoError !== undefined) fail(String(state.infoError))
+      const info = state.info ?? {}
+      const fields = {
+        clientName: info.clientName ?? identity.client,
+        clientRoot: info.clientRoot ?? identity.clientRoot,
+        unicode: info.unicode ?? identity.unicode,
+        clientCase: info.clientCase ?? identity.clientCase
+      }
+      // The identity fields beyond the four the reader reads are only printed when the state sets them.
+      if (identity.user !== undefined) fields.user = identity.user
+      if (identity.port !== undefined) fields.serverAddress = identity.port
+      if (identity.charset !== undefined) fields.charset = identity.charset
+      ok([
+        record(fields),
+        '',
+        'transportInfo: 1 1 0',
+        ''
+      ].join('\n'))
+    }
+
+    if (command === 'opened') {
+      // `info` stays answerable while the opened list does not, which is the shape of a command that
+      // breaks after the workspace is known: a server that went away, or a client that cannot be listed.
+      if (state.openedError !== undefined) fail(String(state.openedError))
+      const lines = []
+      for (const item of Array.isArray(state.opened) ? state.opened : []) {
+        const fields = {
+          depotFile: item.depotFile,
+          clientFile: clientFileOf(item),
+          action: item.action,
+          change: item.change
+        }
+        if (item.type !== undefined) fields.type = item.type
+        if (item.user !== undefined) fields.user = item.user
+        if (item.client !== undefined) fields.client = item.client
+        lines.push(record(fields))
+        lines.push('')
+      }
+      ok(lines.join('\n'))
+    }
+
+    /** Render a change form. */
+    function changeForm(number) {
+      const key = number === null ? null : String(number)
+      const entry = key === null ? null : state.changes?.[key]
+      if (key !== null && (entry === undefined || entry === null)) fail(`Change ${key} unknown`)
+      const client = entry?.client ?? state.info?.clientName ?? identity.client ?? 'test-client'
+      const user = entry?.user ?? state.info?.user ?? identity.user ?? 'tester'
+      if (number === null) {
+        const defaults = Array.isArray(state.changes?.default?.files) ? state.changes.default.files : []
+        const lines = [
+          'Change:', '', `Client: ${client}`, '', `User: ${user}`, '', 'Status: new', '', 'Description:', '\t', ''
+        ]
+        lines.push('Files:')
+        for (const file of defaults) lines.push(`\t${file}`)
+        return ok(`${lines.join('\n')}\n`)
+      }
+      const lines = [
+        `Change: ${key}`, '', `Client: ${client}`, '', `User: ${user}`, '',
+        `Status: ${entry.status ?? 'pending'}`, '', 'Description:'
+      ]
+      for (const line of Array.isArray(entry.description) ? entry.description : []) lines.push(`\t${line}`)
+      lines.push('', 'Files:')
+      for (const file of Array.isArray(entry.files) ? entry.files : []) lines.push(`\t${file}`)
+      ok(`${lines.join('\n')}\n`)
+    }
+
+    /** Parse the form written to stdin into `{ name: [lines] }`. */
+    function readForm(text) {
+      const blocks = {}
+      let current = null
+      for (const rawLine of String(text ?? '').split('\n')) {
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+        const header = /^([A-Za-z][A-Za-z0-9]*):(.*)$/.exec(line)
+        if (header !== null) {
+          current = header[1]
+          const value = header[2].trim()
+          blocks[current] = value === '' ? [] : [value]
+          continue
+        }
+        if (line.startsWith('#')) continue
+        if (current === null) continue
+        if (line === '') continue
+        blocks[current].push(line.startsWith('\t') ? line.slice(1) : line)
+      }
+      return blocks
+    }
+
+    /** Handle `change -i`: create a changelist or update description and file ownership. */
+    function submitChange() {
+      const text = typeof readStdin === 'function' ? readStdin() : String(stdin ?? '')
+      state.lastInput = text
+      const form = readForm(text)
+      const description = Array.isArray(form.Description) ? form.Description : []
+      const files = Array.isArray(form.Files) ? form.Files : []
+      const changeValue = Array.isArray(form.Change) && form.Change.length > 0 ? form.Change[0].trim() : ''
+      if (changeValue === '') {
+        ledger({ requested: true, description: [...description] })
+        // `createDelayMs` keeps the creation of a changelist open, so a second session can be shown to be
+        // stopped by the claim another session already holds.
+        if (Number.isInteger(state.createDelayMs) && state.createDelayMs > 0) sleepMs(state.createDelayMs)
+        const number = Number.isInteger(state.nextChange) ? state.nextChange : 100
+        state.nextChange = number + 1
+        state.changes ??= {}
+        state.changes[String(number)] = { status: 'pending', description: [...description], files: [...files] }
+        ledger({ created: number })
+        ok(`Change ${number} created.\n`)
+        return
+      }
+      const key = String(changeValue)
+      const entry = state.changes?.[key]
+      if (entry === undefined || entry === null) fail(`Change ${key} unknown`)
+      entry.description = [...description]
+      entry.files = [...files]
+      const owned = new Set(files)
+      for (const item of Array.isArray(state.opened) ? state.opened : []) {
+        if (owned.has(item.depotFile)) item.change = key
+        else if (String(item.change) === key) item.change = 'default'
+      }
+      state.changes.default ??= { status: 'pending', description: [], files: [] }
+      const defaults = new Set(Array.isArray(state.changes.default.files) ? state.changes.default.files : [])
+      for (const item of Array.isArray(state.opened) ? state.opened : []) {
+        if (String(item.change) === 'default') defaults.add(item.depotFile)
+        else defaults.delete(item.depotFile)
+      }
+      state.changes.default.files = [...defaults]
+      ok(`Change ${key} updated.\n`)
+    }
+
+    if (command === 'change') {
+      if (args[0] === '-o') {
+        if (state.changeError !== undefined) fail(String(state.changeError))
+        changeForm(args.length > 1 ? Number(args[1]) : null)
+      } else if (args[0] === '-i') {
+        submitChange({ stdin, readStdin })
+      }
+    }
+
+    if (command === 'client') {
+      const shapeOk = args.length === 2 && args[0] === '-o' && typeof args[1] === 'string' && args[1] !== ''
+      if (!shapeOk) fail('fake p4 only simulates "client -o <client>"\n')
+      if (state.clientError !== undefined) fail(String(state.clientError))
+      const configured = isPlainObject(state.clientSpec) ? state.clientSpec : {}
+      const expected = configured.client ?? state.info?.clientName ?? identity.client ?? ''
+      if (expected !== '' && args[1] !== expected) fail(`Client '${args[1]}' doesn't exist.\n`)
+      const name = expected !== '' ? expected : args[1]
+      const root = configured.root ?? state.info?.clientRoot ?? identity.clientRoot ?? ''
+      const configuredView = configured.view ?? state.clientView
+      const view = Array.isArray(configuredView)
+        ? configuredView
+        : (typeof configuredView === 'string' ? [configuredView] : [ `//depot/... //${name}/...` ])
+      const lines = [
+        `Client: ${name}`, '', `Owner: ${configured.owner ?? identity.user ?? ''}`, '', `Root: ${root}`, '',
+        'Options: noallwrite noclobber nocompress unlocked nomodtime normdir', '', 'SubmitOptions: submitunchanged', '',
+        'View:'
+      ]
+      for (const line of view) lines.push(`\t${line}`)
+      ok(`${lines.join('\n')}\n`)
+    }
+
+    if (command === 'print') handlePrint()
+    if (command === 'revert') handleRevert()
+
+    fail(`unsupported fake p4 command: ${argv.join(' ')}`)
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && error[EXIT] !== undefined) return error[EXIT]
+    throw error
+  }
+}
+
+const invokedDirectly = process.argv[1] !== undefined
+  && (process.platform === 'win32'
+    ? resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()
+    : resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+if (invokedDirectly) {
+  const result = runFakeP4({
+    argv: process.argv.slice(2),
+    statePath: process.env.FAKE_P4_STATE,
+    readStdin: () => readFileSync(0, 'utf8')
   })
+  if (result.stdout.length > 0) writeAllSync(1, result.stdout)
+  if (result.stderr.length > 0) writeAllSync(2, result.stderr)
+  process.exit(result.code)
 }
-identityGuard()
-respondWithOverride(commandKey)
-
-/** One `... key value` record as text. */
-function record(fields) {
-  return Object.entries(fields).map(([key, value]) => `... ${key} ${value ?? ''}`).join('\n')
-}
-
-if (command === 'info') {
-  if (state.infoError !== undefined) fail(String(state.infoError))
-  const info = state.info ?? {}
-  const fields = {
-    clientName: info.clientName ?? identity.client,
-    clientRoot: info.clientRoot ?? identity.clientRoot,
-    unicode: info.unicode ?? identity.unicode,
-    clientCase: info.clientCase ?? identity.clientCase
-  }
-  // The identity fields beyond the four the reader reads are only printed when the state sets them.
-  if (identity.user !== undefined) fields.user = identity.user
-  if (identity.port !== undefined) fields.serverAddress = identity.port
-  if (identity.charset !== undefined) fields.charset = identity.charset
-  ok([
-    record(fields),
-    '',
-    'transportInfo: 1 1 0',
-    ''
-  ].join('\n'))
-}
-
-if (command === 'opened') {
-  // `info` stays answerable while the opened list does not, which is the shape of a command that
-  // breaks after the workspace is known: a server that went away, or a client that cannot be listed.
-  if (state.openedError !== undefined) fail(String(state.openedError))
-  const lines = []
-  for (const item of Array.isArray(state.opened) ? state.opened : []) {
-    const fields = {
-      depotFile: item.depotFile,
-      clientFile: clientFileOf(item),
-      action: item.action,
-      change: item.change
-    }
-    if (item.type !== undefined) fields.type = item.type
-    if (item.user !== undefined) fields.user = item.user
-    if (item.client !== undefined) fields.client = item.client
-    lines.push(record(fields))
-    lines.push('')
-  }
-  ok(lines.join('\n'))
-}
-
-/** Render a change form. */
-function changeForm(number) {
-  const key = number === null ? null : String(number)
-  const entry = key === null ? null : state.changes?.[key]
-  if (key !== null && (entry === undefined || entry === null)) fail(`Change ${key} unknown`)
-  const client = entry?.client ?? state.info?.clientName ?? identity.client ?? 'test-client'
-  const user = entry?.user ?? state.info?.user ?? identity.user ?? 'tester'
-  if (number === null) {
-    const defaults = Array.isArray(state.changes?.default?.files) ? state.changes.default.files : []
-    const lines = [
-      'Change:', '', `Client: ${client}`, '', `User: ${user}`, '', 'Status: new', '', 'Description:', '\t', ''
-    ]
-    lines.push('Files:')
-    for (const file of defaults) lines.push(`\t${file}`)
-    return ok(`${lines.join('\n')}\n`)
-  }
-  const lines = [
-    `Change: ${key}`, '', `Client: ${client}`, '', `User: ${user}`, '',
-    `Status: ${entry.status ?? 'pending'}`, '', 'Description:'
-  ]
-  for (const line of Array.isArray(entry.description) ? entry.description : []) lines.push(`\t${line}`)
-  lines.push('', 'Files:')
-  for (const file of Array.isArray(entry.files) ? entry.files : []) lines.push(`\t${file}`)
-  ok(`${lines.join('\n')}\n`)
-}
-
-/** Parse the form written to stdin into `{ name: [lines] }`. */
-function readForm(text) {
-  const blocks = {}
-  let current = null
-  for (const rawLine of String(text ?? '').split('\n')) {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-    const header = /^([A-Za-z][A-Za-z0-9]*):(.*)$/.exec(line)
-    if (header !== null) {
-      current = header[1]
-      const value = header[2].trim()
-      blocks[current] = value === '' ? [] : [value]
-      continue
-    }
-    if (line.startsWith('#')) continue
-    if (current === null) continue
-    if (line === '') continue
-    blocks[current].push(line.startsWith('\t') ? line.slice(1) : line)
-  }
-  return blocks
-}
-
-/** Stay inside the command for a while without spinning, so a test can hold a window open. */
-function sleepMs(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-}
-
-/** Handle `change -i`: create a changelist or update description and file ownership. */
-function submitChange() {
-  const text = readFileSync(0, 'utf8')
-  state.lastInput = text
-  const form = readForm(text)
-  const description = Array.isArray(form.Description) ? form.Description : []
-  const files = Array.isArray(form.Files) ? form.Files : []
-  const changeValue = Array.isArray(form.Change) && form.Change.length > 0 ? form.Change[0].trim() : ''
-  if (changeValue === '') {
-    ledger({ requested: true, description: [...description] })
-    // `createDelayMs` keeps the creation of a changelist open, so a second session can be shown to be
-    // stopped by the claim another session already holds.
-    if (Number.isInteger(state.createDelayMs) && state.createDelayMs > 0) sleepMs(state.createDelayMs)
-    const number = Number.isInteger(state.nextChange) ? state.nextChange : 100
-    state.nextChange = number + 1
-    state.changes ??= {}
-    state.changes[String(number)] = { status: 'pending', description: [...description], files: [...files] }
-    ledger({ created: number })
-    ok(`Change ${number} created.\n`)
-    return
-  }
-  const key = String(changeValue)
-  const entry = state.changes?.[key]
-  if (entry === undefined || entry === null) fail(`Change ${key} unknown`)
-  entry.description = [...description]
-  entry.files = [...files]
-  const owned = new Set(files)
-  for (const item of Array.isArray(state.opened) ? state.opened : []) {
-    if (owned.has(item.depotFile)) item.change = key
-    else if (String(item.change) === key) item.change = 'default'
-  }
-  state.changes.default ??= { status: 'pending', description: [], files: [] }
-  const defaults = new Set(Array.isArray(state.changes.default.files) ? state.changes.default.files : [])
-  for (const item of Array.isArray(state.opened) ? state.opened : []) {
-    if (String(item.change) === 'default') defaults.add(item.depotFile)
-    else defaults.delete(item.depotFile)
-  }
-  state.changes.default.files = [...defaults]
-  ok(`Change ${key} updated.\n`)
-}
-
-if (command === 'change') {
-  if (args[0] === '-o') {
-    if (state.changeError !== undefined) fail(String(state.changeError))
-    changeForm(args.length > 1 ? Number(args[1]) : null)
-  } else if (args[0] === '-i') {
-    submitChange()
-  }
-}
-
-if (command === 'print') handlePrint()
-if (command === 'revert') handleRevert()
-
-fail(`unsupported fake p4 command: ${argv.join(' ')}`)

@@ -79,6 +79,22 @@ const SLICE = {
 }
 const FOCUS = { key: 'plugin-dev', title: '插件开发', tier: 'standard', path: `${ROOT}/lib/slice-module/focus/plugin-dev.md` }
 
+/** The review book fixture shared by the Reviewer-book assertions. */
+const REVIEW_BOOK = {
+  module: MODULE,
+  slice: SLICE,
+  partId: 'S01',
+  round: 1,
+  reviewTaskId: 'T1',
+  pluginRoot: PLUGIN_ROOT,
+  commonPath: `${ROOT}/lib/slice-module/focus/common.md`,
+  focusPath: FOCUS.path,
+  packagePath: '/module/S01/S01-R1-package.md',
+  resultPath: '/module/S01/S01-R1-result.json',
+  scope: SLICE.scope,
+  reason: '这一段的首轮'
+}
+
 /** Resolve the review standard the way `review-render` does. */
 function reviewStandardOf(value) {
   return resolveDocPath(value, {
@@ -2248,20 +2264,7 @@ test('the old focusRules setting bridges into codeProfiles and keeps the focus i
 })
 
 test('both Reviewer books and the external schema carry the fields a finding has to answer plus the reachability clue', () => {
-  const book = {
-    module: MODULE,
-    slice: SLICE,
-    partId: 'S01',
-    round: 1,
-    reviewTaskId: 'T1',
-    pluginRoot: PLUGIN_ROOT,
-    commonPath: `${ROOT}/lib/slice-module/focus/common.md`,
-    focusPath: FOCUS.path,
-    packagePath: '/module/S01/S01-R1-package.md',
-    resultPath: '/module/S01/S01-R1-result.json',
-    scope: SLICE.scope,
-    reason: '这一段的首轮'
-  }
+  const book = REVIEW_BOOK
   for (const text of [reviewerPrompt(book), externalReviewerPrompt(book)]) {
     // The shape and the rules both have to name the fields, or a Reviewer never learns to write them.
     for (const field of ['failureCondition', 'continues', 'whyNotClosed', 'reachability']) {
@@ -2297,6 +2300,29 @@ test('both Reviewer books and the external schema carry the fields a finding has
   assert.equal(finding.properties.entry.enum, undefined)
   assert.equal(finding.required.includes('reachability'), false, 'reachability 不该进 required')
   assert.equal(finding.required.includes('entry'), false, 'entry 不该进 required')
+})
+
+test('both Reviewer books carry the worth-fixing reminder on every round and protocol', () => {
+  const rounds = [
+    {}, // old protocol, initial round, no inline rules
+    { round: 2, incremental: true }, // old protocol, incremental round
+    { reviewFlow: 2, inlineRules: { profileResult: { standards: [] } } }, // new protocol, initial round with inline rules
+    { round: 2, reviewFlow: 2, transport: 'continue', incremental: true } // new protocol, continued incremental round
+  ]
+  const renderers = [(input) => reviewerPrompt(input), (input) => externalReviewerPrompt(input)]
+  for (const render of renderers) {
+    for (const round of rounds) {
+      const book = render({ ...REVIEW_BOOK, ...round })
+      for (const phrase of ['最终输出前', '正常合法路径', '现有保护', '回归成本', '纯形式偏差', '不因稀有或成本略过', '历史项和未知照实回答', '`impact`、`fix`', '不新增 JSON 字段']) {
+        assert.ok(book.includes(phrase), `缺少「${phrase}」：${book}`)
+      }
+      // One shared reminder only, placed after the finding-field rules; the old output contract stays.
+      assert.equal(book.split('最终输出前').length, 2, '修复价值判断只出现一次')
+      assert.ok(book.indexOf('最终输出前') > book.indexOf('`failureCondition` 是三个字段'), '提醒不在结果字段规则之后')
+      assert.ok(book.includes('`checklist` 的条数必须等于') && book.includes('🔴 必须写清触发路径'), '旧约束仍在')
+      assert.ok(book.includes('"checklist":') && book.includes('"findings":'), '结果协议变了')
+    }
+  }
 })
 
 /** A focus file body that satisfies the five required sections, used by the custom-file cases. */
