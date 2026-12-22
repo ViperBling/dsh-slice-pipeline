@@ -56,7 +56,7 @@ flowchart TB
 - **签任务书不等于登记只对旧受控协议成立**：普通入口交付由单个汇总 Tasker 用一份 `resultPath` + `receipt` 交回，不新增按任务交付协议。
 - **挂起或中断后先核实停写**：不盲目重派；重试只针对失败的部分并重新核对写范围。
 - **普通入口按本机事实装配能力**：`apply` 自动装配 live 宿主（本人见证、排期确认与回退安全、P4 只读保护、写区与原件保护），初始零授权；缺能力时受控动作被拒，不退回旧路冒充通过。
-- **P4 与混合工作区**：`p4ClientPath` 是原生绝对路径偏好，不是授权；live P4 端口连通后还要本人单独批准只读范围；严格路径不自动建 CL、不写、不提交；旧路仍按旧 P4 命令行为，不能承诺零命令。真实 P4 沙箱与混合主链仍未现场验收。
+- **P4 与混合工作区**：普通单根原生团队在 P4 工作区走普通 P4 CLI 读取路径（`p4 -ztag info`，与 `init` / `check` 的旧 P4 行为一致）。工作区记录必须先带齐四个锚点（`client` / `port` / `user` / `charset`），原生 `p4` 从宿主 PATH 的绝对目录解析（不在工作区当前目录找同名程序）；缺锚点或找不到 `p4` 时在发任何 P4 命令、弹任何确认前拒绝。锚点齐全后只读核对真实 `clientName` / `clientRoot` / `unicode`、user 身份与覆盖关系；`port` 是显式连接入口，broker 下 `p4 info` 的 `serverAddress` 可与 `P4PORT` 不同、不直接比较。不依赖 `p4ClientPath` 或 live P4 受信端口，不需要单独批准只读 P4 范围，首次 `start-confirmation` 只发原生开工确认。不要求也不写旧 `preRegistered` pending CL；归属核验只读 `p4 info`、不新建或改写 CL，其它普通 P4 动作仍按旧 P4 行为（可能维护模块 CL）；旧受控 V2 与隔离严格路径的预登记要求不变，Git 流程不变。`p4ClientPath` 与 live P4 受信端口仍是严格 P4 / 旧受控路径与诊断能力；真实 P4 上的完整原生流程与 Git/P4 混合主链仍未充分现场验收。
 - **未验证的按未验证写**：插件实跑、宿主核实的运行身份和已归档原件算证据；自述、手动登记、隔离回放和脚本模型不算。真实桌面、真人点击审批、真实模型、真实 P4 / 混合主链和部署都未现场验收。
 - **预算**：旧片默认每个 Slice 最多修 2 轮、最多派发 10 次，在设置里改。新片按模式固定——`B` / `C` 是 2 次常规修复加 1 次有条件专家补修轮，`A2` 是 1+1，`A1` 是 1+0（`auto` 按落定模式）；+1 是修复轮，不是 Designer 技术裁决次数，裁决每段最多一次、单独计。设置上限更低时按更低的来，降到模式常规轮数以下就不再保留这次补修轮。耗尽时普通问题转待办，核心或重大项未解就停下问用户。
 - **验收即完成，用户说了算**：`accept` 之后这一片就结束了，提交 Git / P4 由用户自己决定，插件不催、也不把提交当完成条件；用户说停一片用 `abandon`、方向变了重排用 `replan`（归档旧模块后原目录重开）、说结束用 `close`（还有没做完的带 `force: true`）。这些动作都只用用户原话触发，且都不动用户的工作区。
@@ -114,7 +114,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 | `budget.dispatches` | 10 | 每个 Slice 最多派发几次 |
 | `snapshotWarnMB` | 500 | 快照库超过多少 MB 时 `status` 提醒；0 = 不提醒 |
 | `p4CodeExtensions` | 代码扩展名白名单 | P4 下允许 check out 的代码文件类型 |
-| `p4ClientPath` | 空 | 可选的专用 P4 客户端原生绝对路径（不接受 `~`、裸命令名、项目相对路径；留空撤销）。只是路径偏好，不是授权，不写入工具参数；没有它不回退 PATH 上的 `p4`（旧路 P4 仍按原方式）；更改或清空会使旧 P4 只读批准失效并需重新确认。严格的 P4 读取还要本人单独批准只读范围、完成预登记并与授权一致 |
+| `p4ClientPath` | 空 | 可选的专用 P4 客户端原生绝对路径（不接受 `~`、裸命令名、项目相对路径；留空撤销），供严格 P4 / 旧受控路径与 live P4 诊断使用。只是路径偏好，不是授权，不写入工具参数；没有它不回退 PATH 上的 `p4`（旧路 P4 仍按原方式）；更改或清空会使旧只读 P4 批准失效并需重新确认；严格 P4 读取还要本人单独批准只读范围、完成预登记并与授权一致。**普通单根原生 P4 归属核验走普通 `p4 -ztag info` CLI，不需要这一项** |
 | `plainWords` | 20 个词 | 报告和设计稿的用语检查词表 |
 | `convergenceReminderMinutes` | 20 | 内置 Designer / Tasker / Reviewer 派出后多少分钟还没交回，宿主就用 `schedule` 到点主动提醒 Lead 用 `send_message` 问进展或重派；收件自动取消，外部 CLI 派发不安排；0 关闭，宿主没有 `schedule` 服务或安排失败时退回原来的 ⏰ 横幅 |
 | `reviewStandard` | `docs/review/review-standard.md` | 单独审查时给审查者的指南 |
@@ -146,7 +146,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 
 ## 使用
 
-前置条件：目标 profile 启用插件；配置好模型路由，并按约定命名各角色的子智能体实例（`subagent_designer` / `subagent_task` / `subagent_reviewer`）即可自动生效，名字不按约定时才需要写 `subagentTools`；模型要么写在这些实例的 `agentOptions` 里，要么让实例接受按次传 `provider` / `model` / `reasoning_effort` 且这条路由在当前会话的白名单里；工作区是 Git 仓库或 P4 工作区（一个模块可以有 1 到 4 个）；本机有 `git`，P4 工作区还需要本机 `p4` 命令和可用的子智能体工具。
+前置条件：目标 profile 启用插件；配置好模型路由，并按约定命名各角色的子智能体实例（`subagent_designer` / `subagent_task` / `subagent_reviewer`）即可自动生效，名字不按约定时才需要写 `subagentTools`；模型要么写在这些实例的 `agentOptions` 里，要么让实例接受按次传 `provider` / `model` / `reasoning_effort` 且这条路由在当前会话的白名单里；工作区是 Git 仓库或 P4 工作区（一个模块可以有 1 到 4 个）；本机有 `git`，P4 工作区还需要可从宿主 PATH 的绝对目录解析的原生 `p4` 命令（不从工作区当前目录找同名程序）、完整的工作区 P4 锚点（`client` / `port` / `user` / `charset`，开工前必须先齐）和可用的子智能体工具。
 
 1. 用户说"开个模块"或"接着做某个模块"，加载 `slice-module`。
 2. 新会话先调 `slice_module` 的 `status` 看状态和下一步；新模块从 `init` 开始。
@@ -160,7 +160,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 普通入口只有一棵会话树。用户只和技术根对话；技术根按片指定一名真实一级、可直接续聊的执行 Lead，把授权片里的常规推进交给它。
 
 1. **技术根定型并派执行 Lead（切片前）**：用户说「使用双 Lead」「用双 Lead 做这个模块」时按本节走。和用户讨论、`decide` 记录决定、新模块 `init`；切片前技术根就用已配置的 `task` 低成本路由/档位（`roles.task`、`reasoningEfforts.task`）派出一名具名一级子智能体作为执行 Lead（成员名须是当前根直属、可续聊的唯一成员），只读勘察；C 模式（或需要阶段大纲时）由它起草阶段大纲（可委派低成本只读勘察；未受权不调 `slice_module`），技术根集中审定、本人 `outline-approve`，不让普通模式 Designer 重复起草。
-2. **签发与绑定**：开片时优先复用切片前派出的同一执行 Lead（尚未派出或成员已失效时按 `task` 路由/档位补派）；技术根调 `slice-start` 签发首份任务书，再调 `host-operation`，`leadOperation: 'start-confirmation'`，必须同时带已开工片的 `sliceId` 和 `executorName`（没有整模块级）；宿主向本人发起真实问答，同意后绑定当前根、执行 Lead、模块、计划代次、片和版本。`revoke` 释放绑定，但不自动终止运行中的进程或写者，要核对是否已停写。
+2. **签发与绑定**：开片时优先复用切片前派出的同一执行 Lead（尚未派出或成员已失效时按 `task` 路由/档位补派）；技术根调 `slice-start` 签发首份任务书，再调 `host-operation`，`leadOperation: 'start-confirmation'`，必须同时带已开工片的 `sliceId` 和 `executorName`（没有整模块级）；宿主向本人发起真实问答，同意后绑定当前根、执行 Lead、模块、计划代次、片和版本。`revoke` 释放绑定，但不自动终止运行中的进程或写者，要核对是否已停写。P4 / Git+P4 混合工作区里，普通原生流程走普通 P4 CLI 读取路径（`p4 -ztag info`）：工作区记录必须先带齐四个锚点（`client` / `port` / `user` / `charset`），原生 `p4` 从宿主 PATH 的绝对目录解析（不在工作区当前目录找同名程序）；缺锚点或找不到 `p4` 时入口在发任何 P4 命令、弹任何确认前拒绝。锚点齐全后只读核对真实 `clientName` / `clientRoot` / `unicode`、user 身份与覆盖关系，然后只发原生开工确认，不会先请求只读 P4 范围授权；`port` 是显式连接入口，broker 下 `p4 info` 的 `serverAddress` 可与 `P4PORT` 不同、不直接比较。不需要 `p4ClientPath` 或 live P4 受信端口，不要求也不写旧 `preRegistered` pending CL。归属核验只读 `p4 info`、不新建或改写 CL；其它普通 P4 动作仍沿用旧 P4 行为，可能维护模块 CL；Git 流程不变（旧受控 V2 / 隔离严格路径仍按原要求预登记）。
 3. **第一次签发交接**：技术根用 `send_message` 把 `taskBookPath`、`sha12`、`dispatchMessage` 和 `dispatchHint` 交给执行 Lead；执行 Lead 把 `dispatchMessage` 原样交给 `dispatchHint.tool` 派发二级 Designer / Tasker（新派发用短名，续聊用完整路径 `<执行 Lead 的完整路径>/<子成员名>`）。
 4. **执行 Lead 推进**：在授权片内只调用 `status`、`design-ingest`、`check`、`review-render`、`review-ingest`、`review-verify`（新流常规消费与普通组 `choices`；不能带 `verdicts`）、`report`、`evidence-add`（`by: 'lead'`），并派发、续聊、收件二级团队。执行 Lead 不能自己打开团队模式；团队模式没开时由技术根在派发类动作里自动打开，或技术根先打开 Use Agent Teams。
 5. **集中检查与独立审查**：多个二级 Tasker 在共享工作区按文件分工并行，重叠文件串行、有依赖先等前置完成；写范围变化先重新核对。全部写入者停手后，由单个汇总 Tasker 交回一份 `resultPath`（或 `implPath`）+ `receipt`；整片统一 `check`、`review-render` 并集中独立审查。挂起或中断后先核实停写，不盲目重派，重试只针对失败部分。
