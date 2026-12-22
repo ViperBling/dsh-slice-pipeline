@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { renderModuleDoc } from '../lib/slice-module/module-doc.js'
 import { deliveryReadinessOf } from '../lib/slice-module/delivery-readiness.js'
 import {
-  deliveryProgressOf, hostSummaryFactsOf, moduleProgressSummaryOf, workspaceModuleGroupsOf
+  deliveryProgressOf, hostSummaryFactsOf, moduleProgressSummaryOf
 } from '../lib/slice-module/delivery-progress.js'
 import { statusReadOnly } from '../lib/slice-module/module-actions.js'
 
@@ -279,90 +279,6 @@ test('the new progress projection drops raw suspension text, host gap sentences,
   assert.ok(progress.summary.nextSteps.some((step) => step.includes('还有未结清的操作')))
   // The old authorized readiness text stays available for troubleshooting, unchanged.
   assert.ok(deliveryReadinessOf(moduleDoc).text.includes('SENTINEL_AREA'))
-})
-
-test('workspace module grouping: explicit upgrade, stable order and fail-closed native rows', () => {
-  const contribution = (overrides = {}) => ({
-    moduleKey: 'alpha', displayName: '甲模块', workspaceId: 'ws-1', order: 10, upgraded: true, upgradeRecordId: 'up-1',
-    technicalSessionId: 's-tech', executionSessionId: 's-exec', progressKey: 'alpha', ...overrides
-  })
-  const snapshot = () => ({
-    contributions: [contribution()],
-    workspaces: [{ workspaceId: 'ws-1', sessions: [
-      { sessionId: 's-plain', nativeMember: true, visible: true, archived: false, permission: 'allowed' },
-      { sessionId: 's-tech', nativeMember: true, visible: true, archived: false, permission: 'allowed' },
-      { sessionId: 's-exec', nativeMember: true, visible: true, archived: false, permission: 'allowed' }
-    ] }]
-  })
-  const happy = workspaceModuleGroupsOf({
-    contributions: [
-      contribution({ moduleKey: 'beta', displayName: '乙模块', order: 20, technicalSessionId: 's-beta', executionSessionId: null, progressKey: 'beta' }),
-      contribution()
-    ],
-    workspaces: [{ workspaceId: 'ws-1', sessions: ['s-plain', 's-tech', 's-exec', 's-beta'] }]
-  })
-  assert.deepEqual(happy.workspaces[0].groups.map((group) => group.moduleKey), ['alpha', 'beta'])
-  assert.deepEqual(happy.workspaces[0].groups[0].foldedSessionIds, ['s-tech', 's-exec'])
-  assert.deepEqual(happy.workspaces[0].groups[1].entries[1], { key: 'execution', kind: 'not-started', label: '开发执行', state: 'not-started' })
-  assert.deepEqual(happy.workspaces[0].groups[1].entries[2], { key: 'progress', kind: 'read-only-view', label: '任务进度', progressKey: 'beta' })
-  assert.deepEqual(happy.keptNativeSessionIds, ['s-plain'])
-  assert.deepEqual(happy.createdSessionIds, [])
-  const changed = workspaceModuleGroupsOf({
-    contributions: [
-      contribution({ moduleKey: 'beta', displayName: '乙模块', order: 20, technicalSessionId: 's-beta', executionSessionId: null, progressKey: 'beta', progress: { percent: 100 } }),
-      contribution({ progress: { percent: 0 } })
-    ],
-    workspaces: [{ workspaceId: 'ws-1', sessions: ['s-plain', 's-tech', 's-exec', 's-beta'] }]
-  })
-  const shape = (result) => result.workspaces[0].groups.map((group) => [group.moduleKey, group.foldedSessionIds])
-  assert.deepEqual(shape(changed), shape(happy), 'progress changes must not reorder groups or folded sessions')
-
-  const notUpgraded = workspaceModuleGroupsOf({ ...snapshot(), contributions: [contribution({ upgraded: false })] })
-  assert.deepEqual(notUpgraded.foldedSessionIds, [])
-  assert.ok(notUpgraded.keptNativeSessionIds.includes('s-tech') && notUpgraded.keptNativeSessionIds.includes('s-exec'))
-  assert.equal(notUpgraded.refusedContributions[0].code, 'not-upgraded')
-
-  const archived = snapshot()
-  archived.workspaces[0].sessions.find((session) => session.sessionId === 's-exec').archived = true
-  const archivedResult = workspaceModuleGroupsOf(archived)
-  assert.deepEqual(archivedResult.foldedSessionIds, [])
-  assert.ok(archivedResult.keptNativeSessionIds.includes('s-tech') && archivedResult.keptNativeSessionIds.includes('s-exec'))
-  assert.equal(archivedResult.refusedContributions[0].code, 'archived')
-
-  const cross = snapshot()
-  cross.contributions[0].workspaceId = 'ws-2'
-  cross.workspaces.push({ workspaceId: 'ws-2', sessions: ['s-other'] })
-  const crossResult = workspaceModuleGroupsOf(cross)
-  assert.deepEqual(crossResult.foldedSessionIds, [])
-  assert.equal(crossResult.refusedContributions[0].code, 'cross-workspace')
-
-  const denied = snapshot()
-  denied.workspaces[0].sessions.find((session) => session.sessionId === 's-exec').permission = 'denied'
-  const deniedResult = workspaceModuleGroupsOf(denied)
-  assert.deepEqual(deniedResult.foldedSessionIds, [])
-  assert.equal(JSON.stringify(deniedResult).includes('s-exec'), false)
-  assert.equal(deniedResult.refusedContributions[0].code, 'permission-denied')
-
-  const shared = workspaceModuleGroupsOf({
-    contributions: [contribution(), contribution({ moduleKey: 'beta', order: 20, technicalSessionId: 's-tech', executionSessionId: null })],
-    workspaces: [{ workspaceId: 'ws-1', sessions: ['s-tech', 's-exec'] }]
-  })
-  assert.deepEqual(shared.foldedSessionIds, [])
-  assert.equal(shared.refusedContributions.length, 2)
-  assert.ok(shared.refusedContributions.every((item) => item.code === 'binding-conflict'))
-
-  const accessed = []
-  const guarded = (sessionId) => {
-    const entry = { sessionId, nativeMember: true, visible: true, archived: false, permission: 'allowed' }
-    Object.defineProperty(entry, 'title', { enumerable: true, get() { accessed.push(sessionId); throw new Error('must not read session content') } })
-    return entry
-  }
-  const guardedResult = workspaceModuleGroupsOf({
-    contributions: [contribution()],
-    workspaces: [{ workspaceId: 'ws-1', sessions: [guarded('s-tech'), guarded('s-exec'), guarded('s-plain')] }]
-  })
-  assert.deepEqual(accessed, [])
-  assert.deepEqual(guardedResult.workspaces[0].keptNativeSessionIds, ['s-plain'])
 })
 
 test('status appends the read-only progress block for V2 modules and leaves old modules untouched', async (t) => {

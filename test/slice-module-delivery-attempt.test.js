@@ -1601,7 +1601,7 @@ test('delivery reminders degrade to passive without arranging anything', async (
   const noAdapterRefusal = await refusalOf(() => registerCall(noAdapterWorld, {
     taskId: 'T02', requestId: 'r2', channel: 'external'
   }))
-  assert.match(noAdapterRefusal, /外部通道没有安装隔离练习适配/)
+  assert.match(noAdapterRefusal, /外部通道没有安装受信的外部适配（deliveryExternal）/)
   assert.equal((await readModule(noAdapterWorld.moduleDir)).revision, revisionBefore)
   assert.equal(external.createCalls().length, timerCalls)
   const spentAfter = attemptBudgetOf(await firstSliceOf(noAdapterWorld))

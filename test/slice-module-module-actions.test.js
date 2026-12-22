@@ -6,10 +6,11 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSliceModuleTool } from '../lib/slice-module/tool.js'
+import { replan } from '../lib/slice-module/lifecycle-actions.js'
 import { schedule } from '../lib/slice-module/schedule-actions.js'
 import { status } from '../lib/slice-module/module-actions.js'
 import { readModule, updateModule } from '../lib/slice-module/store.js'
@@ -133,6 +134,13 @@ test('a schedule preview is read-only and only the same preview approved by the 
   assert.equal(after.planGeneration, before.planGeneration)
   assert.deepEqual(after.slices.find((slice) => slice.id === 'S04').acceptance, ['插队验收甲', '插队验收乙'])
   assert.ok((await status({ moduleDir }, { now: () => NOW, config: {} })).text.includes('S04 可以开工'))
+  // A status marked as a legacy delivery record is still a pure read and says the record is kept only.
+  const legacyNotice = '这个模块带有旧正式 deliveryV2 记录：旧记录只读保留，不接管，不自动迁移或清除'
+  const legacyStatus = await status({ moduleDir }, {
+    now: () => NOW, config: {}, admission: { legacyV2: true, notice: legacyNotice }
+  })
+  assert.equal(legacyStatus.readOnly, true)
+  assert.ok(legacyStatus.text.includes(legacyNotice), legacyStatus.text)
 
   // A started Slice returned to planned is still pinned: it cannot be moved, even though its status
   // says planned. A preview taken before another write is stale and refused as well.
@@ -184,4 +192,47 @@ test('a schedule preview is read-only and only the same preview approved by the 
   const batchAfter = await readModule(moduleDir)
   assert.equal(batchAfter.revision, batchBefore.revision)
   assert.deepEqual(await readFile(join(moduleDir, 'module.json')), batchBytes)
+})
+
+test('replan awaits the host recovery recheck after reading the module and refuses before archiving', async (t) => {
+  const root = await tempDir(t, 'replan-recheck-')
+  const repo = await initRepo(join(root, 'repo'))
+  const moduleDir = join(repo, 'AIOut', 'recheckmod')
+  await mkdir(moduleDir, { recursive: true })
+  const doc = {
+    schemaVersion: 1,
+    module: 'recheckmod',
+    title: '恢复后复核',
+    revision: 3,
+    planGeneration: 1,
+    workspaces: { main: { name: 'main', vcs: 'git', root: repo, build: [], tests: [] } },
+    slices: [
+      { id: 'S01', title: '第一片', status: 'implementing', workspace: 'main', dependsOn: [], focus: 'plugin-dev', reviewFlow: 2 }
+    ],
+    contract: { goal: '复核', nonGoals: [], acceptance: ['可核对'], decisions: [] }
+  }
+  await writeFile(join(moduleDir, 'module.json'), `${JSON.stringify(doc, null, 2)}\n`, 'utf8')
+  let calls = 0
+  // A non-ok answer after the recovered module is read back stops the replan before anything is archived.
+  await assert.rejects(
+    () => replan({ moduleDir, userQuote: '重排' }, {
+      nativeRecheckReplan: async () => { calls += 1; return { ok: false, problem: '另一个根持有绑定' } }
+    }),
+    /复核没有通过|另一个根持有绑定/
+  )
+  assert.equal(calls, 1)
+  assert.deepEqual(await readdir(join(moduleDir, '.archive')).catch(() => []), [])
+  assert.equal((await readModule(moduleDir)).planGeneration, 1)
+  // A thrown refusal propagates (never caught into a pass).
+  await assert.rejects(
+    () => replan({ moduleDir, userQuote: '重排' }, {
+      nativeRecheckReplan: async () => { throw new Error('宿主拒绝重新规划') }
+    }),
+    /宿主拒绝重新规划/
+  )
+  assert.equal((await readModule(moduleDir)).planGeneration, 1)
+  // An absent closure (host without admission) or an explicit ok lets the replan proceed.
+  const done = await replan({ moduleDir, userQuote: '重排' }, { nativeRecheckReplan: async () => undefined })
+  assert.equal(done.ok, true)
+  assert.equal((await readModule(moduleDir)).planGeneration, 2)
 })

@@ -8,13 +8,17 @@ import { childNameOf, designerPrompt } from '../lib/slice-module/taskbook.js'
 import { readModule } from '../lib/slice-module/store.js'
 import { createDeliveryHostProvider, createDeliveryProductHost } from '../lib/slice-module/delivery-product-host.js'
 import {
-  createTrustedDeliveryComposition, hostSummaryFactsOf, moduleProgressSummaryOf, workspaceModuleGroupsOf
+  createTrustedDeliveryComposition, hostSummaryFactsOf, moduleProgressSummaryOf
 } from '../lib/slice-module/delivery-composition.js'
 import {
   ACTION_NAMES, SLICE_MODULE_TOOL, createSliceModuleTool, registerSliceModuleTool, sliceModuleToolStatus
 } from '../lib/slice-module/tool.js'
 import { toCanonicalDefinition } from '../lib/tool-schema.js'
-import { initParams, initRepo, outlineSlices, tempDir, writeFileIn, writeJson } from './helpers/slice-module.js'
+import {
+  commitAll, fakeAgentTeams, fakeTools, initParams, initRepo, outlineSlices, reviewResult, tempDir,
+  writeDelivery, writeFileIn, writeJson, writeReview
+} from './helpers/slice-module.js'
+import { CONFIG, PLUGIN_ROOT, resultPathOf, writeDesign } from './helpers/flow-world.js'
 
 /**
  * Canonical tool used by the behaviour tests; this also exercises argument coercion.
@@ -67,6 +71,10 @@ test('the canonical definition keeps the fixed parameter table', () => {
   for (const forbidden of ['scheduleApproval', 'deliverySuspension', 'deliveryIsolation']) {
     assert.equal(Object.hasOwn(canonical.parameters.properties, forbidden), false, forbidden)
   }
+  // The dual-root relay surface is gone; the executor name is only published by a wired trusted host.
+  assert.equal(Object.hasOwn(canonical.parameters.properties, 'rootRelay'), false)
+  assert.equal(Object.hasOwn(canonical.parameters.properties, 'relaySources'), false)
+  assert.equal(Object.hasOwn(canonical.parameters.properties, 'executorName'), false)
   assert.equal(canonical.parameters.properties.workspaces.type, 'array')
   assert.equal(canonical.parameters.properties.workspaces.items.type, 'object')
   assert.equal(canonical.parameters.properties.workspaces.items.additionalProperties, true)
@@ -1057,14 +1065,28 @@ test('a once skip waits for its stage and never becomes a pass or an acceptance'
   assert.equal(before.slices[0].skippedStages?.length ?? 0, 0)
   assert.equal(before.skipRules.find((rule) => rule.stage === 'report').consumedAt, null)
 
-  // The stage really arrives: the supervisor applies the stored decision once and moves the Slice on,
-  // without writing a report, a pass or an acceptance.
+  // The stage really arrives: `status` is a pure read now, so it applies nothing and writes nothing.
   await setSliceStatuses(moduleDir, { 'S01': 'reviewed' })
-  const status = await tool.execute({ action: 'status', moduleDir })
+  const atReview = await readModule(moduleDir)
+  const readOnlyStatus = await tool.execute({ action: 'status', moduleDir })
+  assert.equal(readOnlyStatus.ok, true, readOnlyStatus.text)
+  assert.equal(readOnlyStatus.readOnly, true)
+  const afterStatus = await readModule(moduleDir)
+  assert.equal(afterStatus.revision, atReview.revision)
+  assert.equal(afterStatus.slices[0].status, 'reviewed')
+  assert.equal(afterStatus.skipRules.find((entry) => entry.stage === 'report').consumedAt, null)
+
+  // The next ordinary action runs the progress supervisor: it applies the stored decision once and
+  // moves the Slice on, without writing a report, a pass or an acceptance.
+  const decided = await tool.execute({
+    action: 'decide', moduleDir, text: '记下这次到来', reason: '衔接跳过规则', userQuote: '好'
+  })
+  assert.equal(decided.ok, true, decided.text)
   const afterReview = (await readModule(moduleDir)).slices[0]
   assert.equal(afterReview.status, 'accept-ready')
   assert.equal(afterReview.skippedStages.find((entry) => entry.stage === 'report').ruleId, 'K01')
   assert.equal(afterReview.report, null, 'skipping the report never writes one')
+  const status = await tool.execute({ action: 'status', moduleDir })
   assert.ok(status.text.includes('可验收'), status.text)
 
   // A spent once rule never authorizes the same stage again, and skipping the acceptance ends the Slice
@@ -1155,6 +1177,116 @@ function makeSeamedTool(extra = {}) {
 }
 
 const SEAMED_EXEC = { agent: { id: 'lead-1' }, callId: 'call-1' }
+
+test('entry admission contract: refusal stops host-operation; executor fields reach the action context', async () => {
+  const calls = []
+  let seen = null
+  const toolFor = (admit, handlers) => toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: '/p',
+    getConfig: () => ({}),
+    getDeliveryHost: () => ({
+      toolOptions: { deliveryRollbackAuthorization: async () => ({ ok: true }) },
+      admit,
+      async requestLeadOperation(request) {
+        calls.push(request)
+        return { ok: true, operation: { id: 'op-1', kind: request.kind } }
+      }
+    }),
+    ...(handlers === undefined ? {} : { handlers })
+  }).definition)
+  const moduleDir = join('C:/tmp', 'admission-contract-module')
+  const revoke = { action: 'host-operation', moduleDir, sliceId: 'S01', leadOperation: 'revoke' }
+  // An explicit refusal or a throwing admission stops before requestLeadOperation is ever called.
+  await assert.rejects(
+    () => toolFor(async () => ({ ok: false, problem: '子智能体没有本人确认权' })).execute(revoke, SEAMED_EXEC),
+    /子智能体没有本人确认权/
+  )
+  await assert.rejects(
+    () => toolFor(async () => { throw new Error('台账读不出来') }).execute(revoke, SEAMED_EXEC),
+    /台账读不出来/
+  )
+  assert.equal(calls.length, 0)
+  // The bound admission fields reach the action context; an ordinary admission writes none of them.
+  const capture = { status: async (call, context) => { seen = context; return { ok: true, action: 'status', text: 'stub' } } }
+  const nativeAdmission = {
+    ok: true, protocol: 'legacy', nativeExecutor: true, executorName: 'exec-1',
+    operation: 'op-9', sliceId: 'S01', moduleDir, version: 3,
+    recheckNativeExecutor: () => true
+  }
+  await toolFor(async () => nativeAdmission, capture).execute({ action: 'status', moduleDir }, { agent: { id: 'child-1' } })
+  assert.equal(seen.nativeExecutor, true)
+  assert.equal(seen.executorName, 'exec-1')
+  assert.equal(seen.nativeSliceId, 'S01')
+  assert.equal(seen.nativeModuleDir, moduleDir)
+  assert.equal(seen.nativeOperation, 'op-9')
+  assert.equal(seen.recheckNativeExecutor, nativeAdmission.recheckNativeExecutor)
+  // A missing or non-callable recheck never becomes a fabricated yes for the designated child.
+  const { recheckNativeExecutor: _omitRecheck, ...withoutRecheck } = nativeAdmission
+  for (const bad of [withoutRecheck, { ...nativeAdmission, recheckNativeExecutor: true }]) {
+    await assert.rejects(
+      () => toolFor(async () => bad, capture).execute(
+        { action: 'check', moduleDir, sliceId: 'S01' }, { agent: { id: 'child-1' } }
+      ),
+      /recheckNativeExecutor|同步复核/
+    )
+  }
+  await toolFor(async () => ({ ok: true, protocol: 'legacy' }), capture).execute({ action: 'status', moduleDir }, { agent: { id: 'lead-1' } })
+  for (const key of ['nativeExecutor', 'executorName', 'nativeSliceId', 'recheckNativeExecutor']) {
+    assert.equal(Object.hasOwn(seen, key), false, key)
+  }
+})
+
+test('replan carries a host-admission recheck closure; other actions and host-less instances do not', async () => {
+  const moduleDir = 'C:/tmp/replan-recheck-module'
+  const admitCalls = []
+  let result = { ok: true, protocol: 'legacy' }
+  let admitImpl = async (call) => { admitCalls.push(call); return result }
+  let seen = null
+  const exec = { agent: { id: 'lead-1' }, callId: 'replan-call' }
+  const replanParams = { action: 'replan', moduleDir, userQuote: '重排', title: 'x', goal: 'y' }
+  const replanTool = (hostAdmit) => toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: '/p',
+    getConfig: () => ({}),
+    getDeliveryHost: () => ({ toolOptions: {}, admit: hostAdmit }),
+    handlers: { replan: async (call, context) => { seen = context; return { ok: true, action: 'replan', text: 'stub' } } }
+  }).definition)
+  await replanTool((call) => admitImpl(call)).execute(replanParams, exec)
+  assert.equal(typeof seen.nativeRecheckReplan, 'function')
+  assert.equal(admitCalls.length, 1)
+  // The recovery recheck asks the host again with the same call identity, this module and no Slice.
+  assert.deepEqual(await seen.nativeRecheckReplan(), { ok: true })
+  assert.equal(admitCalls.length, 2)
+  assert.deepEqual(
+    { action: admitCalls[1].action, moduleDir: admitCalls[1].moduleDir, sliceId: admitCalls[1].sliceId, exec: admitCalls[1].exec, params: admitCalls[1].params },
+    { action: 'replan', moduleDir, sliceId: '', exec, params: replanParams }
+  )
+  // Anything but a plain root admission stops the recovered replan: non-ok, an executor identity, a
+  // read-only hint, or a throwing admission.
+  for (const [bad, pattern] of [
+    [{ ok: false, problem: '范围已撤销' }, /范围已撤销/],
+    [{ ok: true, protocol: 'legacy', nativeExecutor: true }, /执行 Lead/],
+    [{ ok: true, protocol: 'legacy', readOnly: true }, /只读/]
+  ]) {
+    result = bad
+    await assert.rejects(() => seen.nativeRecheckReplan(), pattern, JSON.stringify(bad))
+  }
+  admitImpl = async () => { throw new Error('台账读不出来') }
+  await assert.rejects(() => seen.nativeRecheckReplan(), /台账读不出来/)
+  // Another action gets no replan closure; neither does replan on a host-less instance.
+  let statusSeen = null
+  await toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: '/p', getConfig: () => ({}),
+    getDeliveryHost: () => ({ toolOptions: {}, admit: async () => ({ ok: true, protocol: 'legacy' }) }),
+    handlers: { status: async (call, context) => { statusSeen = context; return { ok: true, action: 'status', text: 'stub' } } }
+  }).definition).execute({ action: 'status', moduleDir }, exec)
+  assert.equal(Object.hasOwn(statusSeen, 'nativeRecheckReplan'), false)
+  let hostlessSeen = null
+  await toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: '/p', getConfig: () => ({}),
+    handlers: { replan: async (call, context) => { hostlessSeen = context; return { ok: true, action: 'replan', text: 'stub' } } }
+  }).definition).execute(replanParams, exec)
+  assert.equal(Object.hasOwn(hostlessSeen, 'nativeRecheckReplan'), false)
+})
 
 /** A module with an approved two-Slice outline; S01 planned and S02 planned depending on S01. */
 async function approvedOutlineModule(t) {
@@ -1294,22 +1426,35 @@ test('a suspended module makes status read-only and blocks schedule, module acti
   assert.equal(calls[0].kind, 'revoke')
   // The designated interrupt Slice may still obtain its own start confirmation while really suspended.
   const started = await wired.execute({
-    action: 'host-operation', moduleDir, leadOperation: 'start-confirmation', sliceId: 'S02'
+    action: 'host-operation', moduleDir, leadOperation: 'start-confirmation', sliceId: 'S02',
+    executorName: 'exec-lead-1'
   }, SEAMED_EXEC)
   assert.equal(started.ok, true, started.text)
   assert.equal(calls.length, 2)
   assert.equal(calls[1].sliceId, 'S02')
-  // Another Slice, no Slice, rollback and upgrade are refused before the host is asked.
+  assert.equal(calls[1].executorName, 'exec-lead-1')
+  // Another Slice and rollback are refused before the host is asked.
   for (const bad of [
-    { leadOperation: 'start-confirmation', sliceId: 'S01' },
-    { leadOperation: 'start-confirmation' },
-    { leadOperation: 'rollback' },
-    { leadOperation: 'upgrade' }
+    { leadOperation: 'start-confirmation', sliceId: 'S01', executorName: 'exec-lead-1' },
+    { leadOperation: 'rollback' }
   ]) {
     const refused = await wired.execute({ action: 'host-operation', moduleDir, ...bad }, SEAMED_EXEC)
     assert.equal(refused.ok, false, JSON.stringify(bad))
     assert.equal(refused.changed, false)
   }
+  // A start confirmation must name its executor and its Slice; the retired root-upgrade operation is gone.
+  await assert.rejects(
+    () => wired.execute({ action: 'host-operation', moduleDir, leadOperation: 'start-confirmation', sliceId: 'S02' }, SEAMED_EXEC),
+    /executorName/
+  )
+  await assert.rejects(
+    () => wired.execute({ action: 'host-operation', moduleDir, leadOperation: 'start-confirmation', executorName: 'exec-lead-1' }, SEAMED_EXEC),
+    /sliceId/
+  )
+  await assert.rejects(
+    () => wired.execute({ action: 'host-operation', moduleDir, leadOperation: 'upgrade' }, SEAMED_EXEC),
+    /leadOperation 必须是/
+  )
   assert.equal(calls.length, 2)
   assert.equal((await readModule(moduleDir)).revision, frozen.revision)
 })
@@ -1326,7 +1471,7 @@ test('suspend and resume fail closed without the trusted suspension port', async
   )
 })
 
-test('the product host refuses a suspended module at admit and relay; composition passes only trusted optional ports', async (t) => {
+test('the product host refuses a suspended module at admit; composition passes only its trusted optional ports', async (t) => {
   const { moduleDir, root } = await approvedOutlineModule(t)
   await markModuleSuspended(moduleDir, root)
   const ctx = { get: () => undefined }
@@ -1337,38 +1482,42 @@ test('the product host refuses a suspended module at admit and relay; compositio
   const statusAdmit = await plainHost.admit({ action: 'status', params: {}, moduleDir, sliceId: '' })
   assert.equal(statusAdmit.ok, true)
 
-  const relayHost = createDeliveryProductHost(ctx, {
-    inherit: false,
-    provider: createDeliveryHostProvider({ coordinator: { source: 'host', relay: async () => ({ ok: true }) } })
-  })
-  const relayed = await relayHost.relayRequest({
-    agent: { id: 'lead-1' }, moduleDir, action: 'decision', sources: [{ rootId: 'lead-1', messageId: 'm1' }]
-  })
-  assert.equal(relayed.ok, false)
-  assert.match(String(relayed.problem), /挂起|停写|中继/)
-
   const suspensionPort = {
     approve() {}, seal() {}, quiesce() {}, proveInterruptArea() {}, verifyResume() {}, finalCheck() {}, release() {}
   }
-  const isolationPort = { factsOf: () => null }
-  const evidence = async () => ({})
+  const holdPort = {
+    async acquire() { return { ok: true, held: true } },
+    async revoke() { return { ok: true } },
+    async current() { return { ok: true, held: [] } },
+    currentSync() { return { ok: true, held: [] } },
+    async append() { return { ok: true } },
+    async entries() { return { ok: true, entries: [] } }
+  }
+  const personVerifier = { async verify() { return { ok: true, verified: true } } }
+  const evidenceSeam = async () => ({})
   const composition = createTrustedDeliveryComposition(ctx, {
     installation: { installId: 'install-001', hostId: 'host-00001' },
-    deliverySuspension: suspensionPort,
-    deliveryIsolation: isolationPort,
-    deliveryIntegrationEvidence: evidence
+    holdAuthority: holdPort,
+    personVerifier,
+    deliveryStrongReview: evidenceSeam,
+    deliveryOriginalEvidence: evidenceSeam,
+    submissionIdentity: () => null,
+    deliverySuspension: suspensionPort
   })
   assert.equal(composition.provider.seams.deliverySuspension.value, suspensionPort)
-  assert.equal(composition.provider.seams.deliveryIsolation.value, isolationPort)
-  assert.equal(composition.provider.seams.deliveryIntegrationEvidence.value, evidence)
-  assert.equal(composition.blockers.some((blocker) => ['delivery-suspension', 'isolation-facts', 'integration-evidence'].includes(blocker.id)), false)
+  // The dual-root pairing coordinator, private isolation domain and branch-merge evidence ports are gone.
+  assert.equal(composition.provider.seams.deliveryIsolation, undefined)
+  assert.equal(composition.provider.seams.deliveryIntegrationEvidence, undefined)
+  assert.equal(composition.provider.seams.coordinator, undefined)
+  assert.deepEqual(composition.blockers, [])
   const installed = composition.install()
   assert.equal(installed.ok, true)
+  assert.equal(typeof installed.host.relayRequest, 'undefined')
   const diagnosis = await installed.host.diagnose({ moduleDir })
   const states = Object.fromEntries(diagnosis.capabilities.map((item) => [item.id, item.state]))
   assert.equal(states['delivery-suspension'], 'connected')
-  assert.equal(states['isolation-facts'], 'connected')
-  assert.equal(states['integration-evidence'], 'connected')
+  assert.notEqual(states['isolation-facts'], 'connected')
+  assert.notEqual(states['integration-evidence'], 'connected')
   installed.dispose()
 })
 
@@ -1433,7 +1582,8 @@ test('the default installation reports a P4/mixed module unqualified, never as p
   assert.ok(diag.gaps.some((gap) => gap.id === 'workspaces:art' && /不按纯 Git 放行/.test(gap.missing)))
   assert.equal(diag.capabilities.find((item) => item.id === 'p4-strict').state, 'missing')
 
-  // A durable record that answers but no P4 seam: the controlled start is refused as mixed, not as Git.
+  // A durable record that answers but no P4 seam: the ordinary legacy entry keeps its own path and is
+  // never labelled as pure Git; the missing P4 qualification still shows in the diagnosis above.
   const noP4 = createDeliveryProductHost(ctx, {
     inherit: false,
     provider: createDeliveryHostProvider({
@@ -1445,12 +1595,11 @@ test('the default installation reports a P4/mixed module unqualified, never as p
       }
     })
   })
-  const refused = await noP4.admit({
+  const admittedLegacy = await noP4.admit({
     action: 'slice-start', params: { deliveryMode: 'team-v2' }, moduleDir, sliceId: 'S01'
   })
-  assert.equal(refused.ok, false)
-  assert.match(String(refused.problem), /P4/)
-  assert.match(String(refused.problem), /不按纯 Git 放行/)
+  assert.equal(admittedLegacy.ok, true)
+  assert.equal(admittedLegacy.protocol, 'legacy')
 
   // The read-only summary returns only sanitized data although the raw diagnosis holds the identity.
   assert.equal(diag.installation.installId, 'install-secret-1')
@@ -1468,7 +1617,7 @@ test('the default installation reports a P4/mixed module unqualified, never as p
   assert.equal(JSON.stringify(missing).includes(root), false)
   assert.equal(JSON.stringify(missing).includes('authorizations'), false)
   // The pure summary projections are re-exported from the existing delivery-composition subpath.
-  for (const fn of [hostSummaryFactsOf, moduleProgressSummaryOf, workspaceModuleGroupsOf]) {
+  for (const fn of [hostSummaryFactsOf, moduleProgressSummaryOf]) {
     assert.equal(typeof fn, 'function')
   }
 })
@@ -1540,4 +1689,272 @@ test('the trusted composition wires the strict P4 / per-item revert ports and re
   assert.equal(seen.p4Trusted, p4Trusted)
   assert.equal(seen.deliveryWorkspaces, workspacesPort)
   assert.equal(seen.deliveryRevert, revertPort)
+})
+
+/* ------------------------------------------------------------------------------------------------
+ * Native single-root team — the retained real-entry regression (B owns it; the real product host and
+ * its `admit` run through `tool.execute`, only the surrounding DSH services are in-memory fakes).
+ *
+ * Only the direct, continuable child named by the root's confirmed start-confirmation may run the
+ * routine Slice actions inside that Slice; an unnamed child, another child or a grandchild cannot
+ * advance or bypass the user/root actions, and the root's revoke ends the binding at once.
+ * ---------------------------------------------------------------------------------------------- */
+
+/** In-memory trusted durable-record port: holds and journal entries keyed by scope. */
+function nativeHoldAuthority() {
+  const state = { holds: {}, journal: {} }
+  const key = (scope) => `${scope.moduleRef}#${scope.planGeneration}`
+  const list = (map, scope) => map[key(scope)] ?? []
+  return {
+    state,
+    async acquire({ scope, operation, kind, moduleDir, sliceId, subject, version, project }) {
+      const holds = list(state.holds, scope)
+      if (holds.some((item) => item.id === operation.id)) return { ok: false, duplicate: true }
+      const record = {
+        id: operation.id, kind, scope: { ...scope }, moduleDir, sliceId: sliceId || null,
+        subject: { ...subject }, version, at: '2026-02-03T04:05:06.000Z', state: 'active', project: project ?? {}
+      }
+      state.holds[key(scope)] = [...holds, record]
+      return { ok: true, held: true, record }
+    },
+    async revoke({ scope, operations = [] }) {
+      state.holds[key(scope)] = list(state.holds, scope).filter((item) => !operations.includes(item.id))
+      return { ok: true }
+    },
+    async current({ scope }) { return { ok: true, held: [...list(state.holds, scope)] } },
+    currentSync({ scope }) {
+      return scope ? { ok: true, held: [...list(state.holds, scope)] } : { ok: true, all: false, complete: false, held: [] }
+    },
+    async append({ scope, entry }) {
+      state.journal[key(scope)] = [...list(state.journal, scope), { ...entry }]
+      return { ok: true }
+    },
+    async entries({ scope }) { return { ok: true, entries: [...list(state.journal, scope)] } }
+  }
+}
+
+/** Fake DSH services: live agents, real session-tree rows, answers to questions and a witness. */
+function nativeHostServices(children) {
+  const root = { id: 'root-session' }
+  const agents = new Map([[root.id, root], ...children.map((child) => [child.agent.id, child.agent])])
+  const rows = children.map((child) => child.row)
+  const asked = []
+  const approve = (question) => ({ answers: [{ id: question.id, selected: [question.intent.approve] }] })
+  const services = {
+    agents: { get: (id) => agents.get(id) },
+    subagents: {
+      rootOf: () => root,
+      listDescendants: async (id, signal) => {
+        if (signal?.aborted) throw new Error('cancelled')
+        return rows.map((row) => ({ ...row }))
+      }
+    },
+    sessionQuery: { readSession: async (id) => ({ session: { origin: id === root.id ? 'root' : 'subagent' } }) },
+    userQuestions: { ask: async (input) => { asked.push(input.questions[0]); return approve(input.questions[0]) } },
+    webServer: { register: () => () => {} }
+  }
+  const personVerifier = {
+    async ask({ question }) { asked.push(question); return approve(question) },
+    async verify(args) {
+      return {
+        ok: true, verified: true, subject: { rootId: args.subject.rootId },
+        ...(args.scope ? { scope: args.scope } : {}),
+        ...(Number.isSafeInteger(args.version) ? { version: args.version } : {})
+      }
+    }
+  }
+  return { root, services, personVerifier, asked }
+}
+
+/** One session-tree row: a direct continuable child of the root, or a deeper grandchild. */
+function nativeChildAgent(id, name, { parentId = 'root-session', depth = 1 } = {}) {
+  return {
+    agent: { id },
+    row: { id, kind: 'child', parentId, depth, mode: 'continuable', name, path: name, activity: 'inactive', hasChildren: false }
+  }
+}
+
+/** Flow world whose module lives inside the real repo (`<repo>/AIOut/<name>`), as the host requires. */
+async function nativeEntryWorld(t) {
+  const root = await tempDir(t)
+  const repo = await initRepo(join(root, 'repo'))
+  await writeFileIn(repo, 'src/legacy.js', 'export const legacy = 1\n')
+  await writeFileIn(repo, 'src/shared.js', 'export const value = 1\n')
+  await writeFileIn(repo, 'other/note.txt', 'note\n')
+  await commitAll(repo, '初始提交')
+  await writeFileIn(repo, 'src/legacy.js', 'export const legacy = 2\n')
+  await writeFileIn(repo, 'other/new.txt', 'untracked before the baseline\n')
+  const moduleDir = join(repo, 'AIOut', 'native-entry')
+  const board = fakeAgentTeams()
+  const tools = fakeTools()
+  const setupTool = toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: PLUGIN_ROOT, getConfig: () => CONFIG, getTeams: () => board.teams, getTools: () => tools,
+    now: () => '2026-02-03T04:05:06.000Z'
+  }).definition)
+  const exec = { agent: { id: 'lead-1' } }
+  await setupTool.execute(initParams(moduleDir, repo, {
+    workspaces: [{
+      name: 'main', vcs: 'git', root: repo, build: [],
+      tests: [{ name: 'unit', command: 'node -e "process.exit(0)"', timeoutMinutes: 30 }]
+    }]
+  }), exec)
+  const outlinePath = join(moduleDir, 'outline.json')
+  await writeJson(outlinePath, { slices: outlineSlices() })
+  await setupTool.execute({ action: 'outline-ingest', moduleDir, outlinePath }, exec)
+  await setupTool.execute({ action: 'outline-approve', moduleDir, userQuote: '大纲可以' }, exec)
+  return { repo, moduleDir, teams: board.teams, tools }
+}
+
+// This full real-host flow drives a real check (git snapshots, patch, commands) and is the heaviest test
+// in the file: it gets its own per-test budget so a loaded full run never kills it at the 120s default.
+test('native team: real host admits only the bound executor Lead on its Slice; root keeps user actions and revoke ends it', { timeout: 180000 }, async (t) => {
+  const { repo, moduleDir, teams, tools } = await nativeEntryWorld(t)
+  const executor = nativeChildAgent('exec-session-1', 'exec-lead')
+  const other = nativeChildAgent('other-session-1', 'other-lead')
+  const grand = nativeChildAgent('grand-session-1', 'grand-lead', { parentId: 'exec-session-1', depth: 2 })
+  const fake = nativeHostServices([executor, other, grand])
+  const holdAuthority = nativeHoldAuthority()
+  const ctx = { get: (name) => (name === 'webServer' ? fake.services.webServer : fake.services[name]) }
+  const host = createDeliveryProductHost(ctx, {
+    provider: createDeliveryHostProvider({
+      installation: { installId: 'install-joint-1', hostId: 'host-joint-01' }, holdAuthority,
+      personVerifier: fake.personVerifier
+    }),
+    inherit: false
+  })
+  const tool = toCanonicalDefinition(createSliceModuleTool({
+    pluginRoot: PLUGIN_ROOT, getConfig: () => CONFIG, getTeams: () => teams, getTools: () => tools,
+    now: () => '2026-02-03T04:05:06.000Z', getDeliveryHost: () => host
+  }).definition)
+  const props = tool.parameters.properties
+  assert.equal(Object.hasOwn(props, 'rootRelay'), false)
+  assert.equal(Object.hasOwn(props, 'relaySources'), false)
+  assert.equal(props.executorName.type, 'string')
+  assert.equal(props.leadOperation.enum.includes('upgrade'), false)
+  assert.ok(props.leadOperation.enum.includes('start-confirmation'))
+  assert.ok(props.action.enum.includes('upgrade'))
+  const rootExec = { agent: fake.root, callId: 'root-call' }
+  const execExec = { agent: executor.agent, callId: 'exec-call' }
+  const otherExec = { agent: other.agent }
+  const grandExec = { agent: grand.agent }
+  const base = { moduleDir, sliceId: 'S01' }
+  const userRefusals = [
+    { ...base, action: 'check', userOwned: ['src/shared.js'], userQuote: '我的' },
+    { ...base, action: 'skip', stages: ['accept'], userQuote: '跳过' },
+    { ...base, action: 'unskip', stages: ['accept'] },
+    { ...base, action: 'accept', userQuote: '验收' },
+    { ...base, action: 'host-operation', leadOperation: 'revoke' },
+    { action: 'init', moduleDir: `${moduleDir}-other`, title: 'x', goal: 'y', workspaces: [] }
+  ]
+
+  // The root starts the Slice; before any binding no child or grandchild may advance or ask the person.
+  assert.equal((await tool.execute({ ...base, action: 'slice-start' }, rootExec)).ok, true)
+  for (const exec of [execExec, otherExec, grandExec]) {
+    for (const params of [...userRefusals, { ...base, action: 'check' }, { ...base, action: 'report' }]) {
+      await assert.rejects(
+        () => tool.execute(params, exec), /执行 Lead|技术根|本人确认权/, `${exec.agent.id} ${params.action}`
+      )
+    }
+  }
+
+  // A start confirmation names both the started Slice and its real direct continuable child; an invalid
+  // one never asks the person and never writes a binding.
+  const askedBeforeStart = fake.asked.length
+  for (const bad of [
+    { leadOperation: 'start-confirmation', sliceId: 'S01' },
+    { leadOperation: 'start-confirmation', executorName: 'exec-lead' },
+    { leadOperation: 'upgrade', sliceId: 'S01', executorName: 'exec-lead' }
+  ]) {
+    await assert.rejects(
+      () => tool.execute({ action: 'host-operation', moduleDir, ...bad }, rootExec),
+      /executorName|sliceId|leadOperation 必须是/, JSON.stringify(bad)
+    )
+  }
+  assert.equal(fake.asked.length, askedBeforeStart)
+  assert.equal(Object.keys(holdAuthority.state.holds).length, 0)
+  const confirmed = await tool.execute({
+    ...base, action: 'host-operation', leadOperation: 'start-confirmation', executorName: 'exec-lead'
+  }, rootExec)
+  assert.equal(confirmed.ok, true, confirmed.text)
+  assert.ok(confirmed.text.includes('exec-lead'), confirmed.text)
+  // The host's synchronous recheck answers true while this very binding stays active; the tool hands
+  // that same function to the action context (C's check publication calls it right before passing).
+  const boundAdmission = await host.admit({
+    action: 'check', exec: execExec, params: { moduleDir, sliceId: 'S01' }, moduleDir, sliceId: 'S01'
+  })
+  assert.equal(boundAdmission.nativeExecutor, true)
+  assert.equal(boundAdmission.recheckNativeExecutor(), true)
+
+  // After the binding only that child advances: another child or a grandchild stays refused.
+  for (const exec of [otherExec, grandExec]) {
+    for (const params of [
+      { ...base, action: 'check' }, { ...base, action: 'accept', userQuote: '验收' },
+      { ...base, action: 'host-operation', leadOperation: 'revoke' }
+    ]) {
+      await assert.rejects(
+        () => tool.execute(params, exec), /执行 Lead|技术根|本人确认权/, `${exec.agent.id} ${params.action}`
+      )
+    }
+  }
+
+  // Only the bound Slice is covered; design confirmation stays with root/user; routine loop runs by the Lead.
+  await assert.rejects(() => tool.execute({ ...base, sliceId: 'S02', action: 'check' }, execExec), /只授权片 S01|不能跨片|授权只覆盖片/)
+  await writeDesign(moduleDir, 'S01')
+  assert.equal((await tool.execute({ ...base, action: 'design-ingest' }, execExec)).ok, true)
+  await assert.rejects(() => tool.execute({ ...base, action: 'design-confirm', userQuote: '按设计做' }, execExec), /执行 Lead/)
+  const designed = await tool.execute({ ...base, action: 'design-confirm', userQuote: '按设计做' }, rootExec)
+  assert.equal(designed.ok, true, designed.text ?? designed.reason)
+  await writeFileIn(repo, 'src/shared.js', 'export const value = 2\n')
+  const delivery = resultPathOf(moduleDir, 'S01')
+  await writeDelivery(delivery, { filesTouched: ['src/shared.js'] })
+  const checked = await tool.execute({ ...base, action: 'check', resultPath: delivery }, execExec)
+  assert.equal(checked.ok, true, checked.text ?? checked.reason)
+  assert.equal(checked.nativeBindingLost, undefined, 'the active binding must pass the synchronous recheck')
+  const rendered = await tool.execute({ ...base, action: 'review-render' }, execExec)
+  assert.equal(rendered.ok, true, rendered.text ?? rendered.reason)
+  await writeReview(rendered.resultPath, reviewResult({ checklistSize: rendered.checklistSize }))
+  const reviewed = await tool.execute({ ...base, action: 'review-ingest', resultPath: rendered.resultPath }, execExec)
+  assert.equal(reviewed.ok, true, reviewed.text ?? reviewed.reason)
+  const reported = await tool.execute({ ...base, action: 'report' }, execExec)
+  assert.equal(reported.ok, true, reported.text ?? reported.reason)
+
+  // Root-reserved actions and user assertions are refused at the tool entry for the executor Lead and
+  // leave the module untouched.
+  const beforeRefusals = await readModule(moduleDir)
+  for (const params of [
+    ...userRefusals,
+    { ...base, action: 'decide', text: 'x', reason: 'y', userQuote: 'z' },
+    { ...base, action: 'slice-start' },
+    { ...base, action: 'scope-add', paths: ['src/shared.js'], reason: 'r' },
+    { ...base, action: 'revert', userQuote: '退回' },
+    { ...base, action: 'resolve', userQuote: '处理' },
+    { ...base, action: 'review-recover', userQuote: '恢复' },
+    { ...base, action: 'delivery-attempt', op: 'reconcile' },
+    { ...base, action: 'evidence-add', evidenceKind: 'manual', by: 'user', caption: 'x', userQuote: '我给的' },
+    { ...base, action: 'review-verify', verdicts: [{ id: 'I1', result: 'confirmed', evidence: 'x' }] }
+  ]) {
+    await assert.rejects(() => tool.execute(params, execExec), /执行 Lead/, JSON.stringify(params))
+  }
+  assert.equal((await readModule(moduleDir)).revision, beforeRefusals.revision)
+
+  // The root accepts; then the root revokes: the binding ends at once (revoke is not an OS stop proof).
+  const accepted = await tool.execute({ ...base, action: 'accept', userQuote: '验收通过' }, rootExec)
+  assert.equal(accepted.ok, true, accepted.text ?? accepted.reason)
+  assert.equal((await readModule(moduleDir)).slices[0].status, 'accepted')
+  const askedBeforeRevoke = fake.asked.length
+  const revoked = await tool.execute({ ...base, action: 'host-operation', leadOperation: 'revoke' }, rootExec)
+  assert.equal(revoked.ok, true, revoked.text)
+  assert.ok(fake.asked.length > askedBeforeRevoke, 'revocation must ask the person')
+  assert.match(revoked.text, /不会谎报已停写|不自动终止/)
+  assert.equal(holdAuthority.state.holds[Object.keys(holdAuthority.state.holds)[0]].length, 0)
+  assert.equal(boundAdmission.recheckNativeExecutor(), false, 'the old binding must not survive a revoke')
+  const afterRevoke = await readModule(moduleDir)
+  for (const action of ['report', 'check']) {
+    await assert.rejects(() => tool.execute({ ...base, action }, execExec), /撤销|重新.*确认|不能执行/, action)
+  }
+  const status = await tool.execute({ action: 'status', moduleDir }, execExec)
+  assert.equal(status.ok, true, status.text)
+  assert.equal(status.readOnly, true)
+  assert.equal((await readModule(moduleDir)).revision, afterRevoke.revision)
+  assert.equal((await readModule(moduleDir)).slices[0].status, 'accepted')
 })

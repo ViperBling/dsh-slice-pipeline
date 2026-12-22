@@ -1,9 +1,9 @@
 /**
- * Regression: `status` keeps the two collaboration sides apart. A Slice on the delivery protocol is
- * coordinated on the native team board by the Lead, so `status` must neither rebuild the old fixed role
- * chain for it (no task, no probe, no team-mode switch) nor lose the old wiring of an old Slice in the
- * same module. The shorter counter-example is an `implementing` Slice: that is the state whose old
- * wiring creates the implementation task.
+ * Regression: every `status` is a pure read. It renders the state and writes nothing, whether the
+ * Slice is an old one or one on the delivery protocol: no fixed role chain is rebuilt, no task is
+ * created, no board is written back and no team-mode switch is probed or flipped. The shorter
+ * counter-example is an `implementing` Slice: that is the state whose old wiring used to create the
+ * implementation task on a status read.
  */
 
 import test from 'node:test'
@@ -95,7 +95,7 @@ async function moveToImplementing(world, sliceId, { delivery = false } = {}) {
   })
 }
 
-test('status gives a V2 Slice no fixed slot and an old Slice the old wiring', async (t) => {
+test('status is a pure read for V2 and old Slices: no fixed slot, no board write, no team-mode probe', async (t) => {
   // V2: repeated status calls, including one from another root, ask the old board for nothing at all.
   const v2World = await setupWorld(t)
   await moveToImplementing(v2World, 'S01', { delivery: true })
@@ -120,15 +120,24 @@ test('status gives a V2 Slice no fixed slot and an old Slice the old wiring', as
   assert.equal(v2Board.calls.enabled, 0)
   assert.deepEqual(v2Board.calls.set, [])
 
-  // Control: the same state without a delivery record keeps the old behaviour and builds one task.
+  // Control: the same state without a delivery record is read-only too: no task is built, no board is
+  // written back and the team switch is not even probed on a status read.
   const oldWorld = await setupWorld(t)
   await moveToImplementing(oldWorld, 'S01')
   const oldBoard = recordingBoard(oldWorld.teams)
   const oldTool = makeTool({ teams: oldBoard.teams, tools: oldWorld.tools })
+  const oldBefore = await readModule(oldWorld.moduleDir)
   const oldStatus = await oldTool.execute({ action: 'status', moduleDir: oldWorld.moduleDir }, EXEC)
   assert.equal(oldStatus.ok, true, oldStatus.text ?? oldStatus.reason)
-  assert.equal(oldBoard.calls.create.length, 1, JSON.stringify(oldBoard.calls.create))
-  assert.equal((await readModule(oldWorld.moduleDir)).slices[0].board.tasks.impl !== undefined, true)
+  assert.equal(oldStatus.readOnly, true)
+  assert.deepEqual(oldBoard.calls.create, [])
+  assert.deepEqual(oldBoard.calls.update, [])
+  assert.equal(oldBoard.calls.enabled, 0)
+  assert.deepEqual(oldBoard.calls.set, [])
+  const oldAfter = await readModule(oldWorld.moduleDir)
+  assert.equal(oldAfter.revision, oldBefore.revision)
+  assert.equal(oldAfter.slices[0].board?.tasks?.impl, undefined)
+  assert.equal(JSON.stringify(oldAfter.slices[0].board ?? null), JSON.stringify(oldBefore.slices[0].board ?? null))
 })
 
 test('a damaged schema-1 delivery record is reported, not read as normal or as an old Slice', async (t) => {
@@ -159,7 +168,7 @@ test('a damaged schema-1 delivery record is reported, not read as normal or as a
   assert.equal((await readModule(world.moduleDir)).revision, revision)
 })
 
-test('a mixed module still rebuilds the old Slice and leaves the delivery Slice alone', async (t) => {
+test('a mixed module status is read-only: neither the old Slice nor the delivery Slice gets a board rebuild', async (t) => {
   const world = await setupWorld(t)
   const before = await readModule(world.moduleDir)
   await updateModule(world.moduleDir, before.revision, (draft) => {
@@ -171,14 +180,19 @@ test('a mixed module still rebuilds the old Slice and leaves the delivery Slice 
   })
   const board = recordingBoard(world.teams)
   const tool = makeTool({ teams: board.teams, tools: world.tools })
+  const revisionBefore = (await readModule(world.moduleDir)).revision
+  const oldBoardBefore = JSON.stringify((await readModule(world.moduleDir)).slices.find((slice) => slice.id === 'S02').board ?? null)
   const v2BoardBefore = JSON.stringify((await readModule(world.moduleDir)).slices.find((slice) => slice.id === 'S01').board ?? null)
   const status = await tool.execute({ action: 'status', moduleDir: world.moduleDir }, EXEC)
   assert.equal(status.ok, true, status.text ?? status.reason)
-  assert.equal(board.calls.enabled, 1)
-  // Only the old Slice gets its fixed slot rebuilt; the delivery Slice is coordinated by the Lead.
-  assert.equal(board.calls.create.length, 1, JSON.stringify(board.calls.create))
+  assert.equal(status.readOnly, true)
+  assert.equal(board.calls.enabled, 0)
+  // No Slice gets a fixed slot rebuilt or written back on a status read.
+  assert.deepEqual(board.calls.create, [])
+  assert.deepEqual(board.calls.update, [])
   const saved = await readModule(world.moduleDir)
-  assert.equal(saved.slices.find((slice) => slice.id === 'S02').board.tasks.impl !== undefined, true)
+  assert.equal(saved.revision, revisionBefore)
+  assert.equal(JSON.stringify(saved.slices.find((slice) => slice.id === 'S02').board ?? null), oldBoardBefore)
   assert.equal(JSON.stringify(saved.slices.find((slice) => slice.id === 'S01').board ?? null), v2BoardBefore)
 })
 

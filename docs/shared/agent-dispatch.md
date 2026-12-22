@@ -28,6 +28,13 @@
 5. **修复轮**：新片有阻塞时 `review-ingest` 只把问题记到 `verifying`，你用 `review-verify`（不带 `verdicts`）让插件消费已收件证据；普通阻塞才开正式修复轮（派**新的** Fixer，`dispatchHint.transport: 'new'`，把 `dispatchMessage` 原样交给 `dispatchHint.tool`），同根争议或冲突转 Designer，证据不足或预算用尽就停。修复后 `check` 失败才续当前 Fixer（`'continue'`，用 `send_message` 发给 `dispatchHint.name`），同一执行者最多退回两次。旧片有 🔴 或必须修项时 Slice 停在 `verifying`，不等于照着清单改——先按 `docs/module/lead-guide.md` 第 6.5 节逐条实测核实，再用 `review-verify` 交结论和证据；还有 `confirmed` 的项时插件才写修复任务书，这时用 `send_message` 发给**同一个** Tasker。不要停下来问用户，也不要重新 `subagent` 同名。
 6. **要打断**：`interrupt_agent`；打断后要它继续做，仍用 `send_message`。
 
+### 任务书前部的执行指令
+
+每份内置 Tasker 任务书（实现和修复）在标题后都有「执行指令（先看这里）」：只从已确认的 Slice、当前段、设计、范围、验证、修复清单和最低指导里摘出目标、改动位置、已知顺序和输入输出、禁止项、正反例、最小验证、何时停与返回物；缺少决定性事实时写明缺什么、先问 Lead，不用空占位补。它是短索引，完整契约仍在后面的各节。派发时仍然只发 `dispatchMessage` 的三行，不复制这段指令；已签发的任务书不会因为规则更新被重写。
+
+- 正例：`只改 lib/a.js、test/a.test.js；createApi(input) 返回 {ok, value}；先判空再处理每一项；跑测试「unit」；需要改范围外或契约时停下写 scopeRequests；交回任务书指定的交付路径，replies 覆盖 S01-R1-1。`（第一页能定位改哪里、输入输出、按哪些顺序做、何时停。）
+- 反例：`请按设计稿自行判断要改哪些文件、用什么验证、是否扩大范围，完成后交付。`（把授权和口径交给 Tasker 自定；没有改动位置、输入输出、顺序、最小验证和何时停，还重复整本书。）
+
 任务书里还写明这一步要遵守的规范，给的都是解析后的绝对路径：
 
 - 派 **Reviewer**：必读只有审查材料包——这一轮要用的共用审查规则、薄通用核心规则、命中的侧重文件要点和命中语言的核心规则都内联在里面；例外是命中的项目自定义语言标准，插件只能内联一句摘要，任务书里写明「必须读」。用户设定的审查标准（设置项 `reviewStandard`，默认 `docs/review/review-standard.md`；读不到就标注「缺失，请报告这个路径」）、`docs/coding/standard.md`（判架构、性能和交付纪律时以它为准）、共用审查规则全文和侧重文件原文都只列成按需查阅的绝对路径。
@@ -36,7 +43,7 @@
 
 `docs/coding/standard.md` 是**写代码那一侧**的同一份判据：Tasker 照着写，Reviewer 照着判，Designer 照着写接口边界和性能影响，三边引用同一份文件，不各写一套。
 
-这一份协议只管**内置子智能体**。Designer 或 Reviewer 开着外部 CLI 时，那一步不用 `subagent`、也不用三行消息：派发类动作会额外返回 `externalDispatch`（`cli` 和 `args`），把 `args` 原样交给 `external_agent_run`，它成功返回的 `resultPath` 才是收件用的东西（设计交给 `design-ingest`，审查交给 `review-ingest`，Designer 技术裁决交给 `review-verify`）。外部角色不在团队任务板上认领任务，收件成功后由插件以 Lead 身份把这次派发的任务标完成；失败、取消或结果无效都只报错，重派由人明确再调一次派发动作。Tasker、修复轮和下一段始终走内置子智能体。
+这一份协议只管**内置子智能体**。Designer 或 Reviewer 开着外部 CLI 时，那一步不用 `subagent`、也不用三行消息：派发类动作会额外返回 `externalDispatch`（`cli` 和 `args`），把 `args` 原样交给 `external_agent_run`，它成功返回的 `resultPath` 才是收件用的东西（设计交给 `design-ingest`，审查交给 `review-ingest`，Designer 技术裁决交给 `review-verify`）。外部角色不在团队任务板上认领任务，收件成功后由插件以 Lead 身份把这次派发的任务标完成；失败、取消或结果无效都只报错，重派由人明确再调一次派发动作。Tasker、修复轮和下一段始终走内置子智能体。外部派发与收件归签发会话：派发编号、参数与收件凭据绑定调用派发动作的那个会话（`slice-start` / `review-render` / `review-verify`），`external_agent_run` 与对应收件动作须由同一会话完成；技术根 `slice-start` 签发的首派外部 Designer 留在技术根同会话运行并 `design-ingest`，不能把 `externalDispatch` 或 `resultPath` 交给执行 Lead 跨会话运行；执行 Lead `review-render` 签发的外部 Reviewer 派发则留在该执行 Lead 同一会话收件。换会话或转交其他会话时现有核验按派发编号的会话归属拒绝，不会放宽。
 
 ## 交接字段与回执（Lead 只认路径和 `sha12`）
 
@@ -65,6 +72,20 @@
 - 对同一角色同一片再派一次 `subagent` 会得到**第二个**子智能体，两边会抢同一工作区。
 - 换了新会话，上一个会话的子智能体不能续用；新派的子智能体读任务书、交付文件和审查结果就能接上，不依赖对话历史。
 
+## 原生团队：技术根、执行 Lead 与二级成员
+
+普通入口只有一棵会话树：技术根是用户唯一入口；执行 Lead 是技术根用 `subagent` 派出、经 `host-operation` 的 `start-confirmation`（已开工片的 `sliceId` + `executorName`）由本人确认绑定的一名真实一级、可续聊子智能体。原生双 Lead 下，切片前技术根就可用已配置的 `task` 低成本路由/档位派它只读勘察、起草阶段大纲（可委派低成本只读勘察；未受权不调 `slice_module`），技术根集中审定、本人批准；开片时复用同一成员。执行 Lead 在授权片内用原生 `subagent` / `send_message` 调度二级 Designer / Tasker / Reviewer / Fixer；二级成员**不调用 `slice_module`**，不改模块记录，不扩大任务书范围。
+
+- **派发与续聊**：执行 Lead 按 `slice-start`、`design-confirm`、`review-render` 等返回的 `dispatchHint` 派发二级成员；初始派发用短名（如 `designer-s03`、`tasker-s03`），续聊用 DSH 完整路径 `<执行 Lead 的完整路径>/<子成员名>`，不要用短名去猜。执行 Lead 自己不能调 `slice-start`、`design-confirm` 等根保留动作，这些任务书由技术根签发后交回。
+
+- **共享工作区**：多个二级 Tasker 按文件分工，不重叠的可以并行；重叠文件串行、有依赖先等前置完成；写范围变化先重新核对。全部写入者停手后再交回，整片统一检查；单个 Task 完成不等于整片验收。
+
+- **单片交付**：仍由单个汇总 Tasker 交回一份 `resultPath`（或 `implPath`）+ `receipt`，不按每个小任务分别交付，也不新增按任务的交付协议。执行 Lead 统一 `check`、`review-render` 并集中独立审查。
+- **并行与交付归属**：正式任务书、任务编号、`resultPath`/`implPath` 与 `receipt` 只给单个汇总 Tasker；并行的其他 Tasker 只拿按文件范围拆出的工作说明，不占这份任务号、不写同一 `resultPath`、不各自交汇总回执；改动汇总给汇总 Tasker 或执行 Lead。全部停写后由汇总 Tasker 统一交回一份交付。
+- **续聊中断**：先确认成员是否仍直属可续聊；`inactive` 可 `send_message` 续聊（原绑定继续有效）；确实失效才由技术根核实停写与用户改动、必要时 `revoke` 旧绑定后用同一 `sliceId` + 新 `executorName` 重新 `start-confirmation` 重授，不盲目重派。
+
+- **回根**：变更范围、重大风险、契约变化、设计确认、技术裁决、验收、跳过、排期、退回、重开等由执行 Lead 停下交回技术根；技术根按用户原话调用根保留动作并把新任务书交回。越界会被入口拒绝，不要绕过。
+
 ## 方案前的 research-only 子代理
 
 讨论与规划阶段允许派 research-only 子代理查事实，它不是 Designer / Tasker，不给方案、不写代码。任务书必须要求它返回：相关 `file:line`、真实接口、调用方 / 影响面、已有测试与验证命令、未证实假设；缺项标「未核实」，不得用经验补齐。
@@ -92,7 +113,7 @@ Lead 回收后至少抽查一处关键结论的源码，再把证据分成「事
 
 `convergenceReminderMinutes` 默认 20 分钟、允许 0–60，是插件自己的一张看表：内置子智能体派出去之后一直不交回，插件会在后面每次动作的返回里提醒 Lead，也会用宿主的 `schedule` 服务安排一条一次性到点提醒，到点主动叫醒 Lead 所在的会话。它只负责发现和提醒，不会自己去催、不会重派、也不会打断子智能体；进展仍然是 Lead 来问。`slice-start` 和 `review-render` 的返回里也带这个值，就是这次看表用的分钟数。
 
-- **看表记录**：真正把任务书交给子智能体的那一次写操作，会在对应 Slice 上记一条 `dispatchWatch = { role, name, part, round, at }`——角色、子智能体名字、哪一段、第几轮、什么时候派出；安排到点提醒成功时再附一个 `scheduleId`。写的地点有七个：`slice-start` 派内置 Designer、`slice-start` 派外部 Designer、`design-confirm` 派 Tasker、`review-render` 派内置与外部 Reviewer、`review-render` 的重派、修复轮派 Tasker、下一段交给 Tasker。任务书写不进去时这条记录不写：没交出去的活不会变成看表，也就不会有假提醒。跑新交付协议的片不写这张旧表：签任务书只算签书，看表和按号提醒等 `delivery-attempt` 的可信 `started` 之后按尝试编号开始。
+- **看表记录**：真正把任务书交给子智能体的那一次写操作，会在对应 Slice 上记一条 `dispatchWatch = { role, name, part, round, at }`——角色、子智能体名字、哪一段、第几轮、什么时候派出；安排到点提醒成功时再附一个 `scheduleId`。写的地点有七个：`slice-start` 派内置 Designer、`slice-start` 派外部 Designer、`design-confirm` 派 Tasker、`review-render` 派内置与外部 Reviewer、`review-render` 的重派、修复轮派 Tasker、下一段交给 Tasker。任务书写不进去时这条记录不写：没交出去的活不会变成看表，也就不会有假提醒。普通原生团队同样按这张看表派出、收件和提醒。
 - **到点主动提醒**：内置派发在状态写好之后，用宿主的 `schedule` 服务安排一条一次性提醒，触发时刻是「派出时刻 + 设定分钟数」，投递到 Lead 自己的会话，并把 Lead 的会话编号作为操作方传进去，避免宿主往这个会话里塞无关的变更通知。提醒里写明模块目录、Slice 编号、子智能体名字、已经过了多少分钟、设定值，以及下一步是先看一眼状态还是直接用 `send_message` 问进展或重派。一次派发只安排一条；重派、修复轮、打回和下一段会先取消旧的再安排新的，同一个 Slice 不会同时留着两条有效提醒。外部 CLI 派发不安排到点提醒，只留一条不带 `scheduleId` 的看表。
 - **每次动作都会检查**：`slice_module` 的统一入口在动作跑完之后读一遍看表。有超过设定时间的，就在返回的 `text` 最前面插一条 ⏰ 横幅，写明是哪个子智能体、什么时候派出、已经多少分钟没交回；同时给一个结构化字段 `overdue: { role, name, minutes, part, round }`。同时有几条超时时，横幅逐条列全，字段里放的是等得最久的那条的摘要。动作本身照常完成，横幅只增加信息。
 - **`status` 有「在途派发」一行**：模块摘要里固定列出还等着子智能体的 Slice、是哪个子智能体、已经派出多久、有没有超时；没有在途就写「没有」，`convergenceReminderMinutes` 是 0 时每条后面标「超时提醒已关闭」。想知道现在卡在哪就调 `status`，不用等下一次动作带横幅。

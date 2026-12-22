@@ -14,7 +14,7 @@
 
 ```mermaid
 flowchart TB
-  DISCUSS["模块讨论定型<br/>决定记成 D 编号"]:::lead --> OUTLINE["Designer 出阶段大纲"]:::agent
+  DISCUSS["模块讨论定型<br/>决定记成 D 编号"]:::lead --> OUTLINE["出阶段大纲<br/>普通模式 Designer；原生双 Lead 执行 Lead"]:::agent
   OUTLINE --> APPROVE{"用户批准？"}:::user
   APPROVE -->|"要改"| OUTLINE
   APPROVE -->|"批准"| WAIT["等用户触发下一个 Slice"]:::user
@@ -43,6 +43,8 @@ flowchart TB
 
 关键点：这张图是 `C` 模式且没有跳阶段的完整流程，其他模式或跳过后的实际步骤以插件返回的下一步为准。修完之后先回到"插件检查"，不是直接复审——检查会按工作区配置的验证命令跑；`paths` 不命中或用户跳过编译 / 测试时，这一轮没有新的编译测试结论，报告会写明，不是每轮都跑编译。图里的 🔴 或必须修项不直接照单派修：新片由插件按规则判定阻塞，正式修复派新 Fixer，修复后按检查、冻结用例和机器资格决定免派 Reviewer、只复核剩余还是继续修；旧片才由 Lead 逐条实测核实，只有 `confirmed` 的项触发修复轮，驳回、降级和未核实项写进报告或待办。
 
+原生双 Lead 模式下，阶段大纲由技术根在切片前用 `task` 低成本路由/档位派出的执行 Lead 只读勘察起草（可委派低成本只读勘察；未受权不调 `slice_module`），技术根集中审定、本人批准；普通模式仍由 Designer 写，两者不要重复起草。
+
 - **团队是默认工作方式**：Lead 派 Designer / Tasker / Reviewer，任务写在团队任务板上。团队模式没开时，插件在派发类动作里以 Lead 身份自动打开，并在返回文字里注明；只有自动打开失败才停下提示用户。
 - **流程模式可自适应**：新建模块可以用 `init` 的 `workflow` 选 `A1` / `A2` / `B` / `C` / `auto`（不传取设置 `defaultWorkflow`，默认 `auto`）。A1 不派 Designer 直接实现；A2 只做一次精简设计并自动推进（风险是 `high` 时仍要先让用户确认风险）；B 是标准设计但要用户确认；auto 由一次设计决定走 A2、B 还是 C；C 是完整流程。旧模块没有模式，仍按完整流程走。
 - **阶段可以按用户要求跳过**：`skip` 带 `stages` 和用户原话，范围可选 `once` / `slice` / `module`。C 的大纲 / 批准也能跳；A1 或跳设计只省设计和确认，不默认跳基线、测试或审查。跳过不等于通过：跳 `check` 只收集真实改动（可审查）；跳审查 / 核实 / 修复时单段或末段才去报告，多段还有下一段时经 `review-render` 接下一段实施；跳报告才可直接验收；撤销用 `unskip`，换模式用 `upgrade`。
@@ -50,12 +52,12 @@ flowchart TB
 - **证据由插件产生**：编译和测试命令由插件按工作区配置和 `paths` / `parallel` / `reuse` / `inputs` 规则运行，记录命令、退出码和日志；Agent 自述不算证据，末次全量验收用 `check.full: true`。人工实现不默认免验证：有基线时照常跑机器检查，只是不要求交付文件；只有用户跳过 `check` 或没有基线时才只读收集，报告不声称通过。审查材料里的普通测试改动只留摘要，高风险或可疑的测试与产品代码保留完整内容、不折叠。
 - **审查分档**：按每个 Slice 的侧重选 high / standard / light，每档的模型和推理档位在设置里配；派发用的工具实例支持按次选模型、且这条路由在当前会话允许时照原样传下去，否则由该实例的 `agentOptions` 决定。
 - **审查怎么收住**：新片初审全面、复审只看原目标和直接回归，初审遗漏默认进模块待办；阻塞按根因合并，按 L1 修复方案 → L2 算法与反例 → L3 只读建议补丁逐级收紧；同根两次失败、方案矛盾或架构判断不了时派一次 Designer 技术裁决（每段至多一次）。正式修复每轮派新 Fixer，`check` 失败续当前 Fixer；机器验收只认工作区 `tests` 里 `observations: true` 的命令按行打印的结构化观察行，证据不足转定向复核，重大风险或 Reviewer 给了完整补丁时须独立复核。旧片按原约定收尾，不迁移、不回填。
-- **交付协议分三代、试用不是默认开的**：更早的存量旧片、在途的旧审查协议片（只有 `reviewFlow: 2`、没有交付记录）和真正有效的 V2 片（交付协议记录可读）分开列，旧的审查版号不是 V2 身份；交付标记读不出来的标待核实，先核对 `module.json`，不按旧流程继续，也不让旧版本插件打开它。
-- **签任务书不等于登记，登记也不等于真实启动**（只对跑正式受控内置 V2 的片，不泛指所有 V2）：`delivery-attempt` 登记过才有在途尝试，宿主核实过运行身份才算已启动。旧两代照旧写看表、安排提醒和重派，在途写者没被证实退出前不能直接重派。
-- **受控写入中途硬中断时以状态为准**：没写进状态就不算开工、不派实现人、不扣派发，残留的基线引用和任务书不会被当成已发布的结果；重新核验后重试，旧签发不会自动变成有效签发。
-- **项目试用授权和显式选择只在装了受信审批能力的隔离安装里可用**：停用只阻止以后新开的片，在途的片和旧两代不迁移；它不是设置项、环境变量或模型参数，默认安装不提供。
-- **模块目录得是某个已登记工作区里的项目内真实目录**：含 P4 工作区的项目只有实际走 V2 / 显式 `team-v2` 时才逐区过严格资格：每个 P4 区要有受信身份解析器（含 `openedOwners` / `emptyOpened` 等完整解析能力）和显式注入的绝对路径命令，以及经 `verifyP4PendingCl` 预登记并绑定 `preRegistered` 的 pending CL；缺任何一项都在发出第一条命令前停，一条命令都不发，不退化成纯 Git。旧混合模块（尚无 `deliveryV2`、也没有预登记绑定）在显式 `decide deliveryMode:'team-v2'` 时，可由受信端口 `deliveryWorkspaces.pendingChanges` 给出候选 pending CL，先补登记一致绑定、再按新版本重核资格并走原本人审批：补登记与授权是两步，候选不是用户传号或手填；普通 `decide`、停用、已启用重复调用不补登记、不读 P4，损坏或与候选不一致的绑定、带旧归属 `files` 的裸号一律拒绝，拒批最多留下已核绑定、不写授权。旧混合模块未选 V2、`slice-start` 省略 `deliveryMode` 时仍走旧路（不写 `deliveryV2`、不迁移、零 P4 命令）。服务端归属核不上时此前只发过只读查询，同样停。严格路径不自动建 CL，普通旧路不改；受信端口只有 `connected` 时才交给工具，缺解析器、不受信来源或声明 `realP4Enabled: true` 都是零命令、`unqualified`。
-- **未验证的按未验证写**：插件实跑、宿主核实的运行身份和已归档原件算证据；V2 片由受信运行记录能力按同一候选、同一检查和同一政策收下并归档的外部编译 / 测试原件也算实跑证据（不是外部审查），手动或转交登记本身、自述和隔离回放都不算。
+- **原生团队与执行 Lead**：普通入口只有一棵会话树。技术根是用户唯一入口，按片指定一名真实一级、可续聊的执行 Lead；本人确认开工后，执行 Lead 在授权片内派发、收件、检查并集中独立审查，设计确认、变更范围、重大风险、验收和跳过 / 排期 / 退回等回技术根。二级 Designer / Tasker / Reviewer 不调用 `slice_module`。最短调用链见下文「原生团队：技术根与执行 Lead」和 `docs/module/lead-guide.md` 6.7。
+- **签任务书不等于登记只对旧受控协议成立**：普通入口交付由单个汇总 Tasker 用一份 `resultPath` + `receipt` 交回，不新增按任务交付协议。
+- **挂起或中断后先核实停写**：不盲目重派；重试只针对失败的部分并重新核对写范围。
+- **普通入口按本机事实装配能力**：`apply` 自动装配 live 宿主（本人见证、排期确认与回退安全、P4 只读保护、写区与原件保护），初始零授权；缺能力时受控动作被拒，不退回旧路冒充通过。
+- **P4 与混合工作区**：`p4ClientPath` 是原生绝对路径偏好，不是授权；live P4 端口连通后还要本人单独批准只读范围；严格路径不自动建 CL、不写、不提交；旧路仍按旧 P4 命令行为，不能承诺零命令。真实 P4 沙箱与混合主链仍未现场验收。
+- **未验证的按未验证写**：插件实跑、宿主核实的运行身份和已归档原件算证据；自述、手动登记、隔离回放和脚本模型不算。真实桌面、真人点击审批、真实模型、真实 P4 / 混合主链和部署都未现场验收。
 - **预算**：旧片默认每个 Slice 最多修 2 轮、最多派发 10 次，在设置里改。新片按模式固定——`B` / `C` 是 2 次常规修复加 1 次有条件专家补修轮，`A2` 是 1+1，`A1` 是 1+0（`auto` 按落定模式）；+1 是修复轮，不是 Designer 技术裁决次数，裁决每段最多一次、单独计。设置上限更低时按更低的来，降到模式常规轮数以下就不再保留这次补修轮。耗尽时普通问题转待办，核心或重大项未解就停下问用户。
 - **验收即完成，用户说了算**：`accept` 之后这一片就结束了，提交 Git / P4 由用户自己决定，插件不催、也不把提交当完成条件；用户说停一片用 `abandon`、方向变了重排用 `replan`（归档旧模块后原目录重开）、说结束用 `close`（还有没做完的带 `force: true`）。这些动作都只用用户原话触发，且都不动用户的工作区。
 
@@ -112,6 +114,7 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 | `budget.dispatches` | 10 | 每个 Slice 最多派发几次 |
 | `snapshotWarnMB` | 500 | 快照库超过多少 MB 时 `status` 提醒；0 = 不提醒 |
 | `p4CodeExtensions` | 代码扩展名白名单 | P4 下允许 check out 的代码文件类型 |
+| `p4ClientPath` | 空 | 可选的专用 P4 客户端原生绝对路径（不接受 `~`、裸命令名、项目相对路径；留空撤销）。只是路径偏好，不是授权，不写入工具参数；没有它不回退 PATH 上的 `p4`（旧路 P4 仍按原方式）；更改或清空会使旧 P4 只读批准失效并需重新确认。严格的 P4 读取还要本人单独批准只读范围、完成预登记并与授权一致 |
 | `plainWords` | 20 个词 | 报告和设计稿的用语检查词表 |
 | `convergenceReminderMinutes` | 20 | 内置 Designer / Tasker / Reviewer 派出后多少分钟还没交回，宿主就用 `schedule` 到点主动提醒 Lead 用 `send_message` 问进展或重派；收件自动取消，外部 CLI 派发不安排；0 关闭，宿主没有 `schedule` 服务或安排失败时退回原来的 ⏰ 横幅 |
 | `reviewStandard` | `docs/review/review-standard.md` | 单独审查时给审查者的指南 |
@@ -147,23 +150,28 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 
 1. 用户说"开个模块"或"接着做某个模块"，加载 `slice-module`。
 2. 新会话先调 `slice_module` 的 `status` 看状态和下一步；新模块从 `init` 开始。
-3. 和用户讨论、用 `decide` 记录决定，并在 `init` 时定流程模式（`workflow`）；C 模式让 Designer 写阶段大纲，`outline-ingest` 导入、用户批准后 `outline-approve`，非 C 模式直接建好 S01。用户要求跳过某个阶段时用 `skip` 记下原话和范围。
+3. 和用户讨论、用 `decide` 记录决定，并在 `init` 时定流程模式（`workflow`）；C 模式需要阶段大纲：普通模式让 Designer 写；原生双 Lead 由技术根在切片前用 `task` 低成本路由/档位派出的执行 Lead 起草（见下文），不要重复起草，`outline-ingest` 导入、用户批准后 `outline-approve`，非 C 模式直接建好 S01。用户要求跳过某个阶段时用 `skip` 记下原话和范围。
 4. 用户说做某个 Slice 时，按 `docs/module/lead-guide.md` 里的调用顺序推进：`slice-start` → `design-ingest` →（B / C）`design-confirm` →（A2 收件自动推进）`check` → `review-render` → `review-ingest` → `report` → `accept`（验收即完成；提交后可选 `submitted` 登记）；跳过的阶段按 `status` 给出的下一步走（可审查 / 可报告 / 可验收 / 已结束未验收）；用户说停、要重排、要结束时分别用 `abandon` / `replan` / `close`。
-5. 每次派发都只把工具返回的三行消息交给子智能体，任务书正文留在文件里；派发完结束这一轮，不要用 `wait_agent` 等子智能体。
+5. 每次派发仍只把工具返回的三行消息（`dispatchMessage`）原样交给子智能体，任务书正文留在文件里；Tasker 的实现与修复任务书最前面有「执行指令（先看这里）」，缺决定性事实先问 Lead；不要复制任务书或那段指令，派发完结束这一轮，不要用 `wait_agent` 等子智能体。
 6. 子智能体不调用 `slice_module`；所有动作只由 Lead 调用。
 
-交付协议的人工操作只在接了受信宿主的安装里可用：升级技术根会话、正式开工确认、撤权和单独授权退回由 `host-operation` 发起，各自取得本人确认。没接受信端口的安装照常按旧默认运行，`status` 只多一段只读诊断。受信环境在同一进程里用 `lib/slice-module/delivery-composition.js` 的 `createTrustedDeliveryComposition` 接上这些端口；真实宿主证明不了的端口会列成阻塞项，不会用替身冒充。严格 P4 与混合项目的逐区核验只在隔离受信入口的试验里接入：默认入口仍拒绝，真实 P4 仍禁止，离线模拟与假 P4 不是生产授权，真实 P4 / 混合主链尚未现场验收。
+### 原生团队：技术根与执行 Lead（普通安装）
 
-### V2.1 剩余能力：使用方式与验收边界
+普通入口只有一棵会话树。用户只和技术根对话；技术根按片指定一名真实一级、可直接续聊的执行 Lead，把授权片里的常规推进交给它。
 
-这一轮补上严格 P4 / Git+P4 混合项目的逐区核验、严格逐件回退、分代统计和只读模块摘要；连同上一批的动态排期、挂起插队、隔离并写和单写整合，使用方式与缺口如下。**这些都还没有在真实桌面、真实宿主机、真实 P4 或真实模型上现场验收**：离线夹具、隔离模拟和手算样例只能证明对应规则和拒绝路径，不等于生产可用。
+1. **技术根定型并派执行 Lead（切片前）**：用户说「使用双 Lead」「用双 Lead 做这个模块」时按本节走。和用户讨论、`decide` 记录决定、新模块 `init`；切片前技术根就用已配置的 `task` 低成本路由/档位（`roles.task`、`reasoningEfforts.task`）派出一名具名一级子智能体作为执行 Lead（成员名须是当前根直属、可续聊的唯一成员），只读勘察；C 模式（或需要阶段大纲时）由它起草阶段大纲（可委派低成本只读勘察；未受权不调 `slice_module`），技术根集中审定、本人 `outline-approve`，不让普通模式 Designer 重复起草。
+2. **签发与绑定**：开片时优先复用切片前派出的同一执行 Lead（尚未派出或成员已失效时按 `task` 路由/档位补派）；技术根调 `slice-start` 签发首份任务书，再调 `host-operation`，`leadOperation: 'start-confirmation'`，必须同时带已开工片的 `sliceId` 和 `executorName`（没有整模块级）；宿主向本人发起真实问答，同意后绑定当前根、执行 Lead、模块、计划代次、片和版本。`revoke` 释放绑定，但不自动终止运行中的进程或写者，要核对是否已停写。
+3. **第一次签发交接**：技术根用 `send_message` 把 `taskBookPath`、`sha12`、`dispatchMessage` 和 `dispatchHint` 交给执行 Lead；执行 Lead 把 `dispatchMessage` 原样交给 `dispatchHint.tool` 派发二级 Designer / Tasker（新派发用短名，续聊用完整路径 `<执行 Lead 的完整路径>/<子成员名>`）。
+4. **执行 Lead 推进**：在授权片内只调用 `status`、`design-ingest`、`check`、`review-render`、`review-ingest`、`review-verify`（新流常规消费与普通组 `choices`；不能带 `verdicts`）、`report`、`evidence-add`（`by: 'lead'`），并派发、续聊、收件二级团队。执行 Lead 不能自己打开团队模式；团队模式没开时由技术根在派发类动作里自动打开，或技术根先打开 Use Agent Teams。
+5. **集中检查与独立审查**：多个二级 Tasker 在共享工作区按文件分工并行，重叠文件串行、有依赖先等前置完成；写范围变化先重新核对。全部写入者停手后，由单个汇总 Tasker 交回一份 `resultPath`（或 `implPath`）+ `receipt`；整片统一 `check`、`review-render` 并集中独立审查。挂起或中断后先核实停写，不盲目重派，重试只针对失败部分。
+6. **回根**：设计确认、变更范围、重大风险、契约变化、技术裁决、验收、跳过、排期、退回、放弃、重排、结束和新开片由技术根处理；执行 Lead 停下回根，技术根按用户原话调用 `design-confirm`、`scope-add`、`resolve`、`review-recover`、`accept`、`revert` 等，需要新任务书时用 `slice-start` 重签。用户认可报告后，技术根 `accept` 结束这一片；提交由用户自己决定。
 
-- **开发统计（既有页面，不是工作区 C）**：从左侧导航「开发统计」或工作区菜单「查看开发统计」打开同一个既有页面。模块详情「旧版对照」现在按来源、协议和四项口径分组：真实生产、模拟、来源不明和坏标记各自成组，只有来源为真实生产的组进入首次通过分母；但本版真实统计入口不把实时采集、宿主核实、宿主测量或无标签样本判成真实生产（只保留证据码、归「来源不明」），真实详情路由里 `origins.production` 与首次通过分母都是 0，纯聚合手算正例不是线上实绩；模拟、脚本模型和坏记录只作组内观测，标「不计入真实生产」，不能用来推算生产收益。每组另列证据覆盖、分角色投入和命令累计运行；`wallMs` 是各样本墙钟之和，有效工时是区间并集，命令和模型资源是累计投入，不能混读。未知和缺成本显示「—」并写明几份样本有数，只有完整清单证实的 0 才是 0；空样本不显示 0% 或提效。旧宿主返回没有这些字段时页面照旧显示，不把缺失来源当真实生产，也不把未知当 0。合成手算样例、纯聚合公式与客户端静态渲染已离线核对，不代表线上实绩；真实桌面页面没有现场实跑。
-- **只读模块摘要（`status` 的 `progress` 与 `hostSummary`）**：新交付协议的模块在 `status` 末尾多一段「模块进度（只读摘要）」，并在返回里带 `progress`：协议计数、授权与能力、工作区、各片的签发 / 登记 / 启动 / 收件、挂起与下一步，只根据正式模块记录和 `hostSummaryFactsOf` 白名单净化后的宿主事实得出，不派发、不登记、不写入、不唤醒、不读会话正文；只读摘要不改旧流程模块的输出。新投影只保留结构化代码、布尔和固定文案，不回显诊断自由文本、路径、其他模块 scope 的未结操作、挂起 / 就绪原文、审批编号或异常详情；原有 `hostReport` 与旧 `status.text` 原样保留用于旧排查，不属于净化投影。`status` 另带 `hostSummary`（不含 `rootId`、`sessionId`、`authorizations`、`relay`、`installId`、`hostId`、能力内部事实和原件路径）。`delivery-composition` 子路径导出 `moduleProgressSummaryOf` / `hostSummaryFactsOf` / `workspaceModuleGroupsOf`；宿主实例 `readSummary({ moduleDir })` 只回净化摘要，失败只给笼统原因、不回退原始诊断或会话，`readWorkspaceGroups` 纯透传。`workspaceModuleGroupsOf` 用合成 Workspace/Session 标识离线演算了模块分组；**当前 Desktop 的原工作区列表没有模块父行插入点，真实工作区 C 界面仍未接、未做界面实跑验收**；不替换侧栏、不新增第三会话，也不拿统计页或摘要冒充 C。
-- **宿主诊断与受信入口**：默认入口仍然零授权、零受信端口、零 P4 命令：不授权、不挂受控事件组；P4 / 混合区在 `status` 里准确报 `unqualified`，受控 V2 动作被拒绝，设置、请求参数和环境变量都不能提供端口或权限。只有另行获准的隔离环境通过包的独立子路径 `dsh-slice-pipeline/delivery-composition` 的 `createTrustedDeliveryComposition(ctx, options)` 显式装配 `deliveryWorkspaces` / `deliveryRevert` / `deliveryMeasurement` 等受信端口，缺端口就拒绝并列出阻塞项；模拟平台仍固定 `mode: 'isolated-simulation'`、`realP4Enabled: false`、`realP4Allowed: false`，声明 `realP4Enabled: true` 会被拒绝且不会传给工具；受信端口只有 `connected` 的完整解析能力才进入工具上下文，缺 `openedOwners` / `emptyOpened` / 身份解析器、不受信来源或声明真实 P4 都零 P4 命令、`unqualified`，不降级为纯 Git。撤权走停止损失时同模块同代的已存授权绑定优先、不先等 P4，仍要本人确认、独立复核和停写请求，跨代或异模块的绑定不复用。模拟平台和隔离夹具的结果不是生产授权，不解锁真实 P4、日用环境或真实审批。真实 DSH 本人审批、真实模型和实际档位、真实宿主执行权限与持久权威仍未实测。根入口仍保持原 7 项导出，没有新增工具动作或参数。
-- **严格 P4 与混合项目逐区核验**：只在隔离受信入口的试验里对实际走 V2 / 显式 `team-v2` 的片生效；旧混合模块未选 V2 时 `slice-start` 仍走旧路，不写 `deliveryV2`、不迁移、零 P4 命令。不新增工具动作、参数或设置；纯 Git 模块原路不变，不因缺 P4 端口受阻。每个 P4 工作区先核可信绝对程序、获准只读范围、服务端 / 用户 / 客户端 / 字符集 / 映射、项目用 `verifyP4PendingCl` 预登记绑定的 pending CL（`preRegistered`，旧路裸 `cls.<区>.number` 不算）与文件归属；旧混合模块在显式 `decide deliveryMode:'team-v2'` 时可由受信 `deliveryWorkspaces.pendingChanges` 补登记绑定，再按新版本重核资格并走原本人审批（两步，候选不是用户传号；普通 `decide`、停用、重复启用不补登记也不读 P4，损坏绑定或带旧归属 `files` 的裸号拒绝）。Git 区与 P4 区分开取证，写进正式报告末尾「附：多工作区逐区证据」（`report` 返回同一份 `workspaces` 只读对象）。实际走 V2 时任一 P4 区缺资格就整块混合项目拒绝，Git 片也不放行、不降级为纯 Git；默认或他人 CL、映射变化、根外文件和读回失败都会拒绝，不回退 PATH、不猜空表、不创建或抢占 CL。恢复（`resume`）先向本人确认并在交权前异步重核；已 `released` 的交权不重复 `release`，最终生效前在锁内对同操作号、同封条、同片的挂起记录做同步同版重核（版本须为锁内刚核验的准确版本，并对计划 / 协议代次、原授权与撤权状态、工作区与 P4 绑定、逐区资格含 P4 View 映射与打开表摘要做基线比对），缺同步事实、版本漂移或资格失败就拒绝并保持挂起；`status` 与撤权不因 P4 资格读失败而不可用。真实 P4 沙箱、真实 Git+P4 混合主链和真实审批仍未现场验收；View 映射漂移拒绝与已让位 `suspended` 正常恢复只在离线假 P4 + 真实工具入口的定向探针里通过（8/8、7/7），不替代真实 P4 验收；P4 默认单写，同 CL 不并写，缺独立 client / CL / 真实写区 / 构建区证据时不承诺并行。
-- **严格逐件回退**：只对 V2 交付片生效，旧流程片和未走严格路径的既有 `revert` 行为不变。V2 片所在模块含 P4 / 混合工作区，或在受信入口装了逐件授权端口 `deliveryRevert` 时走严格逐件模式；缺 `deliveryRevert` 时严格 P4 / 混合回退拒绝（不影响旧 legacy 回退），端口不可调用时也拒绝、不退回普通回退，真实产品默认入口不启用真实 P4，只有隔离受信入口的试验里才真正放行。严格模式按件核对映射、归属与执行前后证据，遇到归属变化、撤权、超时或读回不确定立刻停下，不把 Slice 记为已退回，原状态、候选和检查保持原样；`slice.revertPartial` 和返回里记 `items[]`（`state: 'processed' | 'pending' | 'unknown'`、`outcome`、`reason`、`commandSent`、`local`、`before`/`after` 证据）、`stop: { kind: 'revoked' | 'changed' | 'timeout' | 'unknown', reason, at }`、`journalPath`（`<moduleDir>/<sliceId>/<sliceId>-revert-journal.json`）与恢复材料；超时停在当前项记 `unknown`（`commandSent` 可能为 false），后续项 `pending`，归属漂移当前项 `pending` 且 `commandSent: false`，`status` 的「退回没有做完」提示自动出现。逐件档案 `<sliceId>-revert-journal.json` 还参与只读判定（`absent` / `conflict` / `unsettled` / `closed` / `clean-cancel`）：`unsettled` 或 `conflict` 会挡本片及直接依赖的自动跳过和推进入口，`status` 只答不回写、不消费跳过，并给出只读摘要 `revertJournalBlocked`（仅状态与计数，无路径或原文）；`slice-start preview` 与 `delivery-attempt` 的 `receive` / `cancel` / `reconcile` 不挡；`close` / `replan` 经工具入口在 blocking 时拒绝；`closed`（终态匹配）、`clean-cancel`（仅取消专用阶段且未写未发、各项保持初态、同请求号）和 `absent` 不挡，有效干净取消后同代后续新检查从头预检；旧版逐件档案缺 `requestId` / `planGeneration` / `patchSha256` 的档案按冲突拒绝，不迁移、不补字段。返回提示不要重放（`ok:false`、`needsUser:true`、`strict:true`），再次调用从 journal 续办：已处理项只重核、不重发命令，待处理 / 未知项按现状续办，未知核实不清就保持未知，全部核实完成才写 `reverted` 并清掉 `revertPartial`。仅用 `offline-simulated` 的离线假 P4、模拟受信端口、内存端口和临时 Git 快照验证过，真实 P4 / 宿主授权 / 写区门 / 混合联调 / 桌面 / 模型 / 部署未现场验收；未结回退档案存在时，`close` 拒绝清理、`replan` 拒绝搬档，快照和旧目录材料都保留；清快照在目录锁内复核档案并先改名隔离再删，重排也在同一把目录锁内完成搬档与失败恢复。受控提交（`submitted`）也只在隔离受信入口按同版已提交证明逐片判定：同一 client / user 的 CL 确为 `submitted`（`pending` 不算）、冻结检查归属的每个文件列在该 CL 自己的 `Files` 里、映射不重叠且与预登记 / 冻结检查 CL 同号、空 opened 须显式证明；它不证明版本内容。只有带自己开工授予 / 执行根的片可写，批里合格片照写、被拒片逐片给原因并留住引用，锁内撤权整批 `rejected` 零写；旧两代仍按原只读核对与提示，不套用严格证明；退回未结 / 冲突的片逐片拒提交。
-- **动态排期、挂起与单写整合**（上一批已交付）：`schedule` 只对未开工片预览/确认插入、追加、移动、改依赖，改计划不换计划代次；`suspend` / `resume` 的插队片必须用事先登记的非主区独立 Git 工作区，停写未证实不放行，迟到件只作历史；分路整合由未参与分路写入的独立整合者在预登记独立区按共同基准单写合并，新候选重新冻结并重新整片强审。详见 `docs/module/actions.md` 与 `docs/module/lead-guide.md` 6.8；真实宿主停写观察、跨进程竞争和真实模型现场仍未验收。
+- **外部 CLI 的会话归属**：外部派发编号与收件凭据绑定发起该次派发的会话（`slice-start` / `review-render` / `review-verify` 的调用者）。`external_agent_run` 与收件动作须由同一签发会话完成；技术根 `slice-start` 签发的首派外部 Designer 留在技术根同会话运行和收件（`design-ingest`），不能交执行 Lead 跨会话运行；执行 Lead `review-render` 签发的外部 Reviewer 派发留在该执行 Lead 同一会话。换会话要重新派发，现有凭据核验会拒绝其他会话。
+- **退回**：普通原生 `revert` 由技术根按用户原话、最后一次检查留下的快照/patch 与前后冲突保护执行，不使用也不需要 `host-operation` 的 `rollback` 独立授权（旧受控遗留，不是普通退回的前提或有效授权）。
+- **角色边界**：二级团队不调用 `slice_module`。执行 Lead 不调用 `host-operation`，不发起本人操作或审批，不 `init` / `decide` / `outline-*` / `skip` / `unskip` / `upgrade` / `schedule` / `suspend` / `resume` / `slice-start` / `design-confirm` / `scope-add` / `resolve` / `review-recover` / `accept` / `submitted` / `revert` / `replan` / `close` / `abandon` / `delivery-attempt`；旧片 `review-verify` 的 `verdicts` 也不能代技术根提交。开工确认绑定真实成员 ID 与当前根，跨片、跨模块、换计划代次、版本回退或成员不再是直属可续聊成员时失效（`NATIVE_BINDING_*` / `NATIVE_EXECUTOR_REQUIRED`）。
+- **历史与限制**：普通历史模块仍可用；正式旧双根 / `deliveryV2` 记录、损坏标记和已激活旧授权只保留并只读提示（非读动作返回 `LEGACY_V2_NOT_TAKEN_OVER`），不自动接管、迁移或清除；根可对旧授权发起 `host-operation` 的 `revoke` 止损，撤销后普通模块恢复可用；没有 `native-executor` 配对的残留开工确认不会自动清理、不生效，但同范围重新发起 `start-confirmation` 会返回 `NATIVE_ORPHAN_START_HOLD`，须本人经 `host-operation` 的 `revoke` 明确解除后再发起；旧双根如何操作不再提供；物理挂起/让位只属于旧受控 V2 流程，普通入口会直接拒绝。普通入口不提供插队并写；真实桌面、真人点击审批、真实模型、真实 P4 / 混合主链和部署仍未现场验收。
+- **并行与中断**：正式任务书、任务编号与 `resultPath`/`implPath`、`receipt` 只给单个汇总 Tasker；并行的其他 Tasker 只按文件范围分工，不占同一任务号、不写同一 `resultPath`，全部停写后由汇总 Tasker 交回一份交付。执行 Lead 续聊中断时先核对成员是否仍直属可续聊、实际停写与用户改动；`inactive` 可 `send_message` 续聊，确实失效才由根 `revoke` 旧绑定后用同一 `sliceId` + 新 `executorName` 重新 `start-confirmation` 重授，不盲目重派。
+- **受信子路径的纯计算导出**：`delivery-composition` 公开子路径保留 `createTrustedDeliveryComposition`、`moduleProgressSummaryOf`、`hostSummaryFactsOf` 及 7 个纯计算/预检再导出（`baselineTreeDigestOf`、`branchChangesDigestOf`、`authorizationDigestOf`、`parallelWorkersOf`、`readOnlyExecutionOf`、`possibleWriterOf`、`takeoverOf`），只作兼容/预检，不是授权、停写或接管证明；工作区模块分组函数、`integrateBranchDeliveries`、`createDeliveryIntegrationEvidence` 不再由该子路径导出。
 
 ## 迁移到新机器
 
@@ -207,6 +215,8 @@ dsh-slice-pipeline/
 │  ├─ slice-metrics/        # 开发统计：只读查询路由、归属核对、新片过程证据异步收集与存储、统计计算
 │  └─ slice-module/         # 模块工具本体
 │     ├─ tool.js            #   slice_module 工具定义、动作表和参数校验
+│     ├─ native-access.js  #   执行 Lead 绑定：真实根、直属可续聊成员校验
+│     ├─ native-exec.js    #   执行 Lead 动作边界与根保留动作
 │     ├─ module-actions.js  #   init / status / decide / outline-ingest / outline-approve
 │     ├─ slice-actions.js   #   slice-start / design-ingest / design-confirm / scope-add / check / report / accept
 │     ├─ workflow.js        #   流程模式、跳过规则和设计推理档位（纯策略，不读写状态）
@@ -217,11 +227,12 @@ dsh-slice-pipeline/
 │     ├─ convergence.js     #   根因归组、阻塞判定与按模式的修复预算策略
 │     ├─ observations.js    #   结构化观察值、冻结断言与修前修后比较
 │     ├─ arbitration.js     #   Designer 技术裁决的派发、收件与核对
-│     ├─ delivery-*.js      #   交付协议 V2：受信宿主、双根、隔离写区、挂起、排期、整合与只读摘要
-│     ├─ delivery-p4.js     #   严格 P4 身份与预登记 pending CL 核验（仅隔离受信入口）
+│     ├─ delivery-*.js      #   旧受控交付协议与安全恢复（只读历史 / 隔离构造器契约；普通入口不装配相关部件）
+│     ├─ live-*.js         #   普通安装 live 宿主：本人见证、排期/回退安全、写区与原件保护、P4 只读诊断
+│     ├─ delivery-p4.js     #   严格 P4 身份与预登记 pending CL 核验（live 产品与隔离模拟分开）
 │     ├─ delivery-workspaces.js # Git / P4 逐区资格与可追溯证据
 │     ├─ delivery-revert.js #   严格逐件回退、中断保留与续办（仅隔离受信入口）
-│     ├─ delivery-progress.js # 只读模块进度摘要与工作区分组合成
+│     ├─ delivery-progress.js # 只读模块进度摘要与净化宿主摘要
 │     ├─ store.js           #   module.json 读写（带版本号、先写临时文件再改名）
 │     ├─ module-doc.js      #   生成给人看的 module.md
 │     ├─ ids.js             #   S / D 编号规则和已用编号
@@ -271,6 +282,7 @@ Designer 与 Reviewer 各自选择本机 CLI，互不影响：
 - 模型与推理档位要分别等 ACP 回执确认确实应用后才发任务；回执缺字段、模型漂移或档位不一致都在发任务前直接失败。空模型和空档位不改配置，按会话原生值执行。
 - 进度 tab、任务视图和历史列表按事件里记录的实际 CLI 标出 Claude 或 AntiGravity；无法识别时显示“外部 Agent”，不再默认写成 Claude。
 - 结果是 JSON 对象并再用调用方 schema 校验（host 侧 `ajv`）；失败只报错，不会改走另一个 CLI，也不会退回 DSH 子智能体。
+- 外部派发与收件归签发会话：派发编号、参数与收件凭据绑定调用派发动作的那个会话（`slice-start` / `review-render` / `review-verify`）；`external_agent_run` 与对应收件动作须在同一会话完成，换会话或把技术根签发的首派外部 Designer 交给执行 Lead 跨会话运行都会被现有核验拒绝（见 `docs/module/lead-guide.md` 6.7、8.1）。
 
 ## 版本要点
 
