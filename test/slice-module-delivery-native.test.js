@@ -25,6 +25,9 @@ import {
   isTeamDelivery, markFormalBuiltin, v2DispatchAccounted
 } from '../lib/slice-module/delivery-contract.js'
 import { receivedOriginalOf, recordExternalExecution } from '../lib/slice-module/delivery-attempt.js'
+import {
+  createFileWriterRegistry, createGitWriterGate, createHostWriterObserver
+} from '../lib/slice-module/delivery-git-writer.js'
 import { installDeliveryPilotHost, installExternalDeliveryPilot } from '../lib/slice-module/delivery-host.js'
 import { readModule } from '../lib/slice-module/store.js'
 import { recordDispatchWatch, taskBookFingerprintOf } from '../lib/slice-module/taskbook.js'
@@ -179,6 +182,14 @@ function fakeHostContext() {
 /** The tool the Lead calls, built by the existing factory with the adapter's returned options. */
 function makeTool(toolOptions, extra = {}) {
   const board = fakeAgentTeams()
+  const hostOptions = { ...toolOptions, ...extra }
+  // Only a fixture that really installed the product write-area authority gets a host view for it. The
+  // tool reads the shared authority and its host facts from that view, exactly as the trusted host
+  // hands them over; a tool built without the authority has none.
+  const host = hostOptions.deliveryWriterGate !== undefined
+    && typeof hostOptions.deliveryWriterGateFactsOf === 'function'
+    ? { toolOptions: hostOptions }
+    : null
   return toCanonicalDefinition(createSliceModuleTool({
     pluginRoot: PLUGIN_ROOT,
     getConfig: () => ({ ...FULL_CONFIG, budget: { ...DEFAULT_BUDGET } }),
@@ -187,6 +198,7 @@ function makeTool(toolOptions, extra = {}) {
     getSubagents: () => fakeSubagents(),
     now: () => new Date().toISOString(),
     deliveryGuidance: deliveryGuidanceFixture(),
+    ...(host === null ? {} : { getDeliveryHost: () => host }),
     ...toolOptions,
     ...extra
   }).definition)
@@ -195,6 +207,83 @@ function makeTool(toolOptions, extra = {}) {
 /** The same Lead tool over the installed pilot options, with a host scheduler attached. */
 function scheduledTool(world, fake) {
   return makeTool(world.installed.toolOptions, { getSchedule: () => fake.schedule })
+}
+
+/** The installation identity and the one trial grant of the fixture's controlled writer scenario. */
+const TRIAL_INSTALLATION = { installId: 'install-native-trial', hostId: 'host-native-trial' }
+const TRIAL_GRANT = { id: 'native-trial-grant', kind: 'slice-window', quote: '开始做这一片' }
+/** One already-exited trial process: the host marks it exited, so no process is ever probed. */
+const TRIAL_PROCESS = { id: 'trial-tasker', pid: 4242, role: 'tasker', exited: true }
+
+/**
+ * The product write-area authority of the isolated fixture, over a real temp-file registry.
+ *
+ * The gate and the observer are the product ones. Only the host facts are controlled trial facts:
+ * the caller is the one lead session with a completed table whose one process is already marked
+ * exited (no process is ever probed or signalled), every operation is already ended and cannot be
+ * resumed, the trial's write set is
+ * complete and bounded, and the one trial grant is valid. A missing or different fact therefore
+ * leaves the product gate without proof, which is exactly what the refusal cases rely on.
+ * @param registryDir - the empty temp directory this trial installation's registry lives in
+ * @returns `{ gate, registryDir, factsOf }`: the product gate and the host facts handed to it
+ */
+function trialWriterAuthority(registryDir) {
+  const installation = { ...TRIAL_INSTALLATION }
+  const executionIdOf = (selector = {}) => {
+    const explicit = typeof selector?.executionId === 'string' ? selector.executionId.trim() : ''
+    if (explicit !== '') return explicit
+    const own = typeof selector?.actor?.sessionId === 'string' && selector.actor.sessionId.trim() !== ''
+      ? selector.actor.sessionId.trim()
+      : (typeof selector?.sessionId === 'string' ? selector.sessionId.trim() : '')
+    return `exec:${own || 'lead-1'}`
+  }
+  const registry = createFileWriterRegistry({
+    dir: registryDir,
+    authority: { installId: installation.installId, hostId: installation.hostId }
+  })
+  const observe = createHostWriterObserver({
+    hostId: installation.hostId,
+    installId: installation.installId,
+    processesOf: (selector) => ({
+      complete: true, executionId: executionIdOf(selector), items: [{ ...TRIAL_PROCESS }],
+      canStart: false, canReactivate: false
+    }),
+    permission: (facts) => ({ valid: facts?.authorization?.id === TRIAL_GRANT.id }),
+    coverage: () => ({
+      complete: true, writeConstrained: true, uncovered: [], outputRoots: [], cacheRoots: [], tempRoots: []
+    }),
+    stop: () => ({ delivered: true }),
+    operationOf: (selector) => ({
+      executionId: executionIdOf(selector), complete: true, state: 'ended', pending: [], canResume: false
+    })
+  })
+  return {
+    registryDir,
+    gate: createGitWriterGate({ registry, observe }),
+    factsOf: async () => ({
+      installation: { ...installation },
+      authorization: { ...TRIAL_GRANT }
+    })
+  }
+}
+
+/**
+ * Put one trial write-evidence answer in the envelope of the same trial host that answers the gate.
+ *
+ * The shared isolated-fixture helper labels its output as a generic fixture while the product
+ * observer always answers as its host. In this fixture both are the one controlled trial host, so a
+ * recorded boundary and the later stop evidence carry the same source and hostId. This is still
+ * trial observation, not a real DSH host.
+ * @param evidence - one write-evidence function from the isolated fixture helper
+ * @returns the same observation, with the trial host's source and hostId
+ */
+function trialHostEvidenceOf(evidence) {
+  return async (request) => {
+    const observed = await evidence(request)
+    if (observed === null || typeof observed !== 'object') return observed
+    const { fixtureId: _fixtureId, ...rest } = observed
+    return { ...rest, source: 'host', hostId: TRIAL_INSTALLATION.hostId }
+  }
 }
 
 /** One fresh repository and one explicitly installed pilot adapter over a module directory. */
@@ -215,10 +304,19 @@ async function pilotBase(t) {
     getModelSelection: () => ({ allowedRoutes: () => [BUILTIN_ROUTE] }),
     route: builtinRoute(),
     authorization: fakeAuthorization(),
-    writerEvidence: writerEvidenceWith(defaultStopEvidenceOf),
+    writerEvidence: trialHostEvidenceOf(writerEvidenceWith(defaultStopEvidenceOf)),
     logger: { warn() {} }
   })
-  return { root, repo, moduleDir, ctx, installed, tool: makeTool(installed.toolOptions) }
+  // The product write-area authority, backed by a real temp-file registry and the trial host facts
+  // below. Every decision (contention refusal, missing proof, occupation and release) is the product
+  // gate's own; the host answers only from this isolated scenario and never probes a process.
+  const writerAuthority = trialWriterAuthority(join(root, 'writer-registry'))
+  await mkdir(writerAuthority.registryDir, { recursive: true })
+  Object.assign(installed.toolOptions, {
+    deliveryWriterGate: writerAuthority.gate,
+    deliveryWriterGateFactsOf: writerAuthority.factsOf
+  })
+  return { root, repo, moduleDir, ctx, installed, writerAuthority, tool: makeTool(installed.toolOptions) }
 }
 
 /**
@@ -1385,7 +1483,11 @@ test('正式开工后换工具实例：只读已收记录，没有授权不写�
   // record, but only that one: the stray old-path file is refused.
   const recovered = makeTool({
     deliveryAuthorization: fakeAuthorization(),
-    deliveryWriteEvidence: defaultStopEvidenceOf
+    deliveryWriteEvidence: trialHostEvidenceOf(defaultStopEvidenceOf),
+    // A fresh instance still shares the installation's product write-area authority; the trusted host
+    // hands it the same gate and trial facts without the pilot adapter or its route seams.
+    deliveryWriterGate: world.writerAuthority.gate,
+    deliveryWriterGateFactsOf: world.writerAuthority.factsOf
   })
   const stray = await refusalOf(recovered.execute({
     action: 'check', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: oldDefault
@@ -1445,11 +1547,11 @@ test('同段轮两个不同任务：显式原件能解释，没有唯一身份�
   // of A01 is still interpreted as that branch's delivery while A02 stays reserved history.
   const releasedTool = makeTool({
     ...world.installed.toolOptions,
-    deliveryWriteEvidence: writerEvidenceWith((request) => stopCheckObservationOf(request, {
+    deliveryWriteEvidence: trialHostEvidenceOf(writerEvidenceWith((request) => stopCheckObservationOf(request, {
       stateOf: (writer) => (writer.kind === 'attempt' && writer.attemptId === a02.attemptId
         ? 'not-started'
         : 'released')
-    }))
+    }))),
   })
   const checked = await releasedTool.execute({
     action: 'check', moduleDir: world.moduleDir, sliceId: SLICE, resultPath: a01.artifactPath

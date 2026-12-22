@@ -35,5 +35,11 @@
   {"anchor": "跳过不等于通过", "files": ["module/actions.md", "module/lead-guide.md"]},
   {"anchor": "C 的大纲也可以跳", "files": ["module/lead-guide.md"]},
   {"anchor": "按模式无需大纲", "files": ["module/lead-guide.md"]},
-  {"anchor": "默认写完整版", "files": ["module/lead-guide.md"]}
+  {"anchor": "默认写完整版", "files": ["module/lead-guide.md"]},
+  {"anchor": "start-confirmation", "files": ["module/lead-guide.md", "module/actions.md", "INDEX.md"]},
+  {"anchor": "executorName", "files": ["module/lead-guide.md", "module/actions.md", "INDEX.md"]},
+  {"anchor": "第一次签发交接", "files": ["module/lead-guide.md", "module/actions.md", "INDEX.md"]},
+  {"anchor": "不调用 `slice_module`", "files": ["module/lead-guide.md", "INDEX.md"]},
+  {"anchor": "单个汇总 Tasker", "files": ["module/lead-guide.md", "module/actions.md", "INDEX.md", "shared/agent-dispatch.md"]},
+  {"anchor": "LEGACY_V2_NOT_TAKEN_OVER", "files": ["module/lead-guide.md", "module/actions.md", "INDEX.md"]}
 ]

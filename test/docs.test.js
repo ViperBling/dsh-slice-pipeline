@@ -5,6 +5,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_PLAIN_WORDS, SKILL_MODULES } from '../lib/config.js'
 import { ACTION_NAMES } from '../lib/slice-module/tool.js'
+import { NATIVE_EXECUTOR_ALLOWED_ACTIONS } from '../lib/slice-module/native-exec.js'
+import { LEAD_OPERATIONS } from '../lib/slice-module/delivery-consent.js'
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const DOCS_ROOT = path.join(ROOT, 'docs/')
@@ -161,6 +163,93 @@ test('plain-word check really catches the bad examples', () => {
   assert.deepEqual(findPlainWords('正文安全，`门禁` 和 `findings` 是行内代码。'), [])
   assert.deepEqual(findPlainWords('```\n门禁 findings\n```\n正文安全。'), [])
   assert.deepEqual(findPlainWords('- 禁用词：门禁、findings\n正文安全。'), [])
+})
+
+// --- retired dual-root wording -------------------------------------------
+
+// The ordinary entry is one session tree: the technical root names a direct, continuable execution
+// Lead with `start-confirmation` + `executorName`. The old dual-root creation, pairing, cross-root
+// relay, upgrade, team-v2 switch, private isolation write area and branch integration are gone, so
+// user docs must not keep advertising them. Only a short legacy note about old records staying
+// read-only ("旧双根记录") is allowed.
+const RETIRED_MECHANISM_WORDS = [
+  'team-v2', 'deliveryMode', 'p4PreRegister', 'taskGuidance', 'rootRelay', 'relaySources',
+  'workspaceModuleGroupsOf', '私有隔离', '隔离写区', '分支合并', '创建并配对', '配对执行根',
+  '升级为技术根', '升级技术根', '跨根', '建根', '执行根'
+]
+
+/** Lines of `text` that still advertise a retired dual-root mechanism. */
+function retiredMechanismHits(text) {
+  const hits = []
+  String(text).split('\n').forEach((line, index) => {
+    for (const word of RETIRED_MECHANISM_WORDS) if (line.includes(word)) hits.push({ line: index + 1, word })
+    if (/(?<!旧)双根/.test(line)) hits.push({ line: index + 1, word: '双根（只允许说明旧双根记录）' })
+    if (/leadOperation[^。\n]{0,24}upgrade/.test(line)) hits.push({ line: index + 1, word: 'leadOperation upgrade' })
+  })
+  return hits
+}
+
+test('retired dual-root mechanisms are not advertised in user docs or injection', () => {
+  for (const rel of [...TEXT_FILES, 'lib/inject.js']) {
+    const hits = retiredMechanismHits(readText(rel))
+    assert.deepEqual(hits.map((hit) => `${rel}:${hit.line} ${hit.word}`), [], `${rel} still advertises a retired mechanism`)
+  }
+})
+
+test('native team guide matches the executor boundary and lead operations', () => {
+  const guide = readDoc('module/lead-guide.md')
+  const start = guide.indexOf('### 6.7 ')
+  const end = guide.indexOf('### 6.8 ')
+  assert.ok(start > 0 && end > start, 'lead-guide must keep sections 6.7 and 6.8')
+  const section = guide.slice(start, end)
+  // The allow-list in native-exec.js and the tool's action table are the source of truth: every
+  // allowed executor action and every root-reserved action has to be named in the native team guide.
+  const reserved = ACTION_NAMES.filter((action) => !NATIVE_EXECUTOR_ALLOWED_ACTIONS.includes(action))
+  for (const action of NATIVE_EXECUTOR_ALLOWED_ACTIONS) {
+    assert.ok(section.includes('`' + action + '`'), `lead-guide 6.7 misses allowed action ${action}`)
+  }
+  for (const action of reserved) {
+    assert.ok(section.includes(action), `lead-guide 6.7 misses root-reserved action ${action}`)
+  }
+  for (const needle of [
+    'taskBookPath', 'sha12', 'dispatchMessage', 'dispatchHint', '第一次签发交接',
+    'resultPath', 'receipt', '完整路径'
+  ]) {
+    assert.ok(section.includes(needle), `lead-guide 6.7 misses ${needle}`)
+  }
+  // The retired dual-root upgrade operation must not come back into the human-operation table.
+  assert.deepEqual([...LEAD_OPERATIONS], ['start-confirmation', 'revoke', 'rollback', 'design-confirmation', 'acceptance'])
+})
+
+test('native dual-Lead mode spawns the executor before slicing for the outline and reuses it', () => {
+  const guide = readDoc('module/lead-guide.md')
+  const section = guide.slice(guide.indexOf('### 6.7 '), guide.indexOf('### 6.8 '))
+  for (const needle of [
+    '使用双 Lead', 'roles.task', 'reasoningEfforts.task', '切片前', '只读勘察', '重复起草',
+    '优先复用', '汇总 Tasker', '不占这份任务号', '续聊中断与重新授权', 'userOwned', '重新授权'
+  ]) {
+    assert.ok(section.includes(needle), `lead-guide 6.7 misses ${needle}`)
+  }
+  for (const rel of ['README.md', 'docs/INDEX.md', 'skills/slice-module/SKILL.md']) {
+    const text = readText(rel)
+    for (const needle of ['使用双 Lead', '切片前', '重复起草']) {
+      assert.ok(text.includes(needle), `${rel} misses ${needle}`)
+    }
+  }
+  // The restored pure computation re-exports stay documented as compatibility helpers, not authority.
+  assert.ok(guide.includes('delivery-composition'))
+  assert.ok(guide.includes('baselineTreeDigestOf'))
+  assert.ok(guide.includes('takeoverOf'))
+})
+
+test('retired-mechanism check catches the bad examples', () => {
+  assert.deepEqual(retiredMechanismHits('旧双根记录只读提示，不接管。'), [])
+  assert.deepEqual(retiredMechanismHits('普通入口不需要 team-v2。').map((hit) => hit.word), ['team-v2'])
+  assert.deepEqual(
+    retiredMechanismHits("先 leadOperation: 'upgrade' 再建根。").map((hit) => hit.word).sort(),
+    ['leadOperation upgrade', '建根'].sort()
+  )
+  assert.deepEqual(retiredMechanismHits('普通入口直接 host-operation 的 start-confirmation。'), [])
 })
 
 // --- Mermaid check --------------------------------------------------------

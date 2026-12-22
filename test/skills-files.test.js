@@ -119,6 +119,18 @@ test('real plugin: three skills, module blocks within budget', async () => {
   }
 })
 
+test('slice-module skill carries the native team call chain and its boundaries', () => {
+  const body = parseFrontmatter(readSkill('slice-module')).body
+  for (const needle of [
+    'start-confirmation', 'executorName', '第一次签发交接', '执行 Lead',
+    '不调用 `slice_module`', 'resultPath', 'receipt', 'design-confirm', 'accept',
+    '旧双根', '只读提示'
+  ]) {
+    assert.ok(body.includes(needle), `slice-module SKILL must mention ${needle}`)
+  }
+  assert.ok(body.includes('6.7'), 'slice-module SKILL must point at the native team guide')
+})
+
 const read = (rel) => readFileSync(join(ROOT, rel), 'utf8')
 
 test('README and INDEX describe the module tool and package layout', () => {
