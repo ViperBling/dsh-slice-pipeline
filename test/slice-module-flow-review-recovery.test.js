@@ -491,7 +491,9 @@ async function setupP4ReviewWorld(t) {
     p4: p4.override,
     now: () => '2026-02-03T04:05:06.000Z'
   }).definition)
-  const moduleDir = join(root, 'module')
+  // The module lives in the project-local `<repo>/AIOut/<name>` shape, so the report's isolation
+  // re-check has a real product rule to prove and reads the opened table (`p4 opened`) for it.
+  const moduleDir = join(repo, 'AIOut', 'p4review')
   const initialized = await tool.execute(initParams(moduleDir, repo, {
     workspaces: [{ name: 'main', vcs: 'p4', root: repo, build: [], tests: [] }]
   }), EXEC)
@@ -631,9 +633,7 @@ test('P4 review and report artifacts stay separate from complete machine evidenc
   }, EXEC)
   assert.equal(secondIngested.ok, true, secondIngested.text ?? secondIngested.reason)
 
-  const offline = await world.p4.read()
-  delete offline.changes['100']
-  await world.p4.write(offline)
+  const callsBeforeReports = (await world.p4.read()).calls?.length ?? 0
   const wrapper = join(world.root, 'report-gate.mjs')
   const marker = join(world.root, 'report-gate-started')
   const release = join(world.root, 'report-gate-release')
@@ -642,7 +642,7 @@ test('P4 review and report artifacts stay separate from complete machine evidenc
     "import { existsSync, writeFileSync } from 'node:fs'",
     "import { setTimeout as delay } from 'node:timers/promises'",
     'const [script, marker, release, ...args] = process.argv.slice(2)',
-    "if (args.includes('change') && args.includes('-o')) {",
+    "if (args.includes('opened')) {",
     '  writeFileSync(marker, String(process.pid))',
     '  while (!existsSync(release)) await delay(10)',
     '}',
@@ -691,6 +691,16 @@ test('P4 review and report artifacts stay separate from complete machine evidenc
   assert.ok(reportText.includes(`机器 patch 指纹：${secondRecord.patchSha256}`), reportText)
   assert.ok(reportText.includes(`人审 patch 指纹：${reported.humanPatch.sha256}`), reportText)
   assert.equal(reportText.includes('Assets/Foo.cs.meta'), false, reportText)
+  // The ordinary native P4 report neither creates nor reads a module CL: it only reads `p4 opened` for
+  // the tree/isolation re-check and never calls `p4 change` (-i or -o).
+  assert.equal(reported.moduleCl, null)
+  assert.equal(reportText.includes('模块 CL'), false, reportText)
+  const reportState = await world.p4.read()
+  const reportCalls = (reportState.calls ?? []).slice(callsBeforeReports)
+  assert.equal(reportCalls.some((call) => call.includes('opened')), true, JSON.stringify(reportCalls))
+  assert.equal(reportCalls.some((call) => call.includes('change')), false, JSON.stringify(reportCalls))
+  const afterReportModule = await readModule(world.moduleDir)
+  assert.equal('cls' in afterReportModule, false)
   assert.deepEqual(await readFile(firstRecord.patchPath), firstMachineBytes)
   assert.deepEqual(await readFile(secondRecord.patchPath), secondMachineBytes)
 })

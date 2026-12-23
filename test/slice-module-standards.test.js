@@ -2754,3 +2754,77 @@ test('an old-shape file profile without the domain field still classifies by its
   assert.deepEqual(ruleSet.warnings, ['侧重文件缺失：engine-runtime'])
   assert.deepEqual(ruleSet.domains, ['runtime'])
 })
+
+test('the built-in books ask the child to send its final receipt to the direct parent first; external books stay without that rule', () => {
+  const designBook = { module: MODULE, slice: SLICE, pluginRoot: ROOT, sliceDir: '/module/S01', codeExtensions: [] }
+  const taskerBook = {
+    module: MODULE,
+    slice: SLICE,
+    moduleDir: '/module',
+    sliceDir: '/module/S01',
+    implTaskId: 'T1',
+    addedDecisions: [],
+    userQuote: '按设计做',
+    asOf: '2026-02-03',
+    resultPath: '/module/S01/results/S01-impl.json',
+    moduleCl: null,
+    codeExtensions: [],
+    pluginRoot: PLUGIN_ROOT
+  }
+  const fixBook = {
+    ...taskerBook,
+    fixTaskId: 'T1',
+    round: 2,
+    issuesPath: '/module/S01/S01-R1-issues.json',
+    issues: [],
+    implTaskBookPath: '/module/S01/tasks/S01-impl.md',
+    resultPath: '/module/S01/tasks/S01-R2-result.json',
+    scope: SLICE.scope
+  }
+  const noticeParts = [
+    '完成交付、返回最终回执之前',
+    '`list_agents`',
+    '找到直接父级（派发你的 Lead）',
+    '`send_message`',
+    '把最终回执原文发给它',
+    '然后才返回最终回执'
+  ]
+  // The five built-in books: the standard Designer book (legacy and B), the Tasker, Reviewer and Fix
+  // books, and the mode-aware Designer book (A2, C and auto).
+  const builtIns = [
+    ['designer standard', designerPrompt({ ...designBook, designTaskId: 'T1' })],
+    ['designer B', designerPrompt({ ...designBook, designTaskId: 'T1', workflowMode: 'B' })],
+    ['designer A2', designerPrompt({ ...designBook, designTaskId: 'T1', workflowMode: 'A2' })],
+    ['designer C', designerPrompt({ ...designBook, designTaskId: 'T1', workflowMode: 'C' })],
+    ['designer auto', designerPrompt({ ...designBook, designTaskId: 'T1', workflowMode: 'auto' })],
+    ['tasker', taskerPrompt(taskerBook)],
+    ['reviewer', reviewerPrompt(REVIEW_BOOK)],
+    ['fix', fixPrompt(fixBook)]
+  ]
+  for (const [label, text] of builtIns) {
+    for (const part of noticeParts) assert.ok(text.includes(part), `${label}: missing "${part}"`)
+    assert.equal(text.split('把最终回执原文发给它').length - 1, 1, `${label}: the parent notice must appear once`)
+    assert.equal(text.split('完成交付、返回最终回执之前').length - 1, 1, `${label}: the parent notice must appear once`)
+  }
+  // The Reviewer keeps its original no-mid-way-message rule beside the new final-receipt notice.
+  for (const [label, text] of [
+    ['reviewer', reviewerPrompt(REVIEW_BOOK)],
+    ['external reviewer', externalReviewerPrompt(REVIEW_BOOK)]
+  ]) {
+    assert.ok(text.includes('审查没走完之前不发中途消息'), `${label}: no-mid-message rule missing`)
+  }
+  // External books never carry the built-in parent wake-up rule: the standard Designer book (legacy and B),
+  // the mode-aware Designer book (A2, C and auto), and the external Reviewer book.
+  const externals = [
+    ['external designer standard', externalDesignerPrompt(designBook)],
+    ['external designer B', externalDesignerPrompt({ ...designBook, workflowMode: 'B' })],
+    ['external designer A2', externalDesignerPrompt({ ...designBook, workflowMode: 'A2' })],
+    ['external designer C', externalDesignerPrompt({ ...designBook, workflowMode: 'C' })],
+    ['external designer auto', externalDesignerPrompt({ ...designBook, workflowMode: 'auto' })],
+    ['external reviewer', externalReviewerPrompt(REVIEW_BOOK)]
+  ]
+  for (const [label, text] of externals) {
+    for (const part of noticeParts) assert.equal(text.includes(part), false, `${label}: external book must not contain "${part}"`)
+    assert.equal(/`send_message`[^\n]*最终回执/.test(text), false, `${label}: external book must not ask for a send_message receipt`)
+  }
+})

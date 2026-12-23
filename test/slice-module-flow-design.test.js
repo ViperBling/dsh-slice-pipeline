@@ -1418,19 +1418,24 @@ test('a named file that stayed out of the snapshot is refused before anything mo
   const p4After = await readModule(p4ModuleDir)
   assert.equal(p4After.revision, p4Before.revision)
   assert.equal(p4After.cls ?? null, null)
-  // With the content that could not be snapshotted gone, the same confirmation goes through and creates
-  // exactly one changelist - the pre-check above must not have spent that privilege.
+  // With the content that could not be snapshotted gone, the same confirmation goes through and succeeds.
+  // The ordinary native P4 path no longer creates or records a module changelist: neither the failed
+  // pre-check nor the successful retry sends `change -i`, writes `changes`, or records `cls`.
   await rm(join(p4Root, 'nested'), { recursive: true, force: true })
   const p4Confirmed = await p4Tool.execute({
     action: 'design-confirm', moduleDir: p4ModuleDir, sliceId, userQuote: '按设计做'
   }, EXEC)
   assert.equal(p4Confirmed.ok, true, p4Confirmed.text ?? p4Confirmed.reason)
-  const created = await p4.read()
-  assert.deepEqual(Object.keys(created.changes ?? {}), ['100'])
-  assert.equal((await readModule(p4ModuleDir)).cls.main.number, 100)
-  // The create request does happen on the retry, which is what makes the "no create request above"
-  // assertion mean something instead of holding for every call.
-  assert.equal(created.calls.some((call) => call.includes('-i')), true, JSON.stringify(created.calls))
+  const afterConfirm = await p4.read()
+  assert.equal(afterConfirm.changes ?? null, null)
+  assert.equal(afterConfirm.calls.some((call) => call.includes('-i')), false, JSON.stringify(afterConfirm.calls))
+  const p4ConfirmedModule = await readModule(p4ModuleDir)
+  assert.equal(p4ConfirmedModule.cls ?? null, null)
+  assert.equal(p4ConfirmedModule.slices[0].status, 'implementing')
+  assert.ok(p4Confirmed.text.includes(
+    'P4：不要求固定 CL；Tasker 只需把改动文件 check out 到 P4（已在旧 CL 的直接改，不迁移；新文件加入同一旧 CL 或 default）。'
+  ), p4Confirmed.text)
+  assert.equal(p4Confirmed.text.includes('模块 CL'), false, p4Confirmed.text)
 })
 
 test('a snapshot takes the mode from the disk when core.filemode is on, and the restore tree keeps the base mode', async (t) => {

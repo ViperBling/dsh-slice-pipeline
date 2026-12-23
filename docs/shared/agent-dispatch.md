@@ -23,7 +23,7 @@
 
 1. **派发类动作返回任务书**：`slice-start`、`design-confirm`、`review-render` 返回 `taskBookPath`（任务书文件）、`sha12`（任务书正文 SHA-256 的前 12 位，用来确认子智能体读到的是同一份）、`dispatchMessage`（三行短消息）、`handoff`（这一步的交接记录，形状见下一节），可能还有 `dispatchHint`（该调用哪个 subagent 实例，以及这次派发的有效路由和推理档位；实例支持按次选模型、且这条路由在当前会话允许时，这两项会照 `example` 真的当参数传下去，不是只写着看看——怎么判断见下面「模型与推理档位」）。新片的内置派发还带 `transport`：`'new'` 按 `dispatchHint.tool` 新派，`'continue'` 用 `send_message` 发给 `dispatchHint.name`；外部通道没有这个字段。
 2. **派发**：调用 `dispatchHint.tool` 指的那个工具（没配实例时就是 `subagent`），`prompt` **原样用 `dispatchMessage`**；不要复制任务书全文——子智能体自己会 `read` 那个文件。名字按返回提示取（如 `designer-s03`、`tasker-s03`、`reviewer-s03-r1`）。
-3. **结束回合**：派发完就把本轮收尾（一句话说明在等谁），**不要紧接着 `wait_agent`**。子智能体完成会自动开新回合，届时再调用回收结果的动作用（`design-ingest`、`check`、`review-ingest`；Designer 裁决用 `review-verify`）。
+3. **结束回合**：派发完就把本轮收尾（一句话说明在等谁），**不要紧接着 `wait_agent`**。需要并发时，在同一个回合里连续或并发发起多个 `subagent` 调用（DSH 支持一次回合并发多个），全部派出后再收尾，不必等一个回来再派下一个。子智能体完成会自动开新回合，届时再调用回收结果的动作用（`design-ingest`、`check`、`review-ingest`；Designer 裁决用 `review-verify`）。
 4. **中途补信息**：`send_message({ agent, message })` 后同样结束回合。运行中的子智能体在下一步收到；空闲的会被拉起来开新回合。
 5. **修复轮**：新片有阻塞时 `review-ingest` 只把问题记到 `verifying`，你用 `review-verify`（不带 `verdicts`）让插件消费已收件证据；普通阻塞才开正式修复轮（派**新的** Fixer，`dispatchHint.transport: 'new'`，把 `dispatchMessage` 原样交给 `dispatchHint.tool`），同根争议或冲突转 Designer，证据不足或预算用尽就停。修复后 `check` 失败才续当前 Fixer（`'continue'`，用 `send_message` 发给 `dispatchHint.name`），同一执行者最多退回两次。旧片有 🔴 或必须修项时 Slice 停在 `verifying`，不等于照着清单改——先按 `docs/module/lead-guide.md` 第 6.5 节逐条实测核实，再用 `review-verify` 交结论和证据；还有 `confirmed` 的项时插件才写修复任务书，这时用 `send_message` 发给**同一个** Tasker。不要停下来问用户，也不要重新 `subagent` 同名。
 6. **要打断**：`interrupt_agent`；打断后要它继续做，仍用 `send_message`。
@@ -69,7 +69,7 @@
 - 建议命名：`designer-<sliceId 小写>`、`tasker-<sliceId 小写>`、`reviewer-<sliceId 小写>-r<轮次>`；新片正式修复用 `tasker-<段小写>-r<轮次>`（例如 `tasker-s01-r1`、`tasker-s02-b-r1`）。
 - 新片正式修复每次新派一个 Fixer，`check` 失败续当前那个；旧片一个 Tasker 常驻到该片交付，修复轮续用它。
 - `inactive` 不是死亡：`send_message` 会让它开新回合。
-- 对同一角色同一片再派一次 `subagent` 会得到**第二个**子智能体，两边会抢同一工作区。
+- 对同一角色同一片再派一次 `subagent` 会得到**第二个**子智能体；按互不重叠的文件 / 目录分工时可以并行，重叠文件或共享接口要串行或交给单一负责人，避免两边同时写同一文件。
 - 换了新会话，上一个会话的子智能体不能续用；新派的子智能体读任务书、交付文件和审查结果就能接上，不依赖对话历史。
 
 ## 原生团队：技术根、执行 Lead 与二级成员
@@ -78,10 +78,10 @@
 
 - **派发与续聊**：执行 Lead 按 `slice-start`、`design-confirm`、`review-render` 等返回的 `dispatchHint` 派发二级成员；初始派发用短名（如 `designer-s03`、`tasker-s03`），续聊用 DSH 完整路径 `<执行 Lead 的完整路径>/<子成员名>`，不要用短名去猜。执行 Lead 自己不能调 `slice-start`、`design-confirm` 等根保留动作，这些任务书由技术根签发后交回。
 
-- **共享工作区**：多个二级 Tasker 按文件分工，不重叠的可以并行；重叠文件串行、有依赖先等前置完成；写范围变化先重新核对。全部写入者停手后再交回，整片统一检查；单个 Task 完成不等于整片验收。
+- **共享工作区与并发（执行 Lead 自主）**：同 Slice 内并发度、任务拆分、等待和汇总由执行 Lead 自主决定；DSH 支持一次回合并发多个 `subagent`。插件不设并发上限，不登记或管理并行帮手，不要求帮手各自建任务或交正式回执，也没有额外的 workstream、锁或并行开关。**主动提高并行度**：开始实现前先看设计范围和文件边界，能按互不重叠的文件 / 目录安全拆分时，尽量在一次回合内并发派多个 Tasker / 帮手，再统一收齐汇总；公共文件、共享接口或强依赖的改动串行或交给单一负责人；是否并发、拆几个由执行 Lead 判断，收益不大或冲突风险高时直接串行。共享工作区里注意不重叠文件、有依赖先等前置完成，写范围变化先重新核对——这些是分工建议，不是插件的硬性限制。全部写入者停手后再交回，整片统一检查；单个 Task 完成不等于整片验收。
 
-- **单片交付**：仍由单个汇总 Tasker 交回一份 `resultPath`（或 `implPath`）+ `receipt`，不按每个小任务分别交付，也不新增按任务的交付协议。执行 Lead 统一 `check`、`review-render` 并集中独立审查。
-- **并行与交付归属**：正式任务书、任务编号、`resultPath`/`implPath` 与 `receipt` 只给单个汇总 Tasker；并行的其他 Tasker 只拿按文件范围拆出的工作说明，不占这份任务号、不写同一 `resultPath`、不各自交汇总回执；改动汇总给汇总 Tasker 或执行 Lead。全部停写后由汇总 Tasker 统一交回一份交付。
+- **单片交付**：仍由单个汇总 Tasker 交回一份 `resultPath`（或 `implPath`）+ `receipt`，不按每个小任务分别交付，也不新增按任务的交付协议；并行帮手不要求各自建任务或交正式回执。执行 Lead 统一 `check`、`review-render` 并集中独立审查。
+- **并行与交付归属**：正式任务书、任务编号、`resultPath`/`implPath` 与 `receipt` 只给单个汇总 Tasker；并行的其他 Tasker / 帮手只拿按文件范围拆出的工作说明，不占这份任务号、不写同一 `resultPath`、不各自交汇总回执；改动汇总给汇总 Tasker 或执行 Lead。全部停写后由汇总 Tasker 统一交回一份交付（`filesTouched` 覆盖整片真实全部改动），再统一 `check` 与审查。并发度、拆分、等待和汇总由执行 Lead 自主决定；插件不设并发上限，不登记或管理并行帮手，也没有 workstream、锁或并行开关。
 - **续聊中断**：先确认成员是否仍直属可续聊；`inactive` 可 `send_message` 续聊（原绑定继续有效）；确实失效才由技术根核实停写与用户改动、必要时 `revoke` 旧绑定后用同一 `sliceId` + 新 `executorName` 重新 `start-confirmation` 重授，不盲目重派。
 
 - **回根**：变更范围、重大风险、契约变化、设计确认、技术裁决、验收、跳过、排期、退回、重开等由执行 Lead 停下交回技术根；技术根按用户原话调用根保留动作并把新任务书交回。越界会被入口拒绝，不要绕过。
