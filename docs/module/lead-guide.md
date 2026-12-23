@@ -141,7 +141,7 @@ flowchart LR
 
 - **三种范围**：`once` 只用一次，用掉就不再生效，也不会漏到后面的轮次（`review` 的 `once` 只管一次审查，不管修完复审）；`slice` 对这一片一直有效；`module` 对整个模块有效。`review` 的 `slice` / `module` 规则同时覆盖修完复审。
 - **到了才生效**：先登记后到点，没到的阶段不提前改状态；阶段正在跑时跳过会作废在途结果、清掉看表和提醒，不让旧结果再交回来。已经过去的阶段只提醒"已经过去了"，不影响后面。
-- **跳过不等于通过**：跳过只留下用户原话和"跳过"记录；不跑没被要求跑的命令、不写通过、不扣派发预算。跳 `check` 或无基线时只读收集、不跑命令，状态"可审查"但不是通过；跳 `review` / `verify` / `fix` 保留未解决项，单段或末段才去"可报告"；多段 Slice 还有下一段时必须调 `review-render` 接下一段实施（跳审查的非末段状态留在"可审查"），不能直接去报告；跳 `report` 去"可验收"，跳 `accept` 是"已结束（未验收）"、不能当成已验收。
+- **跳过不等于通过**：跳过只留下用户原话和"跳过"记录；不跑没被要求跑的命令、不写通过、不扣派发预算。跳 `check` 或无基线时只读收集、不跑命令，状态"可审查"但不是通过；跳 `review` / `verify` / `fix` 保留未解决项，单段或末段才去"可报告"；按段实施的多段 Slice 还有下一段时必须调 `review-render` 接下一段实施（跳审查的非末段状态留在"可审查"），不能直接去报告（整片审查模式不逐段审查，见 6.2.1）；跳 `report` 去"可验收"，跳 `accept` 是"已结束（未验收）"、不能当成已验收。
 - **C 的大纲也可以跳**：用户明确要求时，C 模式的 `outline` / `outline-approve` 可以由 `skip`（或 `init` 的预设 `stages`）跳过，不要拿"大纲没批"硬拦已经明确不要大纲的用户。跳 `outline` 时当场把大纲记成"已跳过（直接开始）"并补好 S01（`paths` / `focus` / `reviewTier` 照用，不写假批准），下一步直接 `slice-start`；跳 `outline-approve` 时规则先登记，`outline-ingest` 或 auto→C 生成草稿时自动生效，大纲停在草稿并标"批准已跳过"，下一步也是 `slice-start`。已经真实批准过的大纲、已经存在的片不会被改或删；跳过大纲只在还没有大纲时补 S01，已有内容只提示不覆盖。
 - **撤销与换模式**：还没用掉的跳过可以用 `unskip`（要用户原话）撤销，已经跳过和消耗掉的记录不还原。要换整个流程模式用 `upgrade`（`workflow` + `userQuote`）：已经发生的基线、验收、跳过都不动；C 换成非 C 且还没开工时补好 S01（只有草稿就保留草稿、把批准记为按换模式跳过，不是批准），非 C 换回 C 且还没开工时大纲回到未导入、清掉直接开始的 S01，已开工的片保持不动并提示。要重排整个计划用 `replan`，它会沿用流程模式，并把旧计划里仍生效、`scope: 'module'` 的跳过规则带到新计划（`once` 和片级的随旧计划归档）。
 - **范围别写错**：`once` / `slice` 范围要指名哪一片；模块还没有 Slice 时用 `init` 预设 `skipScope: 'slice'` 会报错（不把"这一片"偷偷降级成整个模块），这时用 `module` 范围，或等大纲导入后带 `sliceId` 再 `skip`。
@@ -160,7 +160,7 @@ flowchart TB
   C1 -->|"确认，新决定得到 D 编号"| B["插件拍基线快照<br/>生成 Tasker 任务书"]:::plugin
   B --> I["Tasker 实现"]:::agent
   I --> K["插件检查：patch、机器检查、编译测试"]:::plugin
-  K -->|"不通过：新片退回当前 Fixer"| I
+  K -->|"不通过：打回当前执行者（预算允许）"| I
   K -->|"通过"| R["Reviewer 审查"]:::agent
   R --> G{"插件判定阻塞<br/>新片按规则，旧片先核实"}:::plugin
   G -->|"新片有阻塞：review-verify 消费后开修复轮"| F["新 Fixer 修"]:::agent
@@ -179,11 +179,13 @@ flowchart TB
   classDef plugin fill:#e5e7eb,stroke:#374151
 ```
 
-关键点：修完之后先回到"插件检查"，不是直接复审——每一轮审查看到的都是插件刚编译测试过的那份代码。这是完整流程（C）的样子；A1、A2、auto 会按 3.0 省掉对应的设计 / 确认步骤，用户显式跳过的阶段按 3.4 换成"可审查 / 可报告 / 可验收 / 已结束（未验收）"，但检查、审查和报告本身不会因为"快速开发"被默认跳过。新片（本次升级后首次开工的片）由插件按规则判定阻塞和下一步：初审有阻塞时按返回用 `review-verify` 消费 Reviewer 结论，正式修复才派新 Fixer；修复后先检查、再按机器验收决定免派 Reviewer、只复核剩余还是继续修；同根两次失败或争议才派 Designer 裁决，Lead 不写技术结论。旧片（升级前已开工的片）仍走 Lead 实测核实，见 6.5。
+关键点：修完之后先回到"插件检查"，不是直接复审——每一轮审查看到的都是插件刚编译测试过的那份代码。这是完整流程（C）的样子；A1、A2、auto 会按 3.0 省掉对应的设计 / 确认步骤，用户显式跳过的阶段按 3.4 换成"可审查 / 可报告 / 可验收 / 已结束（未验收）"，但检查、审查和报告本身不会因为"快速开发"被默认跳过。新片（本次升级后首次开工的片）由插件按规则判定阻塞和下一步：初审有阻塞时按返回用 `review-verify` 消费 Reviewer 结论，正式修复才派新 Fixer；修复后先检查、再按机器验收决定免派 Reviewer、只复核剩余还是继续修；同根两次失败或争议才派 Designer 裁决，Lead 不写技术结论。同一执行者没有退回次数上限，只要用户预算允许就继续按返回打回；连续失败或出现新增失败时，`check` 返回会带失败差异和非阻塞提醒，建议技术 Lead 介入（执行 Lead 可先做只读勘察、复现和根因定位，技术 Lead 定技术裁决与修复方案，见 6.4）。多段设计可在 `design-confirm` 或 `slice-start` 直接实现入口选 `reviewMode: 'whole-slice'`：各段作为并行工作流一次实现，整片一次检查、一次审查，见 6.2.1。旧片（升级前已开工的片）仍走 Lead 实测核实，见 6.5。
 
 一个 Slice 里 Lead 的调用顺序：
 
 `slice-start`（想先和用户看覆盖就先带 `preview: true`，只算类别覆盖、不派发）→（缺的必需类别问用户，用 `decide` 带 `kind` 补录；A1 或跳设计时只当提示）→（按模式派 Designer；A1 / 跳设计的片直接给实现范围）→ `design-ingest` →（B / C 和用户讨论后 `design-confirm`；A2 由收件自动推进，风险高才先确认）→（派 Tasker，或人工实现）→ `check` → `review-render` →（派 Reviewer）→ `review-ingest` →［新片：初审有阻塞时 `review-ingest` 只记成 `verifying`，先按返回用 `review-verify`（不带 `verdicts`）消费 Reviewer 结论；普通阻塞才开正式修复轮并派新 Fixer（`dispatchHint.transport: 'new'`）→ `check`（失败按返回续当前 Fixer，`'continue'`）→ `review-render`（机器全过直接收口、不调 `review-verify`；部分过只派 Reviewer 复核剩余和回归）→ …；同根两次失败或争议时由 `review-verify` 返回 Designer 裁决派发。旧片：`review-verify` 交 `verdicts`，还有 `confirmed` 时才 `send_message` 给同一个 Tasker → `check` → `review-render` → 再派 Reviewer → `review-ingest`］→ `report` →（用户验收）→ `accept`（验收就是完成；用户自己提交后可选 `submitted` 留个记录）；全部验收后模块结束用 `close`。用户跳过某个阶段时，在对应位置改用 `status` 给出的下一步，不要硬走被跳过的动作。
+
+多段 Slice 在 `design-confirm`（或 A1 / 跳设计时的 `slice-start`）带 `reviewMode: 'whole-slice'` 时改走整片审查：全部段作为并行工作流一次实现、一次检查、一次整片审查，不逐段接续，见 6.2.1。默认 `per-part` 仍是上面这条逐段流程。
 
 - 派发类动作返回任务书路径、指纹和一条三行的派发消息，可能还有 `dispatchHint`：里面的 `example` 照抄，`tool` 就是要调用的那个工具（没配实例时是 `subagent`）。把派发消息原样交给它，派完结束这一轮，不要用 `wait_agent` 等子智能体。Tasker 的实现与修复任务书最前面有「执行指令（先看这里）」（目标、改动位置、已知顺序/输入输出、禁止项、正反例、最小验证、何时停与返回物）；派发时仍只发这三行，不复制任务书或那段指令，完整契约仍在文件后文，缺决定性事实时 Tasker 先问 Lead。
 - 派发按返回的 `dispatchHint` 走：`transport` 是 `'new'` 就用 `dispatchHint.tool` 把 `dispatchMessage` 原样交给新名字（正式修复是新 Fixer）；是 `'continue'` 就用 `send_message` 发给 `dispatchHint.name` 指的那个正在跑的执行者，不换模型、不换档位。`list_agents` 里找不到续聊对象时停下说明「这次续聊对象不在了」，由调用方决定下一步，不自行换人、换角色或新派。旧片修复仍用 `send_message` 发给同一个 Tasker，不要重新派一个同名的。
@@ -207,7 +209,7 @@ flowchart TB
 需要用户决定时插件会写明原因；能记成停下状态的会改成"等你决定"，下一个会话用 `status` 能看到。
 
 1. 契约要变：Tasker 在交付文件里提出、Designer 发现设计和契约冲突、审查发现必须改公共接口。
-2. 预算用完：修复轮次或 Agent 派发次数达到上限。
+2. 预算用完：修复轮次或 Agent 派发次数达到设置的上限。预算只作为用户设置的成本保护，不是同一执行者的退回次数上限。
 3. 修满预算还有问题没解决：把剩余问题和每轮的修法交用户，不再开新一轮。
 4. 碰到高风险改动：设计稿标了 high 风险时确认要用户明确同意；执行中改到设计稿没声明的接口文件也停下。
 5. 要动场景或资产文件：列出来交用户处理。
@@ -219,6 +221,8 @@ flowchart TB
 11. Tasker 反驳审查问题、审查者两轮都不接受：由用户裁决。
 12. 用户要跳过某个阶段（例如测试、审查、验收）：先拿到用户原话和范围（`once` / `slice` / `module`）再用 `skip` 登记；没原话不要替用户跳。用户跳过会影响证据时要说明"这一片没有验证 / 没有审查"，不能当成通过。
 13. A2 精简设计的风险等级是 `high`：先让用户明确同意风险，再 `design-confirm` 并带 `highRiskConfirmed: true`；这是用户确认风险，不是要用户把设计逐条再看一遍。
+
+- **Tasker 反复失败或引入新问题**：不必马上停下问用户。按 6.4 由技术 Lead 介入：执行 Lead 可先做只读代码勘察、复现和根因定位，把证据和可选方案交给技术 Lead；技术 Lead 定技术裁决和最终修复方案。之后可以续修、换人或再问用户。
 
 ## 5.1 用户说停、要重来、要结束时
 
@@ -246,16 +250,28 @@ flowchart TB
 - **记录不等于阻塞**：每条问题都保留记录；是否阻塞、哪些进待办由插件按规则判定，并返回下一步。你只按返回派发和收件，不再自己判阻塞，也不写通过结论。
 - **按根因合并，逐级收紧**：Reviewer 在问题记录里给根因（`cause`）、修复原则（`principle`）和最小修复方案（`solution`）；同一根因的问题合并处理。修复指导按 L1 → L2 → L3 升级：先给修复方案（L1），同根再失败给算法与反例（L2），仍不能解决给建议补丁（L3，只读，由 Fixer 实施）。任务书会写明这一轮给到哪一级。
 - **诚实交卷**：Reviewer 写 `unknown` / `unverifiable` 的照常收进报告和待办，不是自动阻塞项，也不会被当成没有；证据不足时保留为未核实，不能据此通过或关闭问题。
+- **整片审查模式（可选）**：多段设计可以在确认时选 `reviewMode: 'whole-slice'`，把全部段作为并行工作流一次实现、一次整片审查；默认 `per-part` 仍逐段实现、逐段审查。详见 6.2.1。
 
 ### 6.2 新片：修复怎么派、怎么续
 
 - **先消费结论**：新片初审有阻塞时，`review-ingest` 只把问题记成 `verifying`，不会在这一步直接开修复轮；你按返回用 `review-verify`（不带 `verdicts`）让插件消费 Reviewer 已交回的结论和修复方案——普通阻塞才开正式修复轮（新 Fixer、冻结验收用例），同根争议或冲突转 Designer 裁决，证据不足或预算用尽就停。
 - **正式修复派新的 Fixer**：每次正式修复都派一个新 Fixer（仍是 Tasker 角色，名字和任务书换新，例如 `tasker-s01-r1`、`tasker-s01-r2`）；`review-verify`（或 `resolve` 开修复轮）返回 `findingsPath`、`findingsSha12`（本轮修复清单及指纹）、`implPath`（Fixer 应写的交付文件）、`taskBookPath`、`sha12`、`dispatchMessage` 和 `dispatchHint`（`transport: 'new'`），把 `dispatchMessage` 原样交给 `dispatchHint.tool`；修复轮 `check` 可带 `findingsPath` + `findingsSha12`（只收本轮那一份）。
-- **check 失败续当前 Fixer**：修复后检查不通过按返回打回同一个 Fixer（`sentBack: true`、`dispatchHint.transport: 'continue'`），用 `send_message` 发给 `dispatchHint.name`，不换模型和档位；目标找不到时停下说明，不换人。同一个执行者的机器失败最多退回两次，第三次返回 `sentBack: false`，停在插件说明的地方，不再派。
+- **check 失败续当前执行者**：修复后检查不通过按返回打回同一个 Fixer（`sentBack: true`、`dispatchHint.transport: 'continue'`），用 `send_message` 发给 `dispatchHint.name`，不换模型和档位；目标找不到时停下说明，不换人。插件不设"同一执行者最多退回几次"的上限：只要用户设置的预算还有派发余量，就继续按返回续修；只有预算用完才停，加次数由用户决定（`resolve`）。旧模块里遗留的 `retryLimit: true` 记录按普通失败处理，不再卡死；`status` 的下一步由 Lead 决定续修、换人、技术 Lead 介入或问用户后重新 `check`。
+- **失败差异与非阻塞提醒**：`check` 失败时返回 `failureDelta = { stillFailing, newFailures, resolved }`，把这次失败项和同一段、同一轮上一份失败检查的失败项对比（先归一化路径分隔符、空白和换行，再精确对比），列出仍失败、新增和已解决的项；返回里还有 `failureReminder` 字符串，文字里也带失败差异和提醒。连续失败或出现新增失败时尤其要按提醒判断：技术 Lead 可介入——执行 Lead 做只读代码勘察、复现和根因定位，技术 Lead 定技术裁决与修复方案；可续修、换人或问用户。这只是提醒，不改状态、也不拦派发，是否介入由 Lead 判断。
 - **续聊不换模型**：`'continue'` 只用 `send_message` 续给原来的执行者，不带模型参数、不换档位；`list_agents` 里找不到续聊对象时停下说明「这次续聊对象不在了」，由调用方决定下一步，不自行换人、换角色，也不新派。
 - **Reviewer 按段复用**：同一段、同会话、同工具、同路由、同档位，且不是独立终审时，复审可以续聊（`dispatchHint.transport: 'continue'`，用 `send_message` 发给 `dispatchHint.name`）；新段、独立终审、不可复用或外部通道一律新派（`'new'`），外部永远新派。续聊不换模型和档位，每轮凭据只认这一轮自己的派发与收件。
-- **预算按模式和用户上限取低**：`B` / `C` 是 2 次常规修复加 1 次有条件专家补修轮，`A2` 是 1+1，`A1` 是 1+0，`auto` 按最终落定的模式执行。这里的 +1 是修复轮，不是 Designer 技术裁决次数：它只在严重阻塞、用该次裁决给出的新方法、能独立验证且还有总派发余量时开，不能重复失败；Designer 技术裁决每段最多一次、单独计。设置里的 `budget.fixRounds` 更低时按更低的来，降到模式常规轮数以下就不再保留这次补修轮。每个执行者的机器失败最多重试 2 次；每段独立终审最多 1 次；全局派发上限和设置里的用户上限始终生效，不自动加额度。
+- **预算按模式和用户上限取低**：`B` / `C` 是 2 次常规修复加 1 次有条件专家补修轮，`A2` 是 1+1，`A1` 是 1+0，`auto` 按最终落定的模式执行。这里的 +1 是修复轮，不是 Designer 技术裁决次数：它只在严重阻塞、用该次裁决给出的新方法、能独立验证且还有总派发余量时开，不能重复失败；Designer 技术裁决每段最多一次、单独计。设置里的 `budget.fixRounds` 更低时按更低的来，降到模式常规轮数以下就不再保留这次补修轮。每段独立终审最多 1 次；全局派发上限和设置里的用户上限始终生效，不自动加额度。插件不设同一执行者连续退回的次数上限，重试、换人、技术介入交回 DSH / Agent 判断；预算只是用户设置的成本保护。
 - **耗尽时收口**：普通问题转模块待办；核心项、重大风险或真实验收未达就停下交用户决定，不把普通问题硬塞进下一轮。
+
+### 6.2.1 整片审查模式：多段一次实现、整片一次审查
+
+多段设计（`design.split.parts` 不止一段）可以选 `reviewMode: 'whole-slice'`：`slice-start`（设计优先或直接实现）和 `design-confirm` 都接受这个参数。设计优先时可以在 `slice-start` 先记下（不传则留给 `design-confirm` 选，确认时写入）；A1 或跳过设计、由 `slice-start` 直接进实现的片在这个入口写入。取值只有 `'per-part'`（默认，仍逐段实现、逐段审查）和 `'whole-slice'`，非法值直接报错。首次确认或开工时记进 `slice.reviewMode`，已开工后不再接受改动（同值重复传可以）。单段 Slice 或默认 `per-part` 行为不变。
+
+- **整片实现**：全部 parts 作为并行工作流 / 工作说明，只生成一份覆盖全部 parts 的实现任务书，只有一个 `resultPath` 和一份汇总 Tasker 交付。执行 Lead 可自行并行派多个 Tasker / 帮手（DSH 自主，插件不设并发上限）；不逐段 `review-render` / `review-verify` / 换下一段，`currentPart` 不再作为段间关口。
+- **延后审查记录**：`slice.reviewDeferred = { parts, at }` 记下被合并审查的原 part；它表示"延后审查"，不是跳过，也不是通过。报告会另附「附：整片审查模式（whole-slice）」，写明"分段/并行实施、整片审查，各段未单独审查"。
+- **整片检查与审查**：`check` 的交付 part、`activeExecutor` 和看表都指向整片流程 part，交付和收件不因 part 不匹配失败；`requirementEvidence` 和审查清单覆盖全部 requirements（含各原 part 的编号）、全部设计风险和整片改动文件。整片审查的补丁从本片初始基线（`slice.snapshots.base`）到最终检查快照，不从任何中间段快照起算，并且强制全量审查（不取增量）；`reviewTier` 仍按设计定档。
+- **按整片计一次**：修复轮、复审、报告、验收和预算都按整片 Slice 一次处理；`usageKey` 按整片计预算，不按段重复计。
+- **提示**：整片实现任务书和返回文字会写明本片是"整片审查模式"，各段可并行实施、最终只做一次 `check` 和 `review-render`；`check` 通过时引导调用一次 `review-render`；`review-render` 的返回带 `reviewMode: 'whole-slice'` 与 `reviewDeferred`，报告另附「附：整片审查模式（whole-slice）」写明分段/并行实施、整片审查、各段未单独审查。
 
 ### 6.3 新片：机器验收和混合复核
 
@@ -263,11 +279,12 @@ flowchart TB
 - **不手填结论**：期望值、实际值和是否通过都由插件从 Reviewer 给的冻结用例（`repair.cases`）、真实检查记录和快照生成与比较；不要手写期望值、实际值或通过结论。
 - **修前修后要能对上**：修复前锁定来源、输入、断言和原快照，修后绑定新快照；只有同一断言修前不满足、修后满足，常规检查全部通过，并且测试、验收依据和授权边界都没变，才能机器关项。
 - **这些情况不放行**：缺证据或只有日志摘要、输入与冻结值不一致、同输入重复、记录不是插件写的或被改过、跳过 / 复用 / 超时 / 取消、命令身份或快照对不上、修前本来就匹配、不在插件判定范围——都转定向复核。
-- **免派和部分复核**：`review-render` 在复审触发前算真实增量与机器资格。全部合格时直接收口——不再派 Reviewer、也不需要调 `review-verify` 或补交结论，单段或末段进报告、多段按返回接下一段；部分覆盖时机器关掉已过项，只把剩余项和直接回归交 Reviewer 定向复核（同段且可复用时续聊），复核结果回来仍是 `review-ingest` → `verifying` → `review-verify` 消费后开下一修复轮。机器验收有未覆盖或不可信证据时不得免审。重大风险、Reviewer 给了完整补丁，或按规则需要独立复核时不能机器放行。
+- **免派和部分复核**：`review-render` 在复审触发前算真实增量与机器资格。全部合格时直接收口——不再派 Reviewer、也不需要调 `review-verify` 或补交结论，单段、末段或整片审查模式的片进报告，按段实施的多段片按返回接下一段；部分覆盖时机器关掉已过项，只把剩余项和直接回归交 Reviewer 定向复核（同段且可复用时续聊），复核结果回来仍是 `review-ingest` → `verifying` → `review-verify` 消费后开下一修复轮。机器验收有未覆盖或不可信证据时不得免审。重大风险、Reviewer 给了完整补丁，或按规则需要独立复核时不能机器放行。
 - **工作区变了先重检**：和最后一次检查的快照对不上就重新 `check`，不拿旧结果继续；无法完成必需复核时停下，不写通过。
 
 ### 6.4 新片：Designer 技术裁决
 
+- **技术 Lead 介入（不是新动作）**：Tasker 反复失败或引入新问题时，执行 Lead 先做只读代码勘察、复现和根因定位，把证据和可选方案交给技术 Lead（原生团队里就是技术根）；技术 Lead 负责技术裁决和最终修复方案。之后由执行 Lead / 技术 Lead 用 DSH 原生工具落实：`send_message` 把方案发给当前 Tasker / Fixer 续修，`subagent` 换新 Tasker / Fixer，`interrupt_agent` 停掉旧人，需要提醒时用 `schedule`。插件不新增 `intervene` 动作，也不设同一执行者的退回次数上限；要不要介入、续修、换人还是问用户，由 Lead 根据 `check` 的 `failureDelta` 和现场判断。下面的 Designer 技术裁决是 `review-verify` 返回的正式派发路径，只在争议、方案矛盾、架构问题判断不了或同一根因两次失败时使用，不是介入的唯一方式。
 - **入口**：`review-verify` 消费 Reviewer 结论时，同根争议或方案冲突会转 Designer；按返回的可派发内容派发，不用另外调用新动作。
 - **什么时候裁决**：只在争议、方案矛盾、架构问题判断不了，或同一根因两次失败时；每段至多一次，不改变用户契约。`A1` 没有这次裁决。
 - **怎么派**：需要裁决时 `review-verify` 返回可派发内容——内置有 `taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint`，外部有 `externalDispatch.args`；内置按 `dispatchHint` 交给 Designer，外部把 `args` 原样交给 `external_agent_run`。
@@ -285,13 +302,14 @@ flowchart TB
 
 - **材料包里的「已经关掉的问题（历史）」表**：`review-render` 生成的材料包会在上一轮问题表后面多一张表，列出这一段已经关掉的问题——编号、级别、问题、当时的失效条件、结论（修了 / Reviewer 的反驳成立 / 用户否决 / 转待办 / 没修但写进报告 / 实测驳回 / 作废）和证据。这些编号不进 `previous`，Reviewer 也不用为它们表态；这张表的用处是让 Reviewer 知道哪些洞已经关过，别换个说法当成新问题重报。核实清单里带这一栏的条目会多一行「上次没堵住的原因」（`whyNotClosed`），用来判断是同一个洞换个说法还是更深处的新问题。
 - **材料包自带规则，是 Reviewer 的必读主力**：`review-render` 生成的材料包会把这一轮要用的共用审查规则、薄通用核心规则、改动文件真正命中的侧重文件要点和命中语言的核心规则原文内联进去，只放命中的那一侧领域。除命中且插件无法内联的项目自定义语言标准（任务书里写明「必须读」）之外，必读只有材料包；任务书里其余标准文档都只是按需查阅的绝对路径。必填清单只有设计稿里的风险、这一段已启用的编号要求和改动文件命中的非通配检查项，通配检查项放在「参考关注要点」里，不要求逐条作答，也不计入 `checklistSize`。新片的完整材料包（包括强制全量和风险升档的复审）还会附上一轮根因包和冻结验收用例，已关闭问题只列结论、不当新问题重报，并写明只按原目标和直接回归审、不扩大到全片或全库。你不用另外替 Reviewer 挑规则，也不用担心编辑器的改动被套上运行时条款。
-- **跳过的阶段和没核实的事要如实写**：用户跳过 `check` 时只收集真实改动（"可审查"），跳过 `review` / `verify` / `fix` 时单段或末段才去"可报告"；多段还有下一段时经 `review-render` 接下一段实施，不能直接去报告。这些都不是通过，报告会逐项写明。审查者交 `unknown` / `unverifiable` 是合法的，不算自动阻塞；黄色问题默认进模块待办，只有明确同根才随阻塞下发。别把"没写问题"当成"已经证明没问题"。
+- **跳过的阶段和没核实的事要如实写**：用户跳过 `check` 时只收集真实改动（"可审查"），跳过 `review` / `verify` / `fix` 时单段、末段或整片审查模式才去"可报告"；按段实施的多段片还有下一段时经 `review-render` 接下一段实施，不能直接去报告。这些都不是通过，报告会逐项写明。审查者交 `unknown` / `unverifiable` 是合法的，不算自动阻塞；黄色问题默认进模块待办，只有明确同根才随阻塞下发。别把"没写问题"当成"已经证明没问题"。
 - **验证可以按改动面和成本收窄，但不能假装跑过**：工作区 `build` / `tests` 的每条命令可以带 `paths`（能确认改动不命中就不跑，未配或无法可靠判断改动时全跑）、`parallel`（同阶段内确实互不依赖才并行）、`reuse`（只有输入、环境、命令和快照都证明一致才复用）、`inputs`（额外参与一致性判断的确定性文件）；末次全量验收用 `check.full: true` 忽略 `paths` 过滤，但不覆盖用户跳过的编译 / 测试。Designer 新塞的命令不会被执行。没有基线时 `check` 只做只读收集，报告不声称通过；人工实现但有基线时照常跑机器检查，只是不要求交付文件。
+- **外部编译 / 测试证据的时机由 Agent 决定**：工作区里标了 `external: true` 的编译或测试不由插件执行，证据用 `evidence-add` 登记。它不再卡 `review-render`：缺外部证据时只给提醒，照常生成材料包并派 Reviewer；可以在审查前、审查中或修复后的合适时机登记。最终 `report` 前必须登记齐——缺证据仍不能出报告（最后交付要真实验证）。
 - **报告长短**：`report` 默认写完整版；用户明确要短版才传 `style: 'brief'`。短版只省非证据叙述和空小节，跳过、失败、未验证、未解决项和证据附录照留，验收前仍要讲清。新片报告另有一节「附：复核方式」，只按审查记录的 `mode` 分类：机器验收（只统计显式支持观察值的预配置测试，按轮数）、机器验收关项（按问题数，混合轮里由插件证据关闭的问题也会逐个列出检查次数和补丁指纹）、定向复核、独立终审、技术裁决、专家补修、未核实（实测）、审查者没答、本片待办；轮数和问题数分开写，不把问题数当轮数。有 Designer 裁决结论时会逐条列出编号、结论和证据，没有就只写裁决次数。旧片报告逐字不变。
 - **🔴**：照此合入会出错的具体问题，必须写清触发路径（什么输入或操作、走到哪段代码、出什么错）。缺 `triggerPath`、`failureCondition` 三要素不齐、或者没有显式给出 `continues` 的，插件一律改记为疑问，只写进报告，不触发修复（字段要求见 `docs/review/review-standard.md` 第 3、4 节）。
 - **必须修**：不论审查者标的是几级，下面三类都单列，和 🔴 一样触发修复轮：① 用户的硬要求（代码放置和 include 顺序、patch 文件段顺序；include 顺序只有 C 族才有，`.cs` 按功能模块划分、shader 按 GPU 预算，分别见 `docs/coding/cpp.md`、`docs/coding/csharp.md`、`docs/coding/shader.md`）；② 过度修复（为一个边界情况加通用机制、配置项、不可达的防御，或顺手重构问题之外的代码）；③ 编号泄漏（代码、注释、测试名、日志里出现 Slice 编号或决定编号）。
 - **🟡 和 🟢**：已经因为 🔴 或必须修开了修复轮时，这一轮的 🟡 一起修；其余只写进报告，由用户决定要不要进待办。
-- **修复轮上限**：旧片默认每个 Slice 最多 2 轮修复、最多派发 10 次，都在设置里改；新片按 6.2 的模式上限，设置里的上限更低时按更低的来。旧片的上限是在每条阻塞项都核实出结论之后才读的——先核实、后判上限，核实本身不占修复轮次；修满后还有 🔴 或必须修的问题就停下。
+- **修复轮上限**：旧片默认每个 Slice 最多 2 轮修复、最多派发 10 次，都在设置里改；新片按 6.2 的模式上限，设置里的上限更低时按更低的来。旧片的上限是在每条阻塞项都核实出结论之后才读的——先核实、后判上限，核实本身不占修复轮次；修满后还有 🔴 或必须修的问题就停下。预算只作为用户设置的成本保护，不是同一执行者的退回次数上限。
 - **审查档位先定基准、每轮再算生效档位**：Designer 按三档判据给基准档位（high / standard / light），实现里 `review-render` 再按固定规则算这一轮真正生效的档位：实测补丁触及公开接口、头文件或共享布局（公开头文件只改路径、内容不变的纯改名也算）就在基准档位上升一档且本轮不再下调（high 封顶）；第 2 轮起只审增量且没触及接口就降一档（light 为底），只降一档；其余保持基准。生效档位同时决定派发的模型与推理档位、材料包的规则供给密度和 Reviewer 的探索上限。派发核对和 `dispatchHint` 都用生效档位的路由与推理档位，返回文字会写「档位 X（基准档位 Y，为什么）」。
 - **重派沿用原档位**：同一轮还没收件时，内置与外部两条通道都能重派；沿用审查记录里的档位和推理档位，不重新计算、也不换模型。内置重派会给你一个新的子智能体名字（原名字已被第一轮的 Reviewer 占用，同一个 Lead 会话不能再起同名），任务书和结果路径也换成这次派发自己的；换 Lead 会话重派时会在新会话自己的任务板上重建这一轮的任务。同一轮不能换交付通道，要换就重新 check 开新的一轮（外部若设置里的模型和本轮登记值不一致，会在写入前直接报错，让你恢复原模型或重新 check；CLI 在 Claude 与 AntiGravity 之间切换但模型一致时，推理档位按本轮首次派发登记的原始 effort 对新 CLI 重新映射，AntiGravity 的 max 换成 xhigh 并留痕），外部推理档位只取该档位自己的 `reviewTiers.<档位>.effort`，不回退内置 reviewer 的推理档位。没有 `baseTier`、`tierReason` 的旧审查记录照常重派、收件和出报告，报告里的档位一列照常显示。
 - **每轮都是新的审查者（旧片）**：旧片的 Reviewer 按「段 + 轮次」新派、外部每次换新派发编号，不要用 `send_message` 让上一轮 Reviewer 接着审新一轮；上一轮结论只经材料包里的两张表传过去。新片按段复用，规则见 6.2。
@@ -306,8 +324,8 @@ flowchart TB
 
 | 角色 | 能做什么 | 不能做什么 |
 | :--- | :--- | :--- |
-| 技术根（唯一用户入口） | `init`、`decide`、`outline-ingest`、`outline-approve`、`skip`、`unskip`、`upgrade`、`schedule`、`suspend`、`resume`、`slice-start`、`design-confirm`、`scope-add`、`resolve`、`review-recover`、`accept`、`submitted`、`revert`、`replan`、`close`、`abandon`、`host-operation`；与用户确认、做技术判断 | 不直接改代码，不代写设计稿、审查结果和报告 |
-| 执行 Lead（技术根的一级、可续聊子智能体） | 在已授权片内：`status`、`design-ingest`、`check`、`review-render`、`review-ingest`、`review-verify`（新流常规消费与普通组 `choices`；不能带 `verdicts`）、`report`、`evidence-add`（`by: 'lead'`）；派发、续聊并收件二级 Designer / Tasker / Reviewer / Fixer；整片统一检查与集中独立审查 | 不调用 `host-operation`；不发起本人操作或审批；不 `init`、`decide`、`outline-ingest`、`outline-approve`、`skip`、`unskip`、`upgrade`、`schedule`、`suspend`、`resume`、`slice-start`、`design-confirm`、`scope-add`、`resolve`、`review-recover`、`accept`、`submitted`、`revert`、`replan`、`close`、`abandon`、`delivery-attempt`；不扩围、不开新片、不改排期；旧片 `review-verify` 的 `verdicts` 也不能代技术根提交 |
+| 技术根（唯一用户入口） | `init`、`decide`、`outline-ingest`、`outline-approve`、`skip`、`unskip`、`upgrade`、`schedule`、`suspend`、`resume`、`slice-start`、`design-confirm`、`scope-add`、`resolve`、`review-recover`、`accept`、`submitted`、`revert`、`replan`、`close`、`abandon`、`host-operation`；与用户确认、做技术裁决和最终修复方案 | 不直接改代码，不代写设计稿、审查结果和报告 |
+| 执行 Lead（技术根的一级、可续聊子智能体） | 在已授权片内：`status`、`design-ingest`、`check`、`review-render`、`review-ingest`、`review-verify`（新流常规消费与普通组 `choices`；不能带 `verdicts`）、`report`、`evidence-add`（`by: 'lead'`）；派发、续聊并收件二级 Designer / Tasker / Reviewer / Fixer；整片统一检查与集中独立审查；可做只读代码勘察、复现和根因定位，把证据和可选方案交技术 Lead | 不调用 `host-operation`；不发起本人操作或审批；不 `init`、`decide`、`outline-ingest`、`outline-approve`、`skip`、`unskip`、`upgrade`、`schedule`、`suspend`、`resume`、`slice-start`、`design-confirm`、`scope-add`、`resolve`、`review-recover`、`accept`、`submitted`、`revert`、`replan`、`close`、`abandon`、`delivery-attempt`；不扩围、不开新片、不改排期；旧片 `review-verify` 的 `verdicts` 也不能代技术根提交 |
 | 二级团队（Designer / Tasker / Reviewer / Fixer） | 按任务书写设计稿、代码、审查结果并交回 JSON 回执；在共享工作区按文件分工并行 | **不调用 `slice_module`**；不改模块记录，不扩大任务书范围，不替执行 Lead 收件 |
 
 #### 最短调用链（照做）
@@ -336,8 +354,8 @@ sequenceDiagram
 1. **技术根定型并派执行 Lead（切片前）**：和用户讨论并用 `decide` 记录决定；新模块 `init`，按用户原话 `skip` 或选流程模式。用户说「使用双 Lead」时，技术根在切片前就用已配置的 `task` 低成本路由/档位（`roles.task`、`reasoningEfforts.task`；实例按 `subagentTools.task` / `subagent_task` 约定，传法同 `dispatchHint.example`）派出一名具名一级子智能体作为执行 Lead（例如 `executor`），成员名取自宿主会话树：必须是当前根直属（`depth: 1`、`parentId` 为当前根）、`kind: 'child'`、`mode: 'continuable'` 的唯一成员。执行 Lead 先做只读勘察；C 模式（或需要阶段大纲时）由它起草阶段大纲（可自行委派低成本只读勘察）；在 `start-confirmation` 授权前，它和它的二级都不得调用 `slice_module`、不改模块状态。技术根集中审定大纲，`outline-ingest` 后请本人 `outline-approve`；不要让普通模式的 Designer 重复起草。
 2. **技术根签发并绑定（开片时优先复用同一成员）**：用户说做哪一片后，技术根调 `slice-start`（带 `sliceId`、`moduleDir`；A1 还要 `paths`）签发这一片的首份任务书；再调 `host-operation`，`leadOperation: 'start-confirmation'`，必须同时带 `sliceId`（已开工的具体片；`planned` 片会被拒绝 `SLICE_NOT_STARTED`，空值拒绝）和 `executorName`。执行 Lead 优先复用切片前已派出的同一成员；尚未派出或成员已失效时，此时按上面的 `task` 路由/档位补派一名真实一级、可续聊成员。宿主向本人发起真实问答，同意后把当前根、执行 Lead、模块、计划代次、片和版本绑定成一条开工确认；只授权这一片，没有整模块级开工确认，同一片只允许一条绑定（重复或与其他根冲突报 `NATIVE_BINDING_DUPLICATE`）。`revoke` 释放绑定，但不自动终止已在运行的进程或写者，要按实际状态核对是否已停写。
 3. **第一次签发交接**：技术根用 `send_message` 把 `slice-start` 返回的 `taskBookPath`、`sha12`、`dispatchMessage` 和 `dispatchHint` 交给执行 Lead。执行 Lead 不自己调 `slice-start`，而是按任务书把 `dispatchMessage` 原样交给 `dispatchHint.tool` 派发二级 Designer / Tasker（新派发用短名）。如果 Designer 开着外部 CLI，首派仍由技术根的 `slice-start` 签发：`external_agent_run` 与 `design-ingest` 收件归技术根同一会话，不能交执行 Lead 跨会话运行（见 8.1 与下方限制）。
-4. **执行 Lead 收件与推进**：Designer 交回后执行 Lead 调 `design-ingest`。需要用户确认设计（B / C，或 A2 风险为 `high`）时回根：技术根和用户确认后调 `design-confirm`（带用户原话），把返回的实现任务书、`taskBookPath`、`sha12`、`implPath`、`dispatchMessage`、`dispatchHint` 交给执行 Lead；A2 自动推进时按 `design-ingest` 的返回直接继续。之后执行 Lead 派发 Tasker，收件后依次 `check` → `review-render` → 派 Reviewer → `review-ingest`；有阻塞时按返回调 `review-verify` 消费结论并派 Fixer，修完重新 `check`。续聊二级成员时，DSH 要求写完整路径 `<执行 Lead 的完整路径>/<子成员名>`（新派发仍用短名）。
-5. **集中检查与独立审查（并发由执行 Lead 自主决定）**：同一片由执行 Lead 统一收口；同 Slice 内的并发度、任务拆分、等待与汇总都由执行 Lead 自主决定。DSH 支持在一次回合里并发派多个 `subagent`；插件不设并发上限，不登记或管理并行帮手，不要求帮手各自建任务或交正式回执，也没有额外的 workstream、锁或并行开关。**主动提高并行度**：开始实现前先看设计范围和文件边界，能按互不重叠的文件 / 目录安全拆分时，尽量在一次回合内并发派多个 Tasker / 帮手，再统一收齐汇总；公共文件、共享接口或强依赖的改动串行或交给单一负责人。是否并发、拆几个由执行 Lead 判断——收益不大或冲突风险高时直接串行即可。共享工作区里注意不重叠文件、有依赖先等前置完成，写范围变化先重新核对；这些是分工建议，不是插件的硬性限制。正式任务书、任务编号、`resultPath`（或 `implPath`）和 `receipt` 只给**单个汇总 Tasker**；其他并行 Tasker / 帮手只拿按文件拆出的工作范围，不占这份任务号、不写同一 `resultPath`、不各自交汇总回执，改动交给汇总 Tasker / 执行 Lead 汇总。全部写入者停手后，由**单个汇总 Tasker** 交回**一份**交付（`filesTouched` 写整片真实改过的全部文件）——不按每个小任务分别交付，也不新增按任务的交付协议。整片统一 `check`（按真实 diff 双向核对声明清单）、统一 `review-render` 并集中做独立审查；单个 Task 完成不等于整片验收。挂起或中断后先核实停写，不盲目重派；重试只针对失败的部分并重新核对写范围。
+4. **执行 Lead 收件与推进**：Designer 交回后执行 Lead 调 `design-ingest`。需要用户确认设计（B / C，或 A2 风险为 `high`）时回根：技术根和用户确认后调 `design-confirm`（带用户原话），把返回的实现任务书、`taskBookPath`、`sha12`、`implPath`、`dispatchMessage`、`dispatchHint` 交给执行 Lead；A2 自动推进时按 `design-ingest` 的返回直接继续。多段设计选 `reviewMode: 'whole-slice'` 时，`design-confirm` 只签发一份覆盖全部 parts 的实现任务书，执行 Lead 按整片一次实现、一次 `check`、一次 `review-render`（见 6.2.1）。之后执行 Lead 派发 Tasker，收件后依次 `check` → `review-render` → 派 Reviewer → `review-ingest`；有阻塞时按返回调 `review-verify` 消费结论并派 Fixer，修完重新 `check`。续聊二级成员时，DSH 要求写完整路径 `<执行 Lead 的完整路径>/<子成员名>`（新派发仍用短名）。
+5. **集中检查与独立审查（并发由执行 Lead 自主决定）**：同一片由执行 Lead 统一收口；同 Slice 内的并发度、任务拆分、等待与汇总都由执行 Lead 自主决定。DSH 支持在一次回合里并发派多个 `subagent`；插件不设并发上限，不登记或管理并行帮手，不要求帮手各自建任务或交正式回执，也没有额外的 workstream、锁或并行开关。**主动提高并行度**：开始实现前先看设计范围和文件边界，能按互不重叠的文件 / 目录安全拆分时，尽量在一次回合内并发派多个 Tasker / 帮手，再统一收齐汇总；公共文件、共享接口或强依赖的改动串行或交给单一负责人。是否并发、拆几个由执行 Lead 判断——收益不大或冲突风险高时直接串行即可。共享工作区里注意不重叠文件、有依赖先等前置完成，写范围变化先重新核对；这些是分工建议，不是插件的硬性限制。正式任务书、任务编号、`resultPath`（或 `implPath`）和 `receipt` 只给**单个汇总 Tasker**；其他并行 Tasker / 帮手只拿按文件拆出的工作范围，不占这份任务号、不写同一 `resultPath`、不各自交汇总回执，改动交给汇总 Tasker / 执行 Lead 汇总。全部写入者停手后，由**单个汇总 Tasker** 交回**一份**交付（`filesTouched` 写整片真实改过的全部文件）——不按每个小任务分别交付，也不新增按任务的交付协议。整片统一 `check`（按真实 diff 双向核对声明清单）、统一 `review-render` 并集中做独立审查；单个 Task 完成不等于整片验收。挂起或中断后先核实停写，不盲目重派；重试只针对失败的部分并重新核对写范围。多段 Slice 选 `reviewMode: 'whole-slice'` 时，各段作为并行工作流一次实现，最终只做一次整片 `check` 和 `review-render`；执行 Lead 可自行并行派多个 Tasker / 帮手，插件不设并发上限。**技术 Lead 介入**：Tasker 反复失败、`check` 连续失败或出现新增失败时，执行 Lead 可先做只读代码勘察、复现和根因定位，把证据和可选方案交给技术 Lead（技术根）；技术 Lead 负责技术裁决和最终修复方案。之后用 DSH 原生工具落实：`send_message` 把方案发给当前 Tasker / Fixer 续修，`subagent` 换新 Tasker / Fixer，`interrupt_agent` 停掉旧人，`schedule` 安排提醒；需要重新签发任务书时回技术根走 `slice-start`。插件不新增 `intervene` 动作，也不设同一执行者的退回次数上限；预算仍按用户设置。
 6. **回根的事**：变更范围、重大风险、契约变化、设计确认、技术裁决、验收、跳过、排期、退回、放弃、重排、结束和新开片都由技术根处理。执行 Lead 遇到这些就停下回根，把现状和待决问题写清交给技术根（结束本轮后完成通知会开新回合到根）；技术根按用户原话调用根保留动作（`scope-add`、`resolve`、`decide`、`design-confirm`、`review-recover`、`accept`、`revert` 等），需要新任务书时由技术根用 `slice-start` 重签，再把新任务书交回执行 Lead。只要执行 Lead 还是当前根直属、可续聊的同一成员，原绑定继续有效；跨片、跨模块、换计划代次、版本回退或成员不再是直属可续聊成员时绑定失效，需要重新确认。
 7. **报告与验收**：执行 Lead 调 `report` 后把报告交回技术根；用户看报告并认可后，技术根调 `accept`（带用户原话）结束这一片。提交由用户自己决定，`submitted` 只是可选登记。
 
@@ -347,6 +365,7 @@ sequenceDiagram
 - 开工确认按真实成员 ID 与当前根绑定，不认角色名、根相同或模型自报。拒绝码包括 `NATIVE_EXECUTOR_REQUIRED`（不是被绑定执行 Lead）、`NATIVE_BINDING_SLICE` / `NATIVE_BINDING_SCOPE`（跨片、跨模块或换计划代次）、`NATIVE_BINDING_MEMBER`（不再是直属可续聊成员）、`NATIVE_BINDING_VERSION`（版本回退）、`NATIVE_BINDING_OTHER_ROOT`（别的根）、`NATIVE_BINDING_DUPLICATE`（同一片重复绑定）、`SLICE_NOT_STARTED` / `SLICE_ID_REQUIRED`（开工确认的片未开工或缺片号）。执行 Lead 调根保留动作会被拒绝，例如 `host-operation` 返回「执行 Lead 只能对被授权片做常规动作，不能调用 host-operation 发起本人操作或审批」。
 - 团队模式：执行 Lead 不能自己打开团队模式；团队模式没开时由技术根在派发类动作里自动打开（或技术根先打开 Use Agent Teams），否则执行 Lead 派发会被拒绝并提示回根。
 - **并行分工与交付归属**：同 Slice 的并发度、拆分、等待和汇总由执行 Lead 自主决定；DSH 支持一次回合内并发派多个 `subagent`，插件不设并发上限、不登记或管理并行帮手、不要求帮手各自建任务或交正式回执，也没有额外的 workstream、锁或并行开关。是否并发、拆几个由执行 Lead 判断（见第 5 条的主动提高并行度提示：能按互不重叠文件 / 目录安全拆分就尽量并发，公共文件 / 共享接口 / 强依赖串行或单负责人）。正式任务书、任务编号、`resultPath`/`implPath` 与 `receipt` 只归单个汇总 Tasker；并行的其他 Tasker / 帮手只按文件范围分工，不占这份任务号、不写同一 `resultPath`、不各自交汇总回执。`check` 用整片实际 diff 双向核对 `filesTouched`，真实改动里有未声明文件会失败；用户自己的改动只能由技术根带 `userOwned` + `userQuote` 确认，或用 `scope-add`（带用户原话）补进范围，执行 Lead 不能代带。
+- **技术 Lead 介入的边界**：插件不提供单独的介入动作，也不记录介入状态；执行 Lead 只做只读代码勘察、复现、根因定位和可选方案，技术裁决与最终修复方案归技术 Lead。续修用 `send_message` 把方案发给当前执行者，换人用 `subagent` 新派 Tasker / Fixer，停旧人用 `interrupt_agent`；这些是 DSH 原生工具，插件只按既有任务书、预算和收件规则核对，不新增 `intervene` 动作。
 - **续聊中断与重新授权**：执行 Lead 中断时先 `status` 只读核对并确认实际停写状态；DSH 的 `inactive` 不等于死亡，仍在当前根会话树里直属可续聊就用 `send_message` 续聊（原绑定继续有效）。成员确实不在或不再直属可续聊时，旧绑定失效（`NATIVE_BINDING_MEMBER` 等）；技术根先按实际状态核对旧成员及其二级是否还在写（`revoke` 只释放绑定，不自动杀进程或写者，不谎报停写），不要盲目重派。工作区里用户自己的改动由技术根用 `userOwned` + `userQuote` 或 `scope-add` 核对归属，不当成执行 Lead 的交付。确认旧写者已停、现场与用户改动归属清楚后，技术根可 `host-operation` 的 `revoke` 释放旧绑定，再派出/指定新的直属可续聊成员（或原成员恢复后重新确认），用同一 `sliceId` + 新 `executorName` 调 `start-confirmation` 重新授权（同一片只允许一条绑定），再交接当前任务书与现场，从实际状态续办、不重放已完成步骤。
 - 开工确认只授予指定的这一片，不授予用户确认权：`design-confirm`、`accept`、`skip`、`scope-add`、`revert`、`resolve` 等仍只由技术根在用户原话下调用。普通原生路径不需要 `host-operation` 的 `design-confirmation` / `acceptance`。
 - **外部 CLI 的会话归属**：外部派发编号与收件凭据绑定发起这次派发的会话（`slice-start` / `review-render` / `review-verify` 的调用者）。`external_agent_run` 和收件动作必须由同一签发会话完成；技术根 `slice-start` 签发的首派外部 Designer 留在技术根同会话运行和收件，不能把 `externalDispatch` 或 `resultPath` 交给执行 Lead 跨会话运行；由执行 Lead `review-render` 签发的外部 Reviewer 派发则留在该执行 Lead 同一会话收件。换会话要由签发方重新派发，现有凭据核验按派发编号的会话归属拒绝其他会话。
@@ -401,8 +420,8 @@ sequenceDiagram
 | `focusDir` | 空 | 用户自己的侧重文件目录，放在这里和模块目录 `focus/` 下的同名文件优先 |
 | `codeProfiles` | 3 条路径规则 + 每种语言扩展名一条 | 按路径和扩展名分派侧重与语言标准的规则，写法是 `glob => 侧重 \| 标准`；路径规则优先于扩展名规则，`none` 表示这条不套标准 |
 | `focusRules` | 7 条 | 旧项，仍兼容但建议迁移：只有 `codeProfiles` 还是默认值时才生效，写法是 `glob => 侧重名` |
-| `budget.fixRounds` | 2 | 每个 Slice 最多修几轮：旧片按它；新片按模式固定上限，这里更低时取这里 |
-| `budget.dispatches` | 10 | 每个 Slice 最多派发几次：新旧片都受它约束，不自动加额度 |
+| `budget.fixRounds` | 2 | 每个 Slice 最多修几轮：旧片按它；新片按模式固定上限，这里更低时取这里；这是用户设置的成本保护，不是同一执行者的退回次数上限 |
+| `budget.dispatches` | 10 | 每个 Slice 最多派发几次：新旧片都受它约束，不自动加额度；预算只作为用户设置的成本保护 |
 | `snapshotWarnMB` | 500 | 快照库超过多少 MB 时 `status` 提醒；0 = 不提醒 |
 | `p4CodeExtensions` | `.cs`、`.shader` 等 | P4 代码文件扩展名白名单；普通原生与旧 strict 路径都保留，改动超出白名单仍不通过 `check`（场景 / 资产不能改） |
 | `p4ClientPath` | 空 | 可选的专用 P4 客户端原生绝对路径（不接受 `~`、裸命令名、项目相对路径；留空撤销），供严格 P4 / 旧受控路径与 live P4 诊断使用。它只是路径偏好，不是授权，不写入工具参数；没有它不回退 PATH 上的 `p4`（旧路 P4 仍按原方式）；更改或清空会让旧 P4 只读批准失效，需重新确认。**普通单根原生 P4 归属核验走普通 `p4 -ztag info` CLI，不需要这一项**；严格 P4 读取还要本人单独批准只读范围、完成预登记并与授权一致 |

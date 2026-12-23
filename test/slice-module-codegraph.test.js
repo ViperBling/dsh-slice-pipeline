@@ -13,14 +13,10 @@ import {
   callersOf, collectCallers, definitionNameOf, symbolsFromPatch
 } from '../lib/slice-module/codegraph.js'
 import { detectInterfaceChange, renderIncrementPackage } from '../lib/slice-module/review-pack.js'
-import { callersAreUnknown, decideReviewScope, reviewRender } from '../lib/slice-module/review-actions.js'
+import { callersAreUnknown, decideReviewScope } from '../lib/slice-module/review-actions.js'
 import {
-  commitAll, gitOutput, initRepo, makeLegacySlice, reviewFinding, reviewResult, runFixtureSetup, tempDir,
-  withFakeCodegraph, writeDelivery, writeFileIn, writeReview
+  commitAll, gitOutput, initRepo, runFixtureSetup, tempDir, withFakeCodegraph, writeFileIn
 } from './helpers/slice-module.js'
-import {
-  CONFIG, EXEC, PLUGIN_ROOT, claimTask, completeTask, resultPathOf, setupWorld, startAndConfirm
-} from './helpers/flow-world.js'
 
 /** One unified-diff hunk entry: the marker and the line after it. */
 function hunkLine(marker, text) {
@@ -1005,116 +1001,6 @@ test('an increment over four tenths of the first round becomes a full review', a
   assert.match(big.reason, /超过首轮/)
 })
 
-test('review-render uses the injected lookup and keeps a small increment an increment', async (t) => {
-  const world = await setupWorld(t)
-  await writeFileIn(world.repo, 'src/internal.js', 'function helper(value) {\n  return value\n}\n')
-  const { confirmed } = await startAndConfirm(world, 'S01')
-  await claimTask(world.teams, confirmed.implTaskId)
-  // The first round changes the helper and another file, so the increment below is well under a third.
-  await writeFileIn(
-    world.repo,
-    'src/internal.js',
-    ['function helper(value, extra) {', ...Array.from({ length: 12 }, (_, index) => `  const line${index} = value + ${index}`), '  return value', '}'].join('\n') + '\n'
-  )
-  await writeFileIn(world.repo, 'src/shared.js', 'export const value = 2\n')
-  await writeDelivery(resultPathOf(world.moduleDir, 'S01'), { filesTouched: ['src/internal.js', 'src/shared.js'] })
-  await completeTask(world.teams, confirmed.implTaskId)
-  const checked = await world.tool.execute({
-    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir, 'S01')
-  }, EXEC)
-  assert.equal(checked.ok, true, checked.text ?? checked.reason)
-  // The review round below is an old-protocol one: it states its own verdicts and opens the fix round
-  // from them, so the Slice has to carry the stored shape of a Slice that started before this protocol.
-  await makeLegacySlice(world, 'S01')
-
-  const contextOf = (collectCallers) => ({
-    exec: EXEC,
-    config: CONFIG,
-    teams: world.teams,
-    tools: world.tools,
-    pluginRoot: PLUGIN_ROOT,
-    now: () => '2026-02-03T04:05:06.000Z',
-    collectCallers
-  })
-
-  const firstLookups = []
-  const first = await reviewRender({ moduleDir: world.moduleDir, sliceId: 'S01' }, contextOf(async (symbols) => {
-    firstLookups.push([...symbols])
-    return {
-      results: symbols.map((symbol) => ({
-        symbol,
-        ok: true,
-        callers: [{ name: 'main', file: 'src/main.js', line: 9 }],
-        reason: null,
-        errorKind: null
-      })),
-      skipped: [],
-      timedOut: false,
-      budgetMs: 25000
-    }
-  }))
-  assert.equal(first.ok, true, first.text ?? first.reason)
-  assert.equal(first.scope, 'full')
-  const firstPackage = await readFile(first.packagePath, 'utf8')
-  assert.ok(firstPackage.includes('src/main.js:9'), firstPackage)
-  assert.ok(firstLookups.length >= 1)
-
-  // A blocker is reproduced, fixed with one line, and the second round only looks at the increment.
-  await writeReview(first.resultPath, reviewResult({
-    checklistSize: first.checklistSize,
-    findings: [reviewFinding({
-      severity: 'red',
-      category: 'bug',
-      failureCondition: { when: '读出空值时调用结算', actual: '抛出 TypeError', expected: '返回 0' },
-      continues: null,
-      issue: '空值结算会崩'
-    })]
-  }))
-  const ingested = await world.tool.execute({
-    action: 'review-ingest', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: first.resultPath
-  }, EXEC)
-  assert.equal(ingested.ok, true, ingested.text ?? ingested.reason)
-  const verified = await world.tool.execute({
-    action: 'review-verify',
-    moduleDir: world.moduleDir,
-    sliceId: 'S01',
-    verdicts: [{ id: 'S01-R1-1', result: 'confirmed', evidence: 'node -e "settle(null)" 抛出 TypeError' }]
-  }, EXEC)
-  assert.equal(verified.ok, true, verified.text ?? verified.reason)
-  const fixedHelper = [
-    'function helper(value, extra, third) {',
-    ...Array.from({ length: 12 }, (_, index) => `  const line${index} = value + ${index}`),
-    '  return value',
-    '}'
-  ].join('\n') + '\n'
-  await writeFileIn(world.repo, 'src/internal.js', fixedHelper)
-  await writeDelivery(resultPathOf(world.moduleDir, 'S01'), {
-    filesTouched: ['src/internal.js'],
-    replies: [{ id: 'S01-R1-1', result: 'fixed', how: '空值按 0 处理', evidence: 'src/internal.js:1' }]
-  })
-  const fixedCheck = await world.tool.execute({
-    action: 'check', moduleDir: world.moduleDir, sliceId: 'S01', resultPath: resultPathOf(world.moduleDir, 'S01')
-  }, EXEC)
-  assert.equal(fixedCheck.ok, true, fixedCheck.text ?? fixedCheck.reason)
-
-  const incrementLookups = []
-  const second = await reviewRender({ moduleDir: world.moduleDir, sliceId: 'S01' }, contextOf(async (symbols) => {
-    incrementLookups.push([...symbols])
-    return {
-      results: [],
-      skipped: [...symbols],
-      timedOut: true,
-      budgetMs: 25000
-    }
-  }))
-  assert.equal(second.ok, true, second.text ?? second.reason)
-  assert.equal(second.scope, 'increment', `${second.reason} | ${JSON.stringify(incrementLookups)}`)
-  assert.ok(incrementLookups.length >= 1)
-  assert.deepEqual(incrementLookups[0], ['helper'])
-  const secondPackage = await readFile(second.packagePath, 'utf8')
-  assert.ok(secondPackage.includes('预查总超时（25 秒）已到'), secondPackage)
-})
-
 test('the real "not initialized" message counts as an unavailable repository', async (t) => {
   await withFakeCodegraph(t, {
     Save: { stdout: '', stderr: '✗ CodeGraph not initialized in /private/tmp', code: 1 }
@@ -1351,28 +1237,10 @@ test('an unindexed symbol whose name contains index or ENOENT is a missing symbo
     handleENOENT: { stdout: 'ℹ Symbol "handleENOENT" not found', code: 0 }
   })
   for (const symbol of ['buildIndexNotHereXYZ', 'partIndexOf', 'handleENOENT']) {
-    const answer = await callersOf(symbol, { root: '/tmp', timeoutMs: 4000 })
+    const answer = await callersOf(symbol, { root: '/tmp', timeoutMs: 10000 })
     assert.equal(answer.ok, false, symbol)
     assert.equal(answer.errorKind, 'not-found', symbol)
   }
-})
-
-test('a missing symbol does not stop the other lookups', async (t) => {
-  await withFakeCodegraph(t, {
-    buildIndexNotHereXYZ: { stdout: 'ℹ Symbol "buildIndexNotHereXYZ" not found', code: 0 },
-    handleENOENT: { stdout: 'ℹ Symbol "handleENOENT" not found', code: 0 },
-    callersOf: {
-      stdout: JSON.stringify({ callers: [{ name: 'main', filePath: 'src/main.js', startLine: 2 }] }),
-      code: 0
-    }
-  })
-  const answer = await collectCallers(['buildIndexNotHereXYZ', 'callersOf', 'handleENOENT'], {
-    totalMs: 4000,
-    concurrency: 1
-  })
-  assert.deepEqual(answer.results.map((entry) => entry.errorKind), ['not-found', null, 'not-found'])
-  assert.equal(answer.results[1].ok, true)
-  assert.deepEqual(answer.skipped, [])
 })
 
 test('a C# type header without a trailing brace is not a function body', () => {

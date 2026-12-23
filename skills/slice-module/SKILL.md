@@ -39,12 +39,12 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 
 ## 每个 Slice：固定顺序
 
-1. `slice-start`：技术根调用（执行 Lead 不能调用）。插件按模式建任务链、写任务书（C/B 派 Designer；A2 派精简设计；A1 或跳设计直接派 Tasker，这时要带 `paths` 给实现范围）。想先和用户看本片六个类别的覆盖情况，就先带 `preview: true` 调一次（只算覆盖，不写任务书、不改状态、不扣派发次数），缺哪类用 `decide` 补录；A1 或跳设计时缺类别只当提示。开片时优先复用切片前已派出的同一执行 Lead（未派出或已失效时按 `task` 路由/档位补派）；`slice-start` 后由技术根用 `host-operation` 的 `start-confirmation` 绑定它。返回的 `taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint` 交给执行 Lead 派发（第一次签发交接）。
+1. `slice-start`：技术根调用（执行 Lead 不能调用）。插件按模式建任务链、写任务书（C/B 派 Designer；A2 派精简设计；A1 或跳设计直接派 Tasker，这时要带 `paths` 给实现范围）。想先和用户看本片六个类别的覆盖情况，就先带 `preview: true` 调一次（只算覆盖，不写任务书、不改状态、不扣派发次数），缺哪类用 `decide` 补录；A1 或跳设计时缺类别只当提示。开片时优先复用切片前已派出的同一执行 Lead（未派出或已失效时按 `task` 路由/档位补派）；`slice-start` 后由技术根用 `host-operation` 的 `start-confirmation` 绑定它。A1 或跳设计直接进实现时可带 `reviewMode: 'whole-slice'`，让多段一次实现、整片审查（默认 `per-part` 仍逐段）。返回的 `taskBookPath`、`sha12`、`dispatchMessage`、`dispatchHint` 交给执行 Lead 派发（第一次签发交接）。
 2. Designer 交回后 `design-ingest`：插件校验设计稿。B/C 下一步和用户确认；A2 收件后自动拍基线并派 Tasker，直接到第 4 步；auto 的设计结果会写明走 A2、B 还是 C（选 C 只出待批准大纲）。
-3. B/C 和用户确认后 `design-confirm`（可带新决定列表和用户原话）；A2 通常自动推进，但它的风险是 `high` 时仍要先让用户确认风险，再带 `highRiskConfirmed: true` 调一次。用户跳过了设计确认时也调它，但不用 `userQuote`。插件拍基线快照、写出 Tasker 任务书。
+3. B/C 和用户确认后 `design-confirm`（可带新决定列表和用户原话；多段设计可带 `reviewMode: 'whole-slice'` 做整片实现、整片一次审查，默认 `per-part` 仍逐段）；A2 通常自动推进，但它的风险是 `high` 时仍要先让用户确认风险，再带 `highRiskConfirmed: true` 调一次。用户跳过了设计确认时也调它，但不用 `userQuote`。插件拍基线快照、写出 Tasker 任务书。
 4. 把任务书派给 Tasker。Tasker 交回后 `check`：插件生成 patch、做机器检查、跑编译和测试；新片修复后还会记录结构化观察值并比对冻结用例。用户跳过了 `check` 时仍调一次，但不跑命令、只收集真实改动，状态是"可审查"，不是通过。
-5. 检查通过后 `review-render` 生成审查材料包和 Reviewer 任务书，派 Reviewer；新片修复后先算机器验收：全过就直接收口、部分过只把剩余项和直接回归交 Reviewer 复核。材料包自带这一轮要用的规则和本轮生效档位（基准档位与升档、降档规则由插件算），除命中的项目自定义语言标准外，它是 Reviewer 的唯一必读；交回后 `review-ingest`。
-6. 有 🔴 或"必须修"的问题：**新片**有阻塞时 `review-ingest` 只把问题记到 `verifying`，你按返回用 `review-verify`（不带 `verdicts`）让插件消费 Reviewer 已交回的结论；插件开修复轮会给修复清单（`findingsPath`、`findingsSha12`）、`implPath`、任务书和派发消息，按 `dispatchHint` 派新 Fixer（`transport: 'new'`），修复后 `check` 可带清单路径和指纹；你只派发、不写技术结论；修复后 `check` 失败会退回当前 Fixer 续修（`transport: 'continue'`，用 `send_message`），同一执行者最多退回两次、第三次停下说明；需要 Designer 裁决时在 `review-verify` 返回派发内容，内置交回传 `receipt`、外部传 `resultPath`，再按返回让插件核对。**旧片**（升级前已开工的存量片）仍由你逐条实测，`review-verify` 传 `verdicts`，`confirmed` 后 `send_message` 发给同一个 Tasker。用户跳过审查、核实或修复时：多段 Slice 的非末段仍要调 `review-render` 接下一段，末段才去报告；未解决项必须写清。
+5. 检查通过后 `review-render` 生成审查材料包和 Reviewer 任务书，派 Reviewer（缺外部编译 / 测试证据只提示、不拦审查；证据可在合适时机 `evidence-add`，`report` 前必须登记齐）；新片修复后先算机器验收：全过就直接收口、部分过只把剩余项和直接回归交 Reviewer 复核。材料包自带这一轮要用的规则和本轮生效档位（基准档位与升档、降档规则由插件算），除命中的项目自定义语言标准外，它是 Reviewer 的唯一必读；交回后 `review-ingest`。
+6. 有 🔴 或"必须修"的问题：**新片**有阻塞时 `review-ingest` 只把问题记到 `verifying`，你按返回用 `review-verify`（不带 `verdicts`）让插件消费 Reviewer 已交回的结论；插件开修复轮会给修复清单（`findingsPath`、`findingsSha12`）、`implPath`、任务书和派发消息，按 `dispatchHint` 派新 Fixer（`transport: 'new'`），修复后 `check` 可带清单路径和指纹；你只派发、不写技术结论；修复后 `check` 失败会退回当前 Fixer 续修（`transport: 'continue'`，用 `send_message`），插件不设退回次数上限，只要用户预算允许就继续按返回续修；`check` 失败带 `failureDelta`（仍失败 / 新增 / 已解决）和非阻塞提醒——Tasker 反复失败或引入新问题时，执行 Lead 可做只读代码勘察、复现和根因定位，技术 Lead 定技术裁决与修复方案，再用 `send_message` 发方案、`subagent` 换人或 `interrupt_agent` 停旧人（插件不加 `intervene` 动作）；需要 Designer 裁决时在 `review-verify` 返回派发内容，内置交回传 `receipt`、外部传 `resultPath`，再按返回让插件核对。**旧片**（升级前已开工的存量片）仍由你逐条实测，`review-verify` 传 `verdicts`，`confirmed` 后 `send_message` 发给同一个 Tasker。用户跳过审查、核实或修复时：按段实施的多段 Slice 的非末段仍要调 `review-render` 接下一段，末段或整片审查模式才去报告；未解决项必须写清。
 7. 审查通过后 `report` 生成阶段报告（默认完整版，用户明确要短版才传 `style: 'brief'`）；报告会分开写机器关项、定向复核、独立复核、Designer 裁决、未核实和待办。用户验收后 `accept`——验收就是这一片完成，提交由用户自己决定（提交后可选 `submitted` 登记）；整个模块结束用 `close`。用户跳过了报告就直接 `accept`；跳过了验收则状态是"已结束（未验收）"，不能用 `accept`，用 `close` 结束模块。
 
 ## 怎么派发
@@ -57,7 +57,7 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 ## 回执、跳过和轻量通道
 
 - **回执是 JSON**：子智能体最后只回一个裸 JSON 对象，必填 `status`、`role`、`artifactPath`、`artifactSha12`、`summary`，外面不写散文、不用代码围栏；`design-ingest` / `check` / `review-ingest` 用 `receipt` 参数把原文交回插件核对（`review-verify` 只在 Designer 裁决收件时用）。交接只认动作返回的 `handoff`（`role`、`artifactPath`、`sha12`）和文件本身。
-- **跳过阶段要用户原话**：用户说"跳过测试 / 审查 / 设计 / 验收"时调 `skip`，带 `stages`、`userQuote`，可选 `skipScope`（`once` 只这一次、`slice` 这一片、`module` 整个模块）。规则先登记，到那个阶段才生效；在途派发会被作废、旧结果不能再收。跳过不等于通过：没被要求跑的命令不跑，`check` 或无基线时只读收集、状态"可审查"但不是通过，报告写清未做和未解决项。跳审查 / 核实 / 修复时多段 Slice 的非末段仍要走 `review-render` 接下一段，不直接去报告。C 的大纲 / 批准也能跳；A1 或跳设计只省设计和确认，不默认跳基线、测试或审查；只有用户明确跳 `baseline` 才无基线、跳 `build` / `test` 才不跑命令。撤销没用掉的跳过用 `unskip`，换流程模式用 `upgrade`，都要用户原话。`waiveDesign` 只是旧契约兼容入口，不要拿它顶替别的阶段。
+- **跳过阶段要用户原话**：用户说"跳过测试 / 审查 / 设计 / 验收"时调 `skip`，带 `stages`、`userQuote`，可选 `skipScope`（`once` 只这一次、`slice` 这一片、`module` 整个模块）。规则先登记，到那个阶段才生效；在途派发会被作废、旧结果不能再收。跳过不等于通过：没被要求跑的命令不跑，`check` 或无基线时只读收集、状态"可审查"但不是通过，报告写清未做和未解决项。跳审查 / 核实 / 修复时按段实施的多段 Slice 的非末段仍要走 `review-render` 接下一段，不直接去报告（整片审查模式不逐段审查）。C 的大纲 / 批准也能跳；A1 或跳设计只省设计和确认，不默认跳基线、测试或审查；只有用户明确跳 `baseline` 才无基线、跳 `build` / `test` 才不跑命令。撤销没用掉的跳过用 `unskip`，换流程模式用 `upgrade`，都要用户原话。`waiveDesign` 只是旧契约兼容入口，不要拿它顶替别的阶段。
 - **轻量通道**：用户明确说单次小改动不进流水线时才用——不建模块、没有 `module.json` 和基线，`check` / `review-render` / `revert` 都用不了，也不计入模块统计；改动照样交子智能体做，验证情况如实报告。
 
 ## 外部 CLI 的两个角色
@@ -78,7 +78,7 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 ## 什么时候停下问用户
 
 - 契约要变（接口、行为或非目标），或审查发现必须改契约。
-- 修复轮次或派发次数达到预算上限（新片按模式上限，旧片按原预算和设置）。
+- 修复轮次或派发次数达到预算上限（新片按模式上限，旧片按原预算和设置）；预算只是用户设置的成本保护，不是同一执行者的退回次数上限。
 - 修满预算仍有 🔴 或"必须修"的问题。
 - 高风险改动，或执行中改到了设计稿没声明的接口文件。
 - 要改场景或资产文件；旧受控 strict P4 下文件已在别的模块的 CL 里（普通原生 P4 不限 CL，不因此停下）。
@@ -91,7 +91,7 @@ whenToUse: 开发或修 Bug 要走模块流程时加载：用户说"开个模块
 ## 不能做的事
 
 - 不执行 `git commit` / `p4 submit`，不 `stash`、不 `checkout --`、不 `reset`；改动留在工作区，提交只由用户做。
-- 不直接改代码、不代写设计稿、不代写报告正文。普通原生团队按 `docs/module/lead-guide.md` 6.7：技术根保留用户动作和技术判断（`init`、`decide`、`skip` / `unskip`、`upgrade`、`schedule`、`suspend` / `resume`、`slice-start`、`design-confirm`、`scope-add`、`resolve`、`review-recover`、`accept`、`submitted`、`revert`、`replan`、`close`、`abandon`、`host-operation`），执行 Lead 只能在授权片内做常规动作；二级不调用 `slice_module`。普通路径不使用旧受控登记，单片交付复用单个汇总 Tasker 的一份 `resultPath` + `receipt`。正式旧双根 / `deliveryV2` 记录、损坏标记和已激活旧授权只保留并只读提示，不自动接管、迁移或清除；旧双根如何操作不再提供。真实桌面、真实模型、真人点击审批和真实 P4 仍未现场验收；未验证的按未验证写。
+- 不直接改代码、不代写设计稿、不代写报告正文。普通原生团队按 `docs/module/lead-guide.md` 6.7：技术根保留用户动作、技术裁决和最终修复方案（`init`、`decide`、`skip` / `unskip`、`upgrade`、`schedule`、`suspend` / `resume`、`slice-start`、`design-confirm`、`scope-add`、`resolve`、`review-recover`、`accept`、`submitted`、`revert`、`replan`、`close`、`abandon`、`host-operation`），执行 Lead 只能在授权片内做常规动作，可做只读代码勘察、复现和根因定位；二级不调用 `slice_module`。普通路径不使用旧受控登记，单片交付复用单个汇总 Tasker 的一份 `resultPath` + `receipt`。正式旧双根 / `deliveryV2` 记录、损坏标记和已激活旧授权只保留并只读提示，不自动接管、迁移或清除；旧双根如何操作不再提供。真实桌面、真实模型、真人点击审批和真实 P4 仍未现场验收；未验证的按未验证写。
 - 子智能体不调用 `slice_module`；任务书里写明这一点。
 - 编号只在讨论和记录里用，不要写进代码、注释、测试名或日志。
 
