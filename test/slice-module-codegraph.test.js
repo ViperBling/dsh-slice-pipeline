@@ -92,7 +92,7 @@ test('a symbol that is not a plain name is refused before any process starts', a
 })
 
 test('a good answer is parsed into the caller list the package prints', async (t) => {
-  await withFakeCodegraph(t, {
+  const root = await withFakeCodegraph(t, {
     Save: {
       stdout: JSON.stringify({
         callers: [
@@ -103,7 +103,7 @@ test('a good answer is parsed into the caller list the package prints', async (t
       code: 0
     }
   })
-  const answer = await callersOf('Save', { root: '/tmp', timeoutMs: 4000 })
+  const answer = await callersOf('Save', { root, timeoutMs: 4000 })
   assert.equal(answer.ok, true)
   assert.equal(answer.errorKind, null)
   assert.equal(answer.reason, null)
@@ -114,18 +114,18 @@ test('a good answer is parsed into the caller list the package prints', async (t
 })
 
 test('a symbol missing from an existing index is told apart from an unusable command', async (t) => {
-  await withFakeCodegraph(t, {
+  const root = await withFakeCodegraph(t, {
     Missing: { stdout: '', stderr: 'Symbol Missing not found', code: 1 },
     Broken: { stdout: '', stderr: 'codegraph: index not found, run codegraph init', code: 1 },
     'No command': { stdout: '', stderr: '/bin/sh: codegraph: command not found', code: 127 }
   })
-  const missing = await callersOf('Missing', { root: '/tmp', timeoutMs: 4000 })
+  const missing = await callersOf('Missing', { root, timeoutMs: 4000 })
   // One absent symbol is not a broken repository: the other lookups must go on.
   assert.equal(missing.errorKind, 'not-found')
   assert.match(missing.reason, /索引里没有这个符号/)
-  const noIndex = await callersOf('Broken', { root: '/tmp', timeoutMs: 4000 })
+  const noIndex = await callersOf('Broken', { root, timeoutMs: 4000 })
   assert.equal(noIndex.errorKind, 'unavailable')
-  const noCommand = await callersOf('No command', { root: '/tmp', timeoutMs: 4000 })
+  const noCommand = await callersOf('No command', { root, timeoutMs: 4000 })
   // `No command` has a space and never reaches the command line, so this one is refused first.
   assert.equal(noCommand.errorKind, 'invalid-symbol')
 })
@@ -143,14 +143,14 @@ test('a missing executable and a missing index are both unavailable', async () =
 })
 
 test('a broken output document is a parse error, not an empty caller list', async (t) => {
-  await withFakeCodegraph(t, {
+  const root = await withFakeCodegraph(t, {
     Garbled: { stdout: 'not json at all', code: 0 },
     OddShape: { stdout: JSON.stringify({ result: [] }), code: 0 }
   })
-  const garbled = await callersOf('Garbled', { root: '/tmp', timeoutMs: 4000 })
+  const garbled = await callersOf('Garbled', { root, timeoutMs: 4000 })
   assert.equal(garbled.ok, false)
   assert.equal(garbled.errorKind, 'parse-error')
-  const odd = await callersOf('OddShape', { root: '/tmp', timeoutMs: 4000 })
+  const odd = await callersOf('OddShape', { root, timeoutMs: 4000 })
   assert.equal(odd.errorKind, 'parse-error')
 })
 
@@ -202,9 +202,9 @@ test('an abort in flight kills the lookup and removes its listener', { skip: pro
 })
 
 test('a normal lookup leaves no abort listener behind', async (t) => {
-  await withFakeCodegraph(t, { Save: { stdout: JSON.stringify({ callers: [] }), code: 0 } })
+  const root = await withFakeCodegraph(t, { Save: { stdout: JSON.stringify({ callers: [] }), code: 0 } })
   const controller = new AbortController()
-  const answer = await callersOf('Save', { root: '/tmp', timeoutMs: 4000, signal: controller.signal })
+  const answer = await callersOf('Save', { root, timeoutMs: 4000, signal: controller.signal })
   assert.equal(answer.ok, true)
   assert.deepEqual(getEventListeners(controller.signal, 'abort'), [])
 })
@@ -1002,22 +1002,22 @@ test('an increment over four tenths of the first round becomes a full review', a
 })
 
 test('the real "not initialized" message counts as an unavailable repository', async (t) => {
-  await withFakeCodegraph(t, {
+  const root = await withFakeCodegraph(t, {
     Save: { stdout: '', stderr: '✗ CodeGraph not initialized in /private/tmp', code: 1 }
   })
-  const answer = await callersOf('Save', { root: '/tmp', timeoutMs: 4000 })
+  const answer = await callersOf('Save', { root, timeoutMs: 4000 })
   assert.equal(answer.ok, false)
   assert.equal(answer.errorKind, 'unavailable')
 })
 
 test('a caller name that contains an error word is still a normal caller list', async (t) => {
-  await withFakeCodegraph(t, {
+  const root = await withFakeCodegraph(t, {
     Save: {
       stdout: JSON.stringify({ callers: [{ name: 'handleENOENT', filePath: 'lib/enoent.js', startLine: 10 }] }),
       code: 0
     }
   })
-  const answer = await callersOf('Save', { root: '/tmp', timeoutMs: 4000 })
+  const answer = await callersOf('Save', { root, timeoutMs: 4000 })
   assert.equal(answer.ok, true)
   assert.equal(answer.errorKind, null)
   assert.deepEqual(answer.callers, [{ name: 'handleENOENT', file: 'lib/enoent.js', line: 10 }])
@@ -1231,13 +1231,13 @@ test('a test-only change asks for no lookup at all', async (t) => {
 })
 
 test('an unindexed symbol whose name contains index or ENOENT is a missing symbol', async (t) => {
-  await withFakeCodegraph(t, {
+  const root = await withFakeCodegraph(t, {
     buildIndexNotHereXYZ: { stdout: 'ℹ Symbol "buildIndexNotHereXYZ" not found', code: 0 },
     partIndexOf: { stdout: 'ℹ Symbol "partIndexOf" not found', code: 0 },
     handleENOENT: { stdout: 'ℹ Symbol "handleENOENT" not found', code: 0 }
   })
   for (const symbol of ['buildIndexNotHereXYZ', 'partIndexOf', 'handleENOENT']) {
-    const answer = await callersOf(symbol, { root: '/tmp', timeoutMs: 10000 })
+    const answer = await callersOf(symbol, { root, timeoutMs: 10000 })
     assert.equal(answer.ok, false, symbol)
     assert.equal(answer.errorKind, 'not-found', symbol)
   }

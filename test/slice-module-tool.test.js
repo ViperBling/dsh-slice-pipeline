@@ -992,7 +992,7 @@ test('a restarted module gets its own child names, a safe archive and a way back
   // An `.archive` that is a link to somewhere else would move the module out from under its ignore rule.
   const outside = join(moduleDir, '..', 'elsewhere')
   await mkdir(outside, { recursive: true })
-  await symlink(outside, join(moduleDir, '.archive'))
+  await symlink(outside, join(moduleDir, '.archive'), process.platform === 'win32' ? 'junction' : 'dir')
   await assert.rejects(
     tool.execute({ action: 'replan', moduleDir, userQuote: '方向变了' }),
     /不是模块目录里的普通目录/
