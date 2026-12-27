@@ -126,7 +126,9 @@ dsh plugin --profile refactor remove dsh-slice-pipeline
 ### 设置入口
 
 - **dsh-tui**：`/settings` → **Slice Pipeline**，按模块分页。
-- **Desktop / Web**：**设置 → Slice Pipeline**，与插件通用设置是同级入口。原来的「设置 → 插件 → Slice Pipeline」页签已经去掉，不会出现两个入口。
+- **Desktop / Web**：两处入口读写同一份插件配置，不是两套设置：
+  - **插件 → 我的 → dsh-slice-pipeline → 设置**：插件详情页里直接显示配置表单。
+  - **设置 → Slice Pipeline**：与插件通用设置是同级入口。
 
 ### 开发统计入口
 

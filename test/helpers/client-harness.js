@@ -101,21 +101,29 @@ export async function loadClientHarness() {
   })
 
   /**
-   * Render the plugin settings section against a fixed config snapshot.
+   * Render a settings registration against a fixed config snapshot.
    *
-   * The trailing `settings.section.icon` registration must not replace the
-   * section component, so the section registration is the one rendered. Render
-   * effects do not run on their own; a test that needs the page's first reads
-   * calls the returned `flushEffects`, which also runs their cleanup.
+   * `slot` picks which registration to render (the global section by default).
+   * All registrations and slot injections are returned so a test can assert
+   * which entries the client registered and under which key. Render effects do
+   * not run on their own; a test that needs the page's first reads calls the
+   * returned `flushEffects`, which also runs their cleanup.
    * @param value - the config value the snapshot holds.
    * @param revision - the snapshot revision.
-   * @param options - `{ catalog }` overrides the fake `remote.models.catalog`.
+   * @param options - `{ catalog, slot, props }` overrides the fake
+   *   `remote.models.catalog`, picks the registration to render and passes the
+   *   props the host would pass to it (for example `{ view: 'page' }`).
    */
-  function mount(value, revision = 1, { catalog = async () => ({ ok: true, value: { groups: [] } }) } = {}) {
+  function mount(value, revision = 1, {
+    catalog = async () => ({ ok: true, value: { groups: [] } }),
+    slot = 'settings.section',
+    props = {}
+  } = {}) {
     const writes = stateWrites = []
     react.effects.length = 0
     const mutations = []
-    const registration = {}
+    const injections = []
+    const registrations = []
     const form = {
       getSnapshot: () => ({ status: 'ready', value, revision }),
       subscribe: () => () => {},
@@ -124,12 +132,9 @@ export async function loadClientHarness() {
     const ctx = {
       configForms: { get: () => form },
       slots: {
-        inject(_name, fn) { return fn() },
+        inject(name, fn) { injections.push(name); return fn() },
         register(def, Component) {
-          if (def?.name === 'settings.section') {
-            registration.def = def
-            registration.Component = Component
-          }
+          registrations.push({ def, Component })
           return () => {}
         }
       },
@@ -140,10 +145,11 @@ export async function loadClientHarness() {
       on: () => () => {}
     }
     exports.apply(ctx)
-    if (typeof registration.Component !== 'function') {
-      throw new Error('client.js registered no settings section')
+    const registration = registrations.find((entry) => entry.def?.name === slot)
+    if (typeof registration?.Component !== 'function') {
+      throw new Error('client.js registered no ' + slot)
     }
-    const tree = render({ type: registration.Component, props: {}, children: [] })
+    const tree = render({ type: registration.Component, props, children: [] })
     /** Run the rendered component's effects once, await their first async work, then clean up. */
     async function flushEffects() {
       const cleanups = []
@@ -157,6 +163,8 @@ export async function loadClientHarness() {
     return {
       tree,
       registration,
+      registrations,
+      injections,
       mutations,
       stateWrites: writes,
       flushEffects,

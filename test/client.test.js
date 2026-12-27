@@ -5,9 +5,12 @@ import { comparisonOf } from '../lib/slice-metrics/comparison.js'
 
 const { exports, mount } = await loadClientHarness()
 
-// The settings page reads the deployment model catalog through the 0.3 `models`
-// Remote namespace. The fake remote below exposes only that interface, so a
-// leftover `session.modelCatalog()` read fails exactly like the reported bug.
+// The settings page reads the deployment model catalog through the `models`
+// Remote namespace. DSH 0.4 injects it under the canonical Cordis service key
+// `remote:models`, exposed as `ctx.remote.models`; the dotted form is only a
+// temporary compatibility alias there. The fake remote below exposes only that
+// interface, so a leftover `session.modelCatalog()` read fails exactly like the
+// reported bug.
 test('settings page reads the model catalog through the models Remote namespace', async () => {
   const catalogValue = { groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] }] }
   // The settings page also probes the external CLI route; that read is not part
@@ -29,9 +32,41 @@ test('settings page reads the model catalog through the models Remote namespace'
     globalThis.fetch = originalFetch
   }
 
-  assert.ok(exports.inject.includes('remote.models'), 'the page must declare the models Remote namespace')
-  assert.ok(!exports.inject.includes('remote.session'),
-    'the catalog moved out of the session namespace; the page must not require it')
+  assert.ok(exports.inject.includes('remote:models'),
+    'the page must declare the models Remote namespace by its canonical Cordis service key')
+  assert.ok(!exports.inject.includes('remote.models'),
+    'use the canonical colon key; DSH 0.4 keeps the dotted form only as a temporary compatibility alias')
+  assert.ok(!exports.inject.includes('remote.session') && !exports.inject.includes('remote:session'),
+    'the catalog moved out of the session namespace; the page must not require it under either key form')
+})
+
+// DSH 0.4 shows a bundle's own configuration on its detail page. The form is a
+// second entry to the same settings component, keyed by the bundle package name,
+// while the global settings page and its icon stay registered.
+test('plugin detail page shows the same settings form keyed by package name', async () => {
+  const detail = mount({ defaultWorkflow: 'B' }, 1, {
+    slot: 'plugins.bundle.config',
+    props: { view: 'page' }
+  })
+  const names = detail.registrations.map((entry) => entry.def?.name)
+  assert.ok(names.includes('settings.section'), 'the global settings page stays registered')
+  assert.ok(names.includes('settings.section.icon'), 'the global settings icon stays registered')
+  const entries = detail.registrations.filter((entry) => entry.def?.name === 'plugins.bundle.config')
+  assert.equal(entries.length, 1, 'exactly one bundle detail configuration entry is registered')
+  assert.equal(entries[0].def.key, 'dsh-slice-pipeline', 'the detail form is keyed by the bundle package name')
+  assert.ok(detail.injections.includes('plugins.bundle.config'),
+    'the bundle detail slot is declared through slots.inject')
+  assert.equal(entries[0].Component,
+    detail.registrations.find((entry) => entry.def?.name === 'settings.section')?.Component,
+    'both entries render the same settings component')
+
+  const control = detail.byField('defaultWorkflow')
+  assert.ok(control, 'the detail form renders the real defaultWorkflow control')
+  assert.equal(control.props.value, 'B', 'the control reflects the saved value')
+  control.props.onChange({ target: { value: 'C' } })
+  await Promise.resolve()
+  assert.deepEqual(detail.mutations, [[{ op: 'set', path: ['defaultWorkflow'], value: 'C' }]],
+    'changing the control writes defaultWorkflow through the existing form')
 })
 
 // The legacy comparison must never turn an unmeasured number into a zero: a sample with no execution
