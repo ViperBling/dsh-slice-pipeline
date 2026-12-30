@@ -15,7 +15,7 @@ import {
   makeLegacySlice, reviewFinding, reviewResult, writeDelivery, writeFileIn, writeReview
 } from './helpers/slice-module.js'
 import {
-  EXEC, claimTask, completeTask, resultPathOf, reviewRound, setupWorld, startAndConfirm
+  CONFIG, EXEC, claimTask, completeTask, makeTool, resultPathOf, reviewRound, setupWorld, startAndConfirm
 } from './helpers/flow-world.js'
 import {
   JUDGEABLE_CONDITION, blockerFinding, checkedSlice, ingestReview, renderReview, sliceWithIssues
@@ -855,4 +855,87 @@ test('a new-protocol Slice starts with reviewFlow, verifies without Lead verdict
   assert.deepEqual(fixing.frozenCases.authorization.scope, ['src/', 'test/'])
   assert.deepEqual(fixing.frozenCases.cases.map((item) => item.id), ['S01-R1-1'])
   assert.equal(fixing.issues.find((item) => item.id === 'S01-R1-1').executedRepairs.length, 1)
+})
+
+test('an explicitly added regular fix round can run and still needs independent review', async (t) => {
+  const world = await setupWorld(t)
+  const { moduleDir, teams, tools, repo } = world
+  const sliceId = 'S01'
+  const tool = world.tool = makeTool({ teams, tools, config: { ...CONFIG, budget: { fixRounds: 3, dispatches: 10 } } })
+  const run = (action, params = {}) => tool.execute({ action, moduleDir, sliceId, ...params }, EXEC)
+  const { confirmed } = await startAndConfirm(world, sliceId)
+  const resultPath = resultPathOf(moduleDir, sliceId)
+  await claimTask(teams, confirmed.implTaskId)
+  await writeFileIn(repo, 'src/shared.js', 'export const value = 2\n')
+  await writeDelivery(resultPath, { filesTouched: ['src/shared.js'] })
+  await completeTask(teams, confirmed.implTaskId)
+  assert.equal((await run('check', { resultPath })).ok, true)
+
+  const { rendered } = await renderReview(world, sliceId, [blockerFinding({
+    evidence: 'src/shared.js:1',
+    repair: { origin: 'initial', risk: 'core', solution: '空读数返回零' }
+  })])
+  const stored = await readModule(moduleDir)
+  assert.equal(stored.workflow, 'C')
+  assert.equal(stored.slices[0].reviewFlow, 2)
+  assert.equal(stored.slices[0].deliveryV2, undefined)
+  Object.assign(stored.slices[0].usage[sliceId], { fixRounds: 2, dispatches: 9, independentReviews: 1 })
+  await writeFile(join(moduleDir, 'module.json'), JSON.stringify(stored), 'utf8')
+  const stopped = await ingestReview(world, sliceId, rendered)
+  assert.equal(stopped.kind, 'fix-limit', stopped.text)
+  assert.match(stopped.reason, /2\/2/)
+  const exhausted = await readModule(moduleDir)
+  exhausted.slices[0].usage[sliceId].dispatches = 10
+  assert.equal(exhausted.slices[0].reviews[0].ingestedAt, '2026-02-03T04:05:06.000Z')
+  const [id] = stopped.issueIds
+  const budget = { userQuote: '再加一轮修复和三次派发', addFixRounds: 1, addDispatches: 3 }
+  const unreceived = structuredClone(exhausted)
+  unreceived.slices[0].reviews[0].ingestedAt = null
+  const modulePath = join(moduleDir, 'module.json')
+  await writeFile(modulePath, JSON.stringify(unreceived), 'utf8')
+  const sourceError = /第 1 轮审查.*还没有收件登记/
+  await assert.rejects(() => run('resolve', { ...budget, issueOutcomes: [{ id, outcome: 'fix' }] }), sourceError)
+  const resumed = await run('resolve', budget)
+  assert.equal(resumed.status, 'verifying', resumed.text)
+  const refused = await run('review-verify').catch((error) => error)
+  const { fixRounds, dispatches } = (await readModule(moduleDir)).slices[0].usage[sliceId]
+  assert.deepEqual({
+    fixBookCreated: existsSync(fixTaskBookPathOf(moduleDir, sliceId, sliceId, 1)),
+    fixDispatched: refused.dispatchHint !== undefined,
+    usage: { fixRounds, dispatches }
+  }, { fixBookCreated: false, fixDispatched: false, usage: { fixRounds: 2, dispatches: 10 } })
+  assert.equal(existsSync(fixIssuesPathOf(moduleDir, sliceId, sliceId, 1)), false)
+  assert.match(refused.message, sourceError)
+
+  await writeFile(modulePath, JSON.stringify(exhausted), 'utf8')
+  const restored = await run('resolve', budget)
+  assert.equal(restored.status, 'verifying', restored.text)
+  const fixed = await run('review-verify')
+  assert.equal(fixed.ok, true, fixed.reason ?? fixed.text)
+  assert.equal(fixed.status, 'fixing')
+  assert.equal(fixed.dispatchHint.transport, 'new')
+  assert.equal(fixed.handoff.role, 'tasker')
+  assert.ok(existsSync(fixed.findingsPath))
+  assert.ok(existsSync(fixed.taskBookPath))
+  const fixing = (await readModule(moduleDir)).slices[0]
+  assert.deepEqual(fixing.usage[sliceId], {
+    fixRounds: 3, dispatches: 11, expertFixes: 0, arbitrations: 0, independentReviews: 1
+  })
+  const status = await run('status')
+  assert.match(status.text, /已派发 11\/13 次、已修 3\/3 轮/)
+
+  await writeFileIn(repo, 'src/shared.js', 'export const value = 0\n')
+  await writeDelivery(fixed.implPath, {
+    filesTouched: ['src/shared.js'], replies: [{ id, result: 'fixed', how: '改为零', evidence: 'src/shared.js:1' }]
+  })
+  const checked = await run('check', { resultPath: fixed.implPath })
+  assert.equal(checked.ok, true, checked.reason ?? checked.text)
+  const recheck = await run('review-render')
+  assert.equal(recheck.ok, true, recheck.reason ?? recheck.text)
+  assert.equal(recheck.dispatchHint.transport, 'new')
+  assert.notEqual(recheck.dispatchHint.name, rendered.dispatchHint.name)
+  const after = (await readModule(moduleDir)).slices[0]
+  assert.equal(after.reviews.at(-1).mode, 'independent')
+  assert.equal(after.usage[sliceId].independentReviews, 2)
+  assert.equal(after.usage[sliceId].dispatches, 12)
 })
